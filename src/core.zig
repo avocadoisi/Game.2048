@@ -72,39 +72,70 @@ pub const GameState = struct {
     }
 
     fn slideOne(self: *GameState, comptime direction: Direction) MoveResult {
-        var changed = false;
-        var score_delta: u32 = 0;
-
-        for (0..BoardSize) |line_index| {
-            // Pack the line key while reading the board, then merge through the table: the merged
-            // row comes back with no `[4]Tile` in between, and `dirty` marks a tile the table
-            // cannot encode (anything but 0 or a power of two).
+        // Two passes over the four lines on purpose: packing all four keys first leaves four
+        // independent table loads for the second pass, and a line merge is dominated by the load
+        // (`row_table` is 192 KiB, so it comes from L2). Doing pack-merge-write per line instead
+        // serialises each load behind the previous write.
+        var keys: [BoardSize]u16 = undefined;
+        var dirty: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
             var key: u16 = 0;
-            var dirty: u32 = 0;
-            for (0..BoardSize) |offset| {
+            inline for (0..BoardSize) |offset| {
                 const p = cellAt(direction, line_index, offset);
                 const value = self.board[p.row][p.col];
                 dirty |= value & (value -% 1);
                 const exp: u16 = @as(u4, @truncate(@ctz(value)));
                 key |= exp << @intCast(offset * 4);
             }
-            const merged = if (dirty != 0) blk: {
-                var line: [BoardSize]Tile = undefined;
-                for (&line, 0..) |*cell, offset| {
-                    const p = cellAt(direction, line_index, offset);
-                    cell.* = self.board[p.row][p.col];
-                }
-                break :blk mergeLine(line);
-            } else mergeKey(key);
+            keys[line_index] = key;
+        }
+        // A tile that is not a power of two, or one above 32768, cannot come from the table.
+        if (dirty != 0) return self.slideGeneralOne(direction);
+        inline for (keys) |key| {
+            if (rowOverflows(key)) return self.slideGeneralOne(direction);
+        }
+
+        var changed = false;
+        var score_delta: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            const key = keys[line_index];
+            const bytes = row_table[key];
+            const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
+            const first: u8 = bytes[2] & 0xf;
+            const second: u8 = bytes[2] >> 4;
+            inline for (0..BoardSize) |offset| {
+                const exp: u4 = @truncate(row >> @intCast(offset * 4));
+                const p = cellAt(direction, line_index, offset);
+                self.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
+            }
+            changed = changed or (row != key);
+            // `1 << exp` with the exp == 0 slot subtracted back out: no branch for "no merge here".
+            score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+                ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
+        }
+
+        self.score += score_delta;
+        return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+    }
+
+    /// The general slide, for a board holding a tile the table cannot encode.
+    fn slideGeneralOne(self: *GameState, comptime direction: Direction) MoveResult {
+        var changed = false;
+        var score_delta: u32 = 0;
+        for (0..BoardSize) |line_index| {
+            var line: [BoardSize]Tile = undefined;
+            for (&line, 0..) |*cell, offset| {
+                const p = cellAt(direction, line_index, offset);
+                cell.* = self.board[p.row][p.col];
+            }
+            const merged = mergeLine(line);
             for (merged.line, 0..) |value, offset| {
                 const p = cellAt(direction, line_index, offset);
                 self.board[p.row][p.col] = value;
             }
-
             changed = changed or merged.changed;
             score_delta += merged.score_delta;
         }
-
         self.score += score_delta;
         return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
     }
