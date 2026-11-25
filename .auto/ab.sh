@@ -43,12 +43,13 @@ ms_per_move() {
   line="$(grep '^nn 2-ply' "$TMP/out" || true)"
   moves="$(sed -n 's/.* moves=\([0-9.]*\) .*/\1/p' <<<"$line")"
   [ -z "$cpu" ] && { echo "run failed:"; tail -5 "$TMP/out"; exit 1; }
-  local score reach
+  local score reach lpm
   score="$(sed -n 's/.* score=\([0-9.]*\) .*/\1/p' <<<"$line")"
   reach="$(sed -n 's#.*reach8192=\([0-9]*\)/.*#\1#p' <<<"$line")"
-  # ms|score|moves|reach: the caller runs in a subshell, so values travel on stdout
-  printf '%s|%s|%s|%s' "$(awk -v c="$cpu" -v m="$moves" 'BEGIN{printf "%.3f", c * 1000 / m}')" \
-    "$score" "$moves" "$reach"
+  lpm="$(sed -n 's#.*leaves/move=\([0-9.]*\).*#\1#p' <<<"$line")"
+  # ms|score|moves|reach|leaves_per_move: the caller runs in a subshell, so values go on stdout
+  printf '%s|%s|%s|%s|%s' "$(awk -v c="$cpu" -v m="$moves" 'BEGIN{printf "%.3f", c * 1000 / m}')" \
+    "$score" "$moves" "$reach" "$lpm"
 }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -58,13 +59,13 @@ WT_EXE="$ROOT/${WT_EXE#./}"
 REF_EXE="$(build "$BASE_DIR" ref)"
 trap 'cd "$ROOT" && git worktree remove --force "$BASE_DIR" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
 
-wt_best="" ref_best="" wt_score="" wt_moves="" wt_reach=""
+wt_best="" ref_best="" wt_score="" wt_moves="" wt_reach="" wt_lpm=""
 for _ in $(seq 1 "$REPS"); do
   res="$(ms_per_move "$ROOT" "$WT_EXE")" || true
-  IFS='|' read -r wt wt_score wt_moves wt_reach <<<"$res"
+  IFS='|' read -r wt wt_score wt_moves wt_reach wt_lpm <<<"$res"
   case "$wt" in *[0-9]*) ;; *) echo "worktree run failed: $res"; exit 1 ;; esac
   res="$(ms_per_move "$BASE_DIR" "$REF_EXE")" || true
-  IFS='|' read -r rf _ _ _ <<<"$res"
+  IFS='|' read -r rf _ _ _ _ <<<"$res"
   echo "wt=$wt ref=$rf"
   if [ -z "$wt_best" ] || awk "BEGIN{exit !($wt < $wt_best)}"; then wt_best="$wt"; fi
   if [ -z "$ref_best" ] || awk "BEGIN{exit !($rf < $ref_best)}"; then ref_best="$rf"; fi
@@ -75,4 +76,5 @@ awk -v a="$wt_best" -v b="$ref_best" -v anchor="$ANCHOR" \
   'BEGIN{r = a / b; printf "METRIC ratio_worktree_over_ref=%.3f\nMETRIC ms_per_move=%.3f\n", r, anchor * r}'
 echo "METRIC avg2ply=$wt_score"
 echo "METRIC reach8192=$wt_reach"
+echo "METRIC leaves_per_move=$wt_lpm"
 echo "METRIC moves=$wt_moves"

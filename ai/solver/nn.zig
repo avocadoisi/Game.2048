@@ -683,11 +683,11 @@ const SearchResult = struct { value: f64 = 0, direct_leaf: bool = false };
 pub const leaf_depth: Depth = .{};
 
 /// Bounded transposition table for afterstate values, direct-mapped and deterministic.
-/// shortcut: 2^13 slots (128 KiB) keyed by the board hash and the search depth; a collision drops the
+/// shortcut: 2^15 slots (512 KiB) keyed by the board hash and the search depth; a collision drops the
 /// entry (a miss, never a wrong value), so the table only changes speed, not the chosen move.
 pub const ValueCache = struct {
     /// The cache lives on the stack: wasm gets a smaller one (the 8K-entry version overflowed it).
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 10 else 1 << 13;
+    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 10 else 1 << 15;
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
