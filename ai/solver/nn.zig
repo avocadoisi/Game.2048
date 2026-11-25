@@ -763,7 +763,29 @@ pub const ValueCache = struct {
         self.entries = @splat(.{});
     }
 
+    /// Cache key: the board as eight u64 words, folded by four multiply-xor-rotate rounds.
+    /// The sixteen-cell FNV chain costs roughly ten nanoseconds of dependent multiplies and this
+    /// table is probed once per value node -- six thousand times per move -- so the cheap fold is
+    /// what the cache uses. Quality only decides how often a slot collides (a miss, never a wrong
+    /// value), and eight words folded this way spread far better than the ~900 live entries need.
     fn keyOf(board: Board) u64 {
+        const words: [8]u64 = @bitCast(board);
+        var h: u64 = 0x9e3779b97f4a7c15;
+        inline for (0..4) |k| {
+            h ^= words[2 * k] *% 0xff51afd7ed558ccd;
+            h = (h << 27) | (h >> 37);
+            h *%= 0xc4ceb9fe1a85ec53;
+            h ^= words[2 * k + 1];
+        }
+        h ^= h >> 33;
+        return (h *% 0xff51afd7ed558ccd) ^ (h >> 29);
+    }
+
+    /// The spawn sampler's seed: the sixteen-cell FNV chain. Unlike `keyOf` this one is **policy** --
+    /// it decides which of a chance node's branches the search keeps, so changing it changes the move
+    /// the solver plays (measured: 148,112 -> 120,992 on the golden game). It is needed once per
+    /// chance node, a hundred and thirty times a move, so its cost does not matter.
+    fn keyOfPolicy(board: Board) u64 {
         var h: u64 = 0xcbf29ce484222325;
         for (board) |row| for (row) |value| {
             h = (h ^ @as(u64, value)) *% 0x100000001b3;
@@ -1354,9 +1376,9 @@ const Search = struct {
         // does and the value keeps the scale of a full average. Not combined with the recovery:
         // that row evaluates every branch one layer shallower, which sampling would silently undo.
         if (self.stratified_cells > 0) {
-            stratifiedMask(branches[0..count], self.stratified_cells, self.sample_seed, ValueCache.keyOf(state.board), depth, &dropped);
+            stratifiedMask(branches[0..count], self.stratified_cells, self.sample_seed, ValueCache.keyOfPolicy(state.board), depth, &dropped);
         } else if (self.sample > 0 and depth >= self.sample_min_depth and !self.recover_cut_branches) {
-            sampleMask(branches[0..count], self.sample, self.sample_seed, ValueCache.keyOf(state.board), depth, &dropped);
+            sampleMask(branches[0..count], self.sample, self.sample_seed, ValueCache.keyOfPolicy(state.board), depth, &dropped);
         }
         // : if the fixed cutoff removes any branch, evaluate every spawn from its real child
         // board. Kept branches retain this depth; cut branches lose one own-move/reward layer. Their
@@ -5136,7 +5158,7 @@ test "spawn sampler is deterministic, bounded and full-width safe (#320)" {
         branches[count] = .{ .r = r, .c = c, .tile = spawn.value, .p = spawn.p };
         count += 1;
     };
-    const hash = ValueCache.keyOf(mid_board.board);
+    const hash = ValueCache.keyOfPolicy(mid_board.board);
 
     // `keep` at the branch count, and above it, is the full-width search
     for ([_]usize{ count, count + 1, count + 10 }) |keep| {
@@ -5650,13 +5672,17 @@ test "reused value cache returns the same moves as a fresh cache (#88)" {
 test "value cache slot collision drops the entry, never returns a wrong value (#88)" {
     var prng = std.Random.DefaultPrng.init(8);
     const net = Net.init(prng.random());
-    // deterministic pair of distinct boards (valid power-of-two tiles) sharing one cache slot
-    var boards: [512]Board = undefined;
+    // deterministic pair of distinct boards (valid power-of-two tiles) sharing one cache slot; the
+    // exponents are spread over all sixteen cells so the board pool covers the slot space, which
+    // keeps the test independent of which key function the cache happens to use
+    var boards: [1024]Board = undefined;
     for (&boards, 0..) |*board, i| {
         board.* = @splat(@splat(0));
-        board.*[0][0] = std.math.shl(core.Tile, 1, 1 + i % 15);
-        board.*[0][1] = std.math.shl(core.Tile, 1, 1 + (i / 15) % 15);
-        board.*[3][3] = std.math.shl(core.Tile, 1, 1 + (i / 225) % 15);
+        const bits: u64 = @as(u64, @intCast(i)) *% 0x9e3779b97f4a7c15;
+        for (0..4) |r| for (0..4) |c| {
+            const exponent: u6 = @truncate((bits >> @intCast((r * 4 + c) * 3)) & 0x7);
+            board.*[r][c] = std.math.shl(core.Tile, 1, 1 + exponent);
+        };
     }
     var pair: ?[2]Board = null;
     search: for (0..boards.len) |i| {

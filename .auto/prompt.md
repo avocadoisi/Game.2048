@@ -40,6 +40,13 @@ The score campaign is closed (see "Score campaign history" below); the only open
   overlaps the four L2 loads.
 - Folding the empty-cell rows into `b1` so layer 1 can skip empty cells: the skip needs a
   runtime row count, and `leafl32` went 332.3 -> 345.9 ns (#70). Fully unrolled beats skipping.
+- A predicate that skips a slide's second pass when no line can move (bit trick on the four packed
+  keys): correctness was fine, but the early-return branch broke LLVM's interleaving of the four
+  slides in `valueResult` and the run was 2.1-2.8% slower (#72).
+- Writing back only the lines the table changed: 0.1-0.8% slower, the branch costs more than the
+  stores it saves.
+- Growing `ValueCache` past 2^16 entries: leaves/move 913.2 -> 903.8 -> 898.6 for 2^17/2^18 while
+  the bigger working set slowed `search_deep` by 1.5-5% (2^16 stays).
 - compact base-13 row table (85 KiB) — 1.30x on mergeLine alone, no end-to-end signal
 - keyOf hash rewrite — the hash also seeds the spawn mask, so it changed the moves
 - node TT at 2 ply, f32 weights alone, @Vector(8), 4-byte row entries, w2 row duplication
