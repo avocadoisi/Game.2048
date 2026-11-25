@@ -4096,14 +4096,14 @@ fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
             const a_first = @as(V, a1[i..][0..4].*);
             const a_second = @as(V, a1[i + 4 ..][0..4].*);
             inline for (0..4) |k| {
-                acc_a[k] += a_first * @as(V, net.w2[j + k][i..][0..4].*);
-                acc_b[k] += a_second * @as(V, net.w2[j + k][i + 4 ..][0..4].*);
+                acc_a[k] = @mulAdd(V, a_first, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
+                acc_b[k] = @mulAdd(V, a_second, @as(V, net.w2[j + k][i + 4 ..][0..4].*), acc_b[k]);
             }
         }
         while (i + 4 <= h1_size) : (i += 4) {
             const a_next = @as(V, a1[i..][0..4].*);
             inline for (0..4) |k| {
-                acc_a[k] += a_next * @as(V, net.w2[j + k][i..][0..4].*);
+                acc_a[k] = @mulAdd(V, a_next, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
             }
         }
         inline for (0..4) |k| {

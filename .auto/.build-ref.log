@@ -1,11 +1,11 @@
 info(verbose): /nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/bin/zig build-exe --cache-dir .zig-cache --global-cache-dir /Users/avo29/.cache/zig --build-root . --zig-lib-dir /nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/lib/zig --name configurer -fsingle-threaded --dep @build --dep @dependencies -Mroot=/nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/lib/zig/compiler/configurer.zig -M@dependencies=.zig-cache/o/2d3f57a9d945a2a4a21fd5408a2e6c7c/dependencies.zig -M@build=build.zig --listen=-
 info(verbose): /nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/bin/zig build-exe -Ofast --dep core --dep nn -Mroot=ai/solver/bench_forward.zig -Ofast -Mcore=src/core.zig -Ofast --dep core --dep game_limit --dep parallel --dep stats --dep blob --dep nn_width -Mnn=ai/solver/nn.zig -Ofast --dep core -Mgame_limit=ai/solver/game_limit.zig -Ofast -Mparallel=ai/solver/parallel.zig -Ofast -Mstats=ai/solver/stats.zig -Ofast -Mblob=ai/solver/blob.zig -Mnn_width=.zig-cache/o/3e74d82c2a87d5b2ec401d05e6a4615b/options.zig --cache-dir .zig-cache --global-cache-dir /Users/avo29/.cache/zig --build-root . --name bench-forward --zig-lib-dir /nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/lib/zig/ --listen=-
-info(verbose): ./.zig-cache/o/5a906ebb378a59462d5c40e5064817f6/bench-forward
-merge: 1000000 iterations, 17.85 ns/call, sum=6265798968
-forward: 1000000 iterations, 3300.84 ns/call, sum=-6747688.764181
-leaf: 1000000 iterations, 687.13 ns/call, sum=-13495377.528257
-leafl32: 1000000 iterations, 290.64 ns/call, sum=-20243065.107032
-leafl32_rows: 1000000 iterations, 318.95 ns/call, sum=-26990752.447389
-leafl32_rand: 1000000 iterations, 325.08 ns/call, sum=-76292882.212414
-lookup_hit: 1000000 iterations, 7.63 ns/call, sum=-82095247.705166, hits=999988
-search_deep: 6048 moves, 454119 ns/move, score=148112, tile=8192, leaves=5610232, leaves/move=927.6, values/move=1524.2, chances/move=133.8, branches/move=1524.2
+info(verbose): ./.zig-cache/o/3a7ae0b5675c15b6ffa6c68bb895bb90/bench-forward
+merge: 1000000 iterations, 8.35 ns/call, sum=6265798968
+forward: 1000000 iterations, 3426.42 ns/call, sum=-6747688.764181
+leaf: 1000000 iterations, 721.11 ns/call, sum=-13495377.528257
+leafl32: 1000000 iterations, 308.67 ns/call, sum=-20243065.107032
+leafl32_rows: 1000000 iterations, 340.97 ns/call, sum=-26990752.447389
+leafl32_rand: 1000000 iterations, 351.98 ns/call, sum=-76292882.212414
+lookup_hit: 1000000 iterations, 9.37 ns/call, sum=-82095247.705166, hits=999988
+search_deep: 6048 moves, 488701 ns/move, score=148112, tile=8192, leaves=5610232, leaves/move=927.6, values/move=1524.2, chances/move=133.8, branches/move=1524.2
