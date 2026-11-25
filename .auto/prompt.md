@@ -48,10 +48,13 @@ The score campaign is closed (see "Score campaign history" below); the only open
 - Growing `ValueCache` past 2^16 entries: leaves/move 913.2 -> 903.8 -> 898.6 for 2^17/2^18 while
   the bigger working set slowed `search_deep` by 1.5-5% (2^16 stays).
 - compact base-13 row table (85 KiB) — 1.30x on mergeLine alone, no end-to-end signal
-- keyOf hash rewrite — the hash also seeds the spawn mask, so it changed the moves
+- keyOf hash rewrite *as the spawn seed* — that is policy (#60); the cache-slot hash is free (#75)
 - node TT at 2 ply, f32 weights alone, @Vector(8), 4-byte row entries, w2 row duplication
-- `ValueCache.keyOf` seeds the spawn-sample mask (ai/solver/nn.zig:1341/1343). It is policy:
-  changing the hash changes the moves (148,112 -> 120,992 in run #60). Leave it alone.
+- `ValueCache.keyOfPolicy` seeds the spawn-sample mask (ai/solver/nn.zig:1357/1359). That is
+  policy: changing it changes the moves (148,112 -> 120,992 in run #60). Leave it alone. The
+  cache-slot key (`keyOf`) is *not* policy -- a different slot mapping only changes which boards
+  collide, and a miss recomputes the same value -- so it was replaced by an eight-word fold in #75
+  (4.4-4.7% on every value node's lookup).
 - The leaf is latency-bound, not bandwidth-bound: widening rows, 8-wide vectors, f32-narrowing
   without new arithmetic order, and a "duplicate w2 row" probe all measured neutral or worse.
 - The row-merge table is L1/L2-locality bound (3-byte entries beat 4-byte ones).
