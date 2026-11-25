@@ -1,36 +1,54 @@
-# Autoresearch: raise the 2048 solver's average score (no local-optimum overfit)
+# Autoresearch: cut the solver's per-move latency (strength must not move)
 
 ## Objective
-Maximize the 2-ply (`deep`) average score of the shipped value net on held-out seeds, then
-adopt only nets that also hold up on a second, untouched seed set. The project's shipped
-baseline is nn2 ≈ 113.7k (seed 9000) and 129.5k (seed 9100) at ~2 ms/move native.
+Make the shipped 2-ply (`deep`) evaluation faster per move with the playing strength unchanged.
+The score campaign is closed (see "Score campaign history" below); the only open axis is time.
 
 ## Metrics
-- **Primary**: avg2ply (points, higher better) — 20 games at seed 9200, `resume` 128/32
-- **Secondary**: avg1ply, reach8192 out of 20, ms/move, moves/game
-- Confirmation (only for adoption candidates): SEED=9300 and SEED=9400.
+- **Primary**: ms_per_move on CPU time (user seconds), 1 game at seed 9200, `.auto/measure.sh`.
+  The harness is A/B: it builds the working tree *and* the pre-speed anchor `f07dca1` in a
+  worktree, alternates them, and reports `ratio_worktree_over_ref`; the published metric is
+  `ANCHOR (4.06 ms/move) * ratio`. Use the ratio when the machine is loaded — the absolute
+  second count is only trustworthy on an idle machine.
+- **Strength gate**: `./.auto/score.sh` (env `GAMES=20 SEED=<s>`) on seeds 9000/9200/9300/9400.
+  The four-seed sum must stay within ~±1% of 584,697.0, the pre-speed f64 baseline; every speed
+  experiment so far sits at 585,984-589,883. A speed change that moves the chosen moves is a
+  policy change, not an optimization, and gets reverted.
+- Secondary: leaves/move, moves/game, `bench-forward` `forward:` / `leaf:` / `leafl32:` ns/call.
 
 ## How to Run
-`./.auto/measure.sh <net.bin>` — outputs `METRIC name=number` lines.
-Training (expspawn, 128/32, lr 0.001, par, batch_scale 1 because the variant guard requires it):
-`zig build nn -Doptimize=ReleaseFast -- <games> 0 9200 0.001 1 expspawn 30 <out.bin> <train_seed> par - -`
+- Speed: `./.auto/measure.sh` (prints `METRIC ms_per_move=…` and the ratio parts).
+- Micro-changes: `zig build bench-forward -Doptimize=ReleaseFast`. It times the training-recipe
+  `forward`, the f64 `leaf`, the f32 `leafl32` and `leafl32_rows` **in one process** — use the
+  in-process ratio for anything under ~5%, because cross-process numbers swing 2x under load.
+- Strength: `SEED=9200 GAMES=20 ./.auto/score.sh`.
+- Gate: `scripts/gate.sh fast`, and `zig build test -Dslow-tests=false` must stay green.
+
+## Rules Learned (do not relearn)
+- CPU time, never wall time, and only on an idle machine; check `uptime` first. A foreign
+  `ranking`/`bench` from another worktree at 500% CPU invalidates every absolute number.
+- `ValueCache.keyOf` seeds the spawn-sample mask (ai/solver/nn.zig:1341/1343). It is policy:
+  changing the hash changes the moves (148,112 -> 120,992 in run #60). Leave it alone.
+- The leaf is latency-bound, not bandwidth-bound: widening rows, 8-wide vectors, f32-narrowing
+  without new arithmetic order, and a "duplicate w2 row" probe all measured neutral or worse.
+- The row-merge table is L1/L2-locality bound (3-byte entries beat 4-byte ones).
+- 2-ply interior nodes do not repeat: the node TT saves 1.3% of leaves and loses to its own
+  768 KiB clear.
 
 ## Files in Scope
-- ai/solver/nn.zig — value net, TD variants, expspawn implementation
-- ai/solver/nn_main.zig — CLI, variants, validation, training loop
-- ai/solver/solver.zig — search/eval paths (only if a measured win requires it)
-- ai/solver/nn_weights.bin — shipped weights (never overwrite; candidates in /tmp)
-- .auto/* — session files
+- ai/solver/nn.zig — leaf forward (`forwardLeafF32`, `layer1LeafF32`, `layer2LeafF32`), ValueCache
+- src/core.zig — `slide`/`slideOne`/`canSlide`, `mergeLine` and the row tables
+- ai/solver/bench_forward.zig — the microbenchmark
+- .auto/{measure.sh,ab.sh,score.sh,speed.sh} — harness
+- Never touch ai/solver/nn_weights.bin — speed work must not change the net.
 
-## Off Limits
-- Nothing may break `zig build test` / `scripts/gate.sh`.
-- Do not train or tune on eval seeds 9200, 9300, 9400 or on seed 9000/9100.
-- Do not overwrite ai/solver/nn_weights.bin until a candidate passes the adoption test.
+## Current State (2026-11-25 speed session)
+4.06 -> 0.687 ms/move (5.9x, ratio 0.169) at identical strength. Breakdown of the 0.687 ms:
+leaf forward ~45% (320 ns/call), move generation ~23% (16 table merges per value node),
+leaf cache probe + bookkeeping ~12%, search loops ~9%. The forward is within ~1.5x of the M1
+FMAs issue limit for 128x32, so the remaining wins are per-cent-sized.
 
-## Constraints
-- 128/32 architecture and the existing file format unless an experiment proves otherwise.
-- Use `par` (8 threads) for training; batch_scale 1 with expspawn (guard), sqrt for base.
-- Project budget: one training attempt ≤ 4 h (14,400 s); 60 s/game soft limit.
+## Score campaign history (closed; kept for the record)
 
 ## What's Been Tried
 - Shipped net: base TD(0), 300k games, lr 0.003, par sqrt. nn2 113.7k/129.5k on seeds 9000/9100.
