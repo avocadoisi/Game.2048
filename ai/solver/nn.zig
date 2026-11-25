@@ -1303,6 +1303,25 @@ const Search = struct {
     /// The body of `valueResult` once the four children are known.
     fn valueResultChildren(self: *Search, board: Board, children: *const [4]GameState, results: *const [4]core.MoveResult, depth: u8, cprob: f64) SearchResult {
         var best: f64 = -std.math.inf(f64);
+        if (depth == 1) {
+            // the children sit exactly on the leaf, so `chanceResult` would answer `self.leaf` for
+            // each of them -- and it is a big function that the compiler does not inline here, six
+            // thousand calls a move. Same values, same budget decrements, no call.
+            inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
+                if (results[k].changed) {
+                    const moved = results[k];
+                    const leaf_value = self.leaf(children[k].board);
+                    const reward = if (self.omit_leaf_reward)
+                        0
+                    else
+                        @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+                    best = @max(best, reward + leaf_value);
+                }
+            }
+            const leaf_result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
+            self.nodePut(board, .value, depth, cprob, leaf_result);
+            return leaf_result;
+        }
         inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
             if (results[k].changed) {
                 const moved = results[k];
