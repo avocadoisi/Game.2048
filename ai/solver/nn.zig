@@ -47,6 +47,13 @@ inline fn act(z: f64) f64 {
     return if (z > 0) z else leaky * z;
 }
 
+/// `act` for the f32 nets: `act` takes f64, so calling it on f32 costs two conversions per element
+/// and stops the ReLU from vectorizing. Same value, one sign test.
+inline fn act32(z: f32) f32 {
+    if (comptime leaky == 0) return @max(z, 0);
+    return if (z > 0) z else @as(f32, @floatCast(leaky)) * z;
+}
+
 inline fn actGrad(z: f64, g: f64) f64 {
     return if (z > 0) g else leaky * g;
 }
@@ -740,11 +747,11 @@ const SearchResult = struct { value: f64 = 0, direct_leaf: bool = false };
 pub const leaf_depth: Depth = .{};
 
 /// Bounded transposition table for afterstate values, direct-mapped and deterministic.
-/// shortcut: 2^15 slots (512 KiB) keyed by the board hash and the search depth; a collision drops the
+/// shortcut: 2^16 slots (1 MiB) keyed by the board hash and the search depth; a collision drops the
 /// entry (a miss, never a wrong value), so the table only changes speed, not the chosen move.
 pub const ValueCache = struct {
     /// The cache lives on the stack: wasm gets a smaller one (the 8K-entry version overflowed it).
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 10 else 1 << 15;
+    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 10 else 1 << 16;
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
@@ -3941,7 +3948,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
         }
     }
     var a1: [h1_size]f32 = undefined;
-    for (0..h1_size) |i| a1[i] = @floatCast(act(z1[i]));
+    for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
     var out: f32 = net.b3;
     for (0..h2_size) |j| {
@@ -3951,7 +3958,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
         } else {
             for (0..h1_size) |i| z += net.w2[j][i] * a1[i];
         }
-        out += net.w3[j] * @as(f32, @floatCast(act(z)));
+        out += net.w3[j] * act32(z);
     }
     return out;
 }
@@ -3964,14 +3971,26 @@ fn dotLeafF32(a: []const f32, b: []const f32) f32 {
     var acc1: V = @splat(0);
     var acc2: V = @splat(0);
     var acc3: V = @splat(0);
-    var i: usize = 0;
-    while (i + 16 <= a.len) : (i += 16) {
-        acc0 += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
-        acc1 += @as(V, a[i + 4 ..][0..4].*) * @as(V, b[i + 4 ..][0..4].*);
-        acc2 += @as(V, a[i + 8 ..][0..4].*) * @as(V, b[i + 8 ..][0..4].*);
-        acc3 += @as(V, a[i + 12 ..][0..4].*) * @as(V, b[i + 12 ..][0..4].*);
+    var acc4: V = @splat(0);
+    var acc5: V = @splat(0);
+    var acc6: V = @splat(0);
+    var acc7: V = @splat(0);
+    // `h1_size` is a comptime 128, so the row is one fully unrolled pass of 32 lanes: no loop
+    // bound to test, no induction variable, and eight independent accumulator chains.
+    comptime std.debug.assert(h1_size % 32 == 0);
+    inline for (0..h1_size / 32) |chunk| {
+        const base = chunk * 32;
+        acc0 += @as(V, a[base..][0..4].*) * @as(V, b[base..][0..4].*);
+        acc1 += @as(V, a[base + 4 ..][0..4].*) * @as(V, b[base + 4 ..][0..4].*);
+        acc2 += @as(V, a[base + 8 ..][0..4].*) * @as(V, b[base + 8 ..][0..4].*);
+        acc3 += @as(V, a[base + 12 ..][0..4].*) * @as(V, b[base + 12 ..][0..4].*);
+        acc4 += @as(V, a[base + 16 ..][0..4].*) * @as(V, b[base + 16 ..][0..4].*);
+        acc5 += @as(V, a[base + 20 ..][0..4].*) * @as(V, b[base + 20 ..][0..4].*);
+        acc6 += @as(V, a[base + 24 ..][0..4].*) * @as(V, b[base + 24 ..][0..4].*);
+        acc7 += @as(V, a[base + 28 ..][0..4].*) * @as(V, b[base + 28 ..][0..4].*);
     }
-    var acc = (acc0 + acc1) + (acc2 + acc3);
+    var i: usize = h1_size;
+    var acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
     while (i + 4 <= a.len) : (i += 4) {
         acc += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
     }
@@ -4015,12 +4034,12 @@ pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
         }
     }
     var a1: [h1_size]f32 = undefined;
-    for (0..h1_size) |i| a1[i] = @floatCast(act(z1[i]));
+    for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
     var out: f32 = net.b3;
     for (0..h2_size) |j| {
         const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
-        out += net.w3[j] * @as(f32, @floatCast(act(z)));
+        out += net.w3[j] * act32(z);
     }
     return out;
 }
