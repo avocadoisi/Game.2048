@@ -1399,14 +1399,23 @@ pub fn main(init: std.process.Init) !void {
     }
     const results = results_buf[0..result_count];
     const games = eval_games * seed_ranges;
-    // `mstd` evaluates through the staged value, everything else through the single net
-    const eval_value: nn.Value = if (is_mstd) .{ .staged = staged } else .{ .single = &net };
+    // `mstd` evaluates through the staged value, everything else through the single net — unless
+    // the build asks for f32 weights, in which case the eval runs exactly what `solver.nnValue`
+    // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
+    var net32: nn.Net32 = undefined;
+    const eval_value: nn.Value = if (is_mstd)
+        .{ .staged = staged }
+    else if (comptime nn.f32_weights) blk: {
+        net32 = nn.toF32(&net);
+        break :blk .{ .f32 = &net32 };
+    } else .{ .single = &net };
 
     // Paired comparison: play one game with A (`deep`), then replay the same spawns with B
     // (`deep3`), so both see identical tiles. The per-game difference has much less noise than two
     // independent runs. Opt-in with variant `pair` (train_games 0, eval as usual).
     // A second net, so `pairw` can put a candidate file against the reference on the same spawns.
     var net_b: nn.Net = undefined;
+    var net32_b: nn.Net32 = undefined;
     const pair_b_value: nn.Value = if (is_pairw) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
@@ -1414,6 +1423,10 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         try nn.load(&net_b, init.io, init.gpa, args[11]);
+        if (comptime nn.f32_weights) {
+            net32_b = nn.toF32(&net_b);
+            break :blk .{ .f32 = &net32_b };
+        }
         break :blk .{ .single = &net_b };
     } else eval_value;
     var pair_spec_a: ?NnEvalRow = null;

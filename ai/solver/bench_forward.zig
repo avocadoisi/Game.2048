@@ -27,4 +27,15 @@ pub fn main(init: std.process.Init) !void {
     }
     const leaf_ns = leaf_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     std.debug.print("leaf: {d} iterations, {d:.2} ns/call, sum={d:.6}\n", .{ iterations, @as(f64, @floatFromInt(leaf_ns)) / @as(f64, @floatFromInt(iterations)), sum });
+    // The f32 net is a build option, so its timing line only exists in a `-Dnn-f32` build.
+    if (comptime nn.f32_weights) {
+        const net32 = nn.toF32(&net);
+        const f32_start = std.Io.Clock.awake.now(init.io);
+        for (0..iterations) |i| {
+            board[3][3] = @as(u32, 2) << @as(u5, @intCast(i % 12));
+            sum += nn.forwardLeafF32(&net32, board, &cache);
+        }
+        const f32_ns = f32_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
+        std.debug.print("leafl32: {d} iterations, {d:.2} ns/call, sum={d:.6}\n", .{ iterations, @as(f64, @floatFromInt(f32_ns)) / @as(f64, @floatFromInt(iterations)), sum });
+    }
 }

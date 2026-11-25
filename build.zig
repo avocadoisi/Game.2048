@@ -30,8 +30,10 @@ pub fn build(b: *std.Build) void {
     // 32-wide second layer from dying, which is one candidate explanation for its capacity ceiling.
     const nn_leaky = b.option(f64, "leaky", "leaky-ReLU slope for the value net (default 0 = ReLU)") orelse 0;
     // Evaluate the net from f32 weights instead of f64 (#348). The search is unchanged: only the
-    // leaf arithmetic and the bytes it reads differ.
-    const nn_f32 = b.option(bool, "nn-f32", "evaluate the net from f32 weights (#348)") orelse false;
+    // leaf arithmetic and the bytes it reads differ. On by default because the f32 leaf is 1.4x
+    // faster per move at the same score, and the browser module already shipped f32; `-Dnn-f32=false`
+    // restores the f64 reference (and the exact numbers in docs/solver-history.md).
+    const nn_f32 = b.option(bool, "nn-f32", "evaluate the net from f32 weights (#348)") orelse true;
     // The full-game / training regression tests are the slow part of `zig build test`. The
     // pre-push gate passes -Dslow-tests=false to skip them; CI keeps the default (true) and runs
     // everything. A skipped test returns error.SkipZigTest, so the fast tier still compiles the

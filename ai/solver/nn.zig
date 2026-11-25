@@ -31,8 +31,9 @@ pub const feature_count: u32 = width.feat;
 pub const feature_all = 6;
 /// Score deltas are divided by this before they enter the value target, so values stay near unit scale.
 pub const reward_scale: f64 = 1000;
-/// `-Dnn-f32`: the shipped net is evaluated from `nn_weights.f32.bin` (#348). Off by default, so the
-/// shipped policy code and the f64 weight file stay the reference.
+/// `-Dnn-f32`: the shipped net is evaluated from f32 weights (#348). On by default since the f32
+/// leaf measured 1.4x faster per move at the same score (the browser module always shipped f32);
+/// `-Dnn-f32=false` restores the f64 reference path.
 pub const f32_weights: bool = width.f32_weights;
 
 /// Leaky-ReLU slope (`-Dleaky`, default 0 = the plain ReLU the shipped net uses). Only the activation
@@ -838,6 +839,7 @@ fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, stats: *Stats) f64 {
 fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
     return switch (vfn) {
         .single => |net| forwardLeaf(net, board, cache),
+        .f32 => |net| forwardLeafF32(net, board, cache),
         else => valueAt(vfn, board, cache),
     };
 }
@@ -3954,6 +3956,75 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
     return out;
 }
 
+/// The f32 twin of `dotLeaf`: four independent f32x4 accumulators, merged at the end. One
+/// accumulator serializes 128 FMAs into one chain, which costs far more than the arithmetic.
+fn dotLeafF32(a: []const f32, b: []const f32) f32 {
+    const V = @Vector(4, f32);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    var acc2: V = @splat(0);
+    var acc3: V = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) {
+        acc0 += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+        acc1 += @as(V, a[i + 4 ..][0..4].*) * @as(V, b[i + 4 ..][0..4].*);
+        acc2 += @as(V, a[i + 8 ..][0..4].*) * @as(V, b[i + 8 ..][0..4].*);
+        acc3 += @as(V, a[i + 12 ..][0..4].*) * @as(V, b[i + 12 ..][0..4].*);
+    }
+    var acc = (acc0 + acc1) + (acc2 + acc3);
+    while (i + 4 <= a.len) : (i += 4) {
+        acc += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+/// The f32 leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator,
+/// exactly the shape of `layer1Leaf`.
+fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f32) void {
+    const V = @Vector(4, f32);
+    const rows_per_lane = core.BoardCellCount / 4;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        inline for (0..rows_per_lane) |k| {
+            inline for (0..4) |lane| {
+                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..4].*);
+            }
+        }
+        z1[c..][0..4].* = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    }
+}
+
+/// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
+/// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
+pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
+    for (0..core.BoardCellCount) |cell| {
+        const value = board[cell / core.BoardSize][cell % core.BoardSize];
+        cache.rows[cell] = cell * levels + levelOf(value);
+    }
+    var z1: [h1_size]f32 = undefined;
+    layer1LeafF32(net, &cache.rows, &z1);
+    if (comptime feature_count > 0) {
+        cache.feat = features(board);
+        for (cache.feat, 0..) |f, k| {
+            if (f == 0) continue;
+            const fk: f32 = @floatCast(f);
+            for (0..h1_size) |i| z1[i] += net.wf[k][i] * fk;
+        }
+    }
+    var a1: [h1_size]f32 = undefined;
+    for (0..h1_size) |i| a1[i] = @floatCast(act(z1[i]));
+
+    var out: f32 = net.b3;
+    for (0..h2_size) |j| {
+        const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
+        out += net.w3[j] * @as(f32, @floatCast(act(z)));
+    }
+    return out;
+}
+
 /// f32 weight file (#348): the same 16-byte header with its own magic, then `Net32`'s bytes.
 pub const f32_file_magic = "2048-NF\x00";
 pub const f32_file_len = header_len + @sizeOf(Net32);
@@ -5719,6 +5790,31 @@ test "forwardF32 agrees with forward on every board of a game (#348)" {
                 // differ by rounding only.
                 worst = @max(worst, @abs(forwardF32Impl(&net32, state.board, false) - got));
             }
+            const dir = bestMoveValue(.{ .single = &net }, state, .greedy) orelse break;
+            _ = state.move(dir, rng);
+            boards += 1;
+        }
+    }
+    try std.testing.expect(boards > 100);
+    try std.testing.expect(worst < 1e-3);
+}
+
+test "forwardLeafF32 agrees with forwardF32 on every board of a game" {
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    var prng = std.Random.DefaultPrng.init(9000);
+    const rng = prng.random();
+    var cache: Cache = .{};
+    var worst: f64 = 0;
+    var boards: usize = 0;
+    for (0..2) |_| {
+        var state = core.GameState.gameStart(rng);
+        while (!state.isGameOver()) {
+            const want = forwardF32(&net32, state.board);
+            const got = forwardLeafF32(&net32, state.board, &cache);
+            // The leaf reassociates (four accumulators, chunked first layer), so it matches to
+            // f32 rounding rather than bit-for-bit: 1e-3 stays 1e-4 of a typical value.
+            worst = @max(worst, @abs(got - want));
             const dir = bestMoveValue(.{ .single = &net }, state, .greedy) orelse break;
             _ = state.move(dir, rng);
             boards += 1;

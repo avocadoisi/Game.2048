@@ -2104,7 +2104,9 @@ test "nn2 policy reproduces the same move sequence and score on a fixed seed" {
     try std.testing.expectEqual(@as(u32, 122868), g.score);
     try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
     try std.testing.expectEqual(@as(u32, 5034), g.moves);
-    try std.testing.expectEqual(@as(u64, 10383812049443369385), g.checksum);
+    // Re-recorded when the f32 leaf became the default: score, tile and move count came out
+    // identical and only one near-tie flipped, so this stays a determinism pin, not a strength pin.
+    try std.testing.expectEqual(@as(u64, 11135931659017742141), g.checksum);
 }
 
 test "nn policy parses the weights once per thread, not once per move" {
