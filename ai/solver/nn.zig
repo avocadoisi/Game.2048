@@ -1272,13 +1272,15 @@ const Search = struct {
         if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
         self.stats.value_nodes += 1;
         var best: f64 = -std.math.inf(f64);
-        // Comptime directions: `slideTrusted` folds the direction switch away and each of the four
-        // bodies keeps its own copy of the state in registers.
-        inline for ([_]Direction{ .up, .left, .down, .right }) |d| {
-            var next = state;
-            const moved = next.slideTrusted(d);
-            if (moved.changed) {
-                const continuation = self.chanceResult(next, depth - 1, cprob);
+        // One pass for all four directions: `slideAll` packs the eight line keys the two
+        // orientations need and derives the other eight by nibble reversal, and the four children
+        // it writes are what the loop below evaluates.
+        var children: [4]GameState = undefined;
+        const moved_all = state.slideAll(&children);
+        inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
+            if (moved_all[k].changed) {
+                const moved = moved_all[k];
+                const continuation = self.chanceResult(children[k], depth - 1, cprob);
                 const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
                     0
                 else
