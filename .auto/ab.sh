@@ -2,7 +2,7 @@
 # A/B the serial 2-ply ms/move of the working tree against a git ref, alternately, so clock
 # scaling and contended memory (this box runs other heavy jobs) hit both sides equally.
 #
-# usage: ./.auto/ab.sh [ref]     (env: GAMES=1 REPS=2 SEED=9200 BASE_DIR=.auto/ab-base
+# usage: ./.auto/ab.sh [ref]     (env: GAMES=1 REPS=3 SEED=9200 BASE_DIR=.auto/ab-base
 #                                 ANCHOR=4.06 BASE_REF=<ref>)
 # prints: METRIC cpu_ms_per_move_worktree / _ref / ratio (worktree / ref, <1 is faster) and
 # METRIC ms_per_move = ANCHOR * ratio, i.e. this tree's latency on the scale the 4.06 ms baseline
@@ -12,7 +12,7 @@ set -euo pipefail
 REF="${1:-${BASE_REF:-HEAD}}"
 ANCHOR="${ANCHOR:-4.06}"
 GAMES="${GAMES:-1}"
-REPS="${REPS:-2}"
+REPS="${REPS:-3}"
 SEED="${SEED:-9200}"
 BASE_DIR="${BASE_DIR:-.auto/ab-base}"
 ARGS=(0 "$GAMES" "$SEED" 0.003 1 resume 30 ai/solver/nn_weights.bin 1 - - - 0,2)
@@ -42,7 +42,11 @@ ms_per_move() {
   cpu="$(sed -n 's/^user //p' "$TMP/out")"
   line="$(grep '^nn 2-ply' "$TMP/out" || true)"
   moves="$(sed -n 's/.* moves=\([0-9.]*\) .*/\1/p' <<<"$line")"
-  [ -z "$cpu" ] && { echo "run failed:"; tail -5 "$TMP/out"; exit 1; }
+  [ -z "$cpu" ] && {
+    echo "run failed:"
+    tail -5 "$TMP/out"
+    exit 1
+  }
   local score reach lpm
   score="$(sed -n 's/.* score=\([0-9.]*\) .*/\1/p' <<<"$line")"
   reach="$(sed -n 's#.*reach8192=\([0-9]*\)/.*#\1#p' <<<"$line")"
@@ -59,21 +63,38 @@ WT_EXE="$ROOT/${WT_EXE#./}"
 REF_EXE="$(build "$BASE_DIR" ref)"
 trap 'cd "$ROOT" && git worktree remove --force "$BASE_DIR" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
 
-wt_best="" ref_best="" wt_score="" wt_moves="" wt_reach="" wt_lpm=""
+# The ratio is paired inside each rep (worktree and ref alternate inside one window) and the
+# MEDIAN of the per-rep ratios is published: `min(wt)/min(ref)` lets one lucky ref rep bias the
+# ratio down, which read as a 10% regression for identical code (#61).
+wt_best="" ref_best="" wt_score="" wt_moves="" wt_reach="" wt_lpm="" ratios=""
 for _ in $(seq 1 "$REPS"); do
   res="$(ms_per_move "$ROOT" "$WT_EXE")" || true
   IFS='|' read -r wt wt_score wt_moves wt_reach wt_lpm <<<"$res"
-  case "$wt" in *[0-9]*) ;; *) echo "worktree run failed: $res"; exit 1 ;; esac
+  case "$wt" in *[0-9]*) ;; *)
+    echo "worktree run failed: $res"
+    exit 1
+    ;;
+  esac
   res="$(ms_per_move "$BASE_DIR" "$REF_EXE")" || true
   IFS='|' read -r rf _ _ _ _ <<<"$res"
-  echo "wt=$wt ref=$rf"
+  case "$rf" in *[0-9]*) ;; *)
+    echo "ref run failed: $res"
+    exit 1
+    ;;
+  esac
+  ratio="$(awk -v a="$wt" -v b="$rf" 'BEGIN{printf "%.4f", a / b}')"
+  ratios="$ratios $ratio"
+  echo "wt=$wt ref=$rf ratio=$ratio"
   if [ -z "$wt_best" ] || awk "BEGIN{exit !($wt < $wt_best)}"; then wt_best="$wt"; fi
   if [ -z "$ref_best" ] || awk "BEGIN{exit !($rf < $ref_best)}"; then ref_best="$rf"; fi
 done
 echo "METRIC cpu_ms_per_move_worktree=$wt_best"
 echo "METRIC cpu_ms_per_move_ref=$ref_best"
-awk -v a="$wt_best" -v b="$ref_best" -v anchor="$ANCHOR" \
-  'BEGIN{r = a / b; printf "METRIC ratio_worktree_over_ref=%.3f\nMETRIC ms_per_move=%.3f\n", r, anchor * r}'
+# Word splitting is the point: the ratios arrive as one space-separated string.
+# shellcheck disable=SC2086
+median="$(printf '%s\n' $ratios | sort -g | awk '{v[NR] = $1} END {print (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2}')"
+awk -v r="$median" -v anchor="$ANCHOR" \
+  'BEGIN{printf "METRIC ratio_worktree_over_ref=%.3f\nMETRIC ms_per_move=%.3f\n", r, anchor * r}'
 echo "METRIC avg2ply=$wt_score"
 echo "METRIC reach8192=$wt_reach"
 echo "METRIC leaves_per_move=$wt_lpm"
