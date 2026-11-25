@@ -60,6 +60,12 @@ The score campaign is closed (see "Score campaign history" below); the only open
 - The row-merge table is L1/L2-locality bound (3-byte entries beat 4-byte ones).
 - 2-ply interior nodes do not repeat: the node TT saves 1.3% of leaves and loses to its own
   768 KiB clear.
+- Inlining the leaf probe (hit path inline, miss out of line) measured ~2% same-clock but did not
+  move the harness (#78); retest only on a quiet box.
+- What is left in the move after #77: the leaf forward itself (84% of samples, at the M1's FMA
+  issue limit for 2,176 MACs), the cache probe (~12%, six thousand lookups of a four-round
+  eight-word fold), and the slide (~2.5%). Anything above 5% now needs fewer leaves or fewer
+  FLOPs, i.e. a representation/training decision, not a code change.
 
 ## Files in Scope
 - ai/solver/nn.zig — leaf forward (`forwardLeafF32`, `layer1LeafF32`, `layer2LeafF32`), ValueCache
