@@ -27,6 +27,16 @@ The score campaign is closed (see "Score campaign history" below); the only open
 ## Rules Learned (do not relearn)
 - CPU time, never wall time, and only on an idle machine; check `uptime` first. A foreign
   `ranking`/`bench` from another worktree at 500% CPU invalidates every absolute number.
+- NOISE FLOOR (#62): the same unchanged tree measured ratio 0.169 twice, then 0.181/0.187 an hour
+  later with the anchor ref itself 8-12% slower — so even the paired ratio carries ~7% drift on a
+  loaded box. Use `bench-forward` (both variants in one process) for anything under 5%, and treat
+  the end-to-end ratio as a >=10% detector only. The compact base-13 row table (#61: 1.30x faster in
+  isolation, "10% slower" end to end) is therefore unresolved but not worth 85 KiB of extra table.
+
+## Measured, no gain (do not retry)
+- compact base-13 row table (85 KiB) — 1.30x on mergeLine alone, no end-to-end signal
+- keyOf hash rewrite — the hash also seeds the spawn mask, so it changed the moves
+- node TT at 2 ply, f32 weights alone, @Vector(8), 4-byte row entries, w2 row duplication
 - `ValueCache.keyOf` seeds the spawn-sample mask (ai/solver/nn.zig:1341/1343). It is policy:
   changing the hash changes the moves (148,112 -> 120,992 in run #60). Leave it alone.
 - The leaf is latency-bound, not bandwidth-bound: widening rows, 8-wide vectors, f32-narrowing
