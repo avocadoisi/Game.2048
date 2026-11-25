@@ -1272,16 +1272,19 @@ const Search = struct {
         if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
         self.stats.value_nodes += 1;
         var best: f64 = -std.math.inf(f64);
-        for ([_]Direction{ .up, .left, .down, .right }) |d| {
+        // Comptime directions: `slideTrusted` folds the direction switch away and each of the four
+        // bodies keeps its own copy of the state in registers.
+        inline for ([_]Direction{ .up, .left, .down, .right }) |d| {
             var next = state;
             const moved = next.slideTrusted(d);
-            if (!moved.changed) continue;
-            const continuation = self.chanceResult(next, depth - 1, cprob);
-            const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
-                0
-            else
-                @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
-            best = @max(best, reward + continuation.value);
+            if (moved.changed) {
+                const continuation = self.chanceResult(next, depth - 1, cprob);
+                const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
+                    0
+                else
+                    @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+                best = @max(best, reward + continuation.value);
+            }
         }
         const result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
         self.nodePut(state.board, .value, depth, cprob, result);
