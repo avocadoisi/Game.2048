@@ -19,3 +19,17 @@ The list below is only what still has a mechanism behind it.
 - 60-game pairw (needs 2 sigma at the docs' bar; 40 games already gives 2.38 sigma, so only for a
   formal record).
 - `-Dfeat` at 300k: closed at 100k (feat helps at 20k, gone by 100k; `par`+feat refused).
+
+## Speed session (2026-11-25, latency 4.06 -> 0.687 ms/move)
+- [ ] Sibling leaves through one pipelined forward: at a chance(0) node the two sampled spawns
+      differ in one cell, so (a) z1_B = z1_A - w1[rowA] + w1[rowB] saves 14 of 16 row adds and
+      (b) interleaving the two layer-2 loops fills the FMA latency bubble. Worth ~5% of the move
+      (forward 320 ns, ~60% of sibling pairs both miss). Needs a paired-leaf API in nn.zig.
+- [ ] Root-parallel search on native (4 root directions are independent, deterministic if joined in
+      order). Potentially 2.5-3x per move, but the shared `nodes_left` budget and `out_of_budget`
+      make the iteration order matter, so it needs a per-branch budget first. The browser build
+      cannot use it.
+- [ ] base-13 row table (85 KiB): measured 1.30x on mergeLine alone but no end-to-end signal under
+      the box's 7% noise. Revisit only if a quiet machine appears.
+- [ ] If a quiet box appears: re-run the four-seed strength gate and #61's compact table, then
+      confirm 0.687.

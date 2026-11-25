@@ -708,7 +708,7 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
 
 /// Search statistics for one move: afterstate evaluations and value-cache hits, plus the interior-node
 /// lookups of the transposition table (both counters stay 0 when it is off).
-pub const Stats = struct { leaves: u64 = 0, hits: u64 = 0, node_probes: u64 = 0, node_hits: u64 = 0 };
+pub const Stats = struct { leaves: u64 = 0, hits: u64 = 0, node_probes: u64 = 0, node_hits: u64 = 0, chance_nodes: u64 = 0, branches: u64 = 0, value_nodes: u64 = 0 };
 
 /// Default seed of the per-chance-node spawn sampler. Any fixed value does; it only has to make a sampled
 /// run reproducible, so an A/B on the same spawn tape sees only the policy difference.
@@ -1270,6 +1270,7 @@ const Search = struct {
     fn valueResult(self: *Search, state: GameState, depth: u8, cprob: f64) SearchResult {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
         if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
+        self.stats.value_nodes += 1;
         var best: f64 = -std.math.inf(f64);
         for ([_]Direction{ .up, .left, .down, .right }) |d| {
             var next = state;
@@ -1322,6 +1323,8 @@ const Search = struct {
             }
         }
         std.debug.assert(count <= max_chance_branches);
+        self.stats.chance_nodes += 1;
+        self.stats.branches += count;
         // the mass cut drops the smallest branches first, the fixed cut its usual depth > 1 way
         var dropped: [max_chance_branches]bool = @splat(false);
         _ = massCutMask(branches[0..count], self.mass_cutoff, &dropped);
@@ -1901,6 +1904,10 @@ pub const PlayResult = struct {
     /// `Options.node_tt = false`).
     node_probes: u64 = 0,
     node_hits: u64 = 0,
+    /// Interior value and chance nodes expanded, and the spawn branches they enumerated.
+    value_nodes: u64 = 0,
+    chance_nodes: u64 = 0,
+    branches: u64 = 0,
     /// The board the game ended on (the tape replay test compares it). Zero for callers that
     /// build a `PlayResult` without playing (the expectimax row of `nn_main`).
     board: Board = std.mem.zeroes(Board),
@@ -1950,12 +1957,15 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
         stats.hits += move_stats.hits;
+        stats.value_nodes += move_stats.value_nodes;
+        stats.chance_nodes += move_stats.chance_nodes;
+        stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
         _ = state.move(dir, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// One spawn of a game: a board-independent random pick and which of the two values the tile had.
@@ -2115,13 +2125,16 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
         stats.hits += move_stats.hits;
+        stats.value_nodes += move_stats.value_nodes;
+        stats.chance_nodes += move_stats.chance_nodes;
+        stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
         const result = state.slide(dir);
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// Paired comparison of two policies on the same spawn tape: `diffs[i]` is `score_b - score_a`

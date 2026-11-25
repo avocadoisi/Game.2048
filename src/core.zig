@@ -76,13 +76,26 @@ pub const GameState = struct {
         var score_delta: u32 = 0;
 
         for (0..BoardSize) |line_index| {
-            var line: [BoardSize]Tile = undefined;
-            for (&line, 0..) |*cell, offset| {
+            // Pack the line key while reading the board, then merge through the table: the merged
+            // row comes back with no `[4]Tile` in between, and `dirty` marks a tile the table
+            // cannot encode (anything but 0 or a power of two).
+            var key: u16 = 0;
+            var dirty: u32 = 0;
+            for (0..BoardSize) |offset| {
                 const p = cellAt(direction, line_index, offset);
-                cell.* = self.board[p.row][p.col];
+                const value = self.board[p.row][p.col];
+                dirty |= value & (value -% 1);
+                const exp: u16 = @as(u4, @truncate(@ctz(value)));
+                key |= exp << @intCast(offset * 4);
             }
-
-            const merged = mergeLine(line);
+            const merged = if (dirty != 0) blk: {
+                var line: [BoardSize]Tile = undefined;
+                for (&line, 0..) |*cell, offset| {
+                    const p = cellAt(direction, line_index, offset);
+                    cell.* = self.board[p.row][p.col];
+                }
+                break :blk mergeLine(line);
+            } else mergeKey(key);
             for (merged.line, 0..) |value, offset| {
                 const p = cellAt(direction, line_index, offset);
                 self.board[p.row][p.col] = value;
@@ -217,22 +230,30 @@ pub fn maxTile(board: Board) Tile {
 }
 
 /// Slide tiles toward index 0 and merge each equal pair once (left-to-right).
-/// Uses a precomputed table when every tile is a power of two below 65536; otherwise the
+/// Uses a precomputed table when every tile is a power of two the table can encode; otherwise the
 /// general path (`mergeLineSlow`) runs, so odd tile values still behave the same.
 pub fn mergeLine(line: [BoardSize]Tile) MergeResult {
     // Packing has no branch: `@ctz(0)` is 32, whose low nibble is 0, so an empty cell lands in the
-    // key as 0 exactly as the explicit zero case did. Values the table cannot encode only reach the
-    // key through their low nibble, which the `bad` flag discards anyway. Anything the table cannot encode (a tile above
-    // 32768, or a non-power-of-two tile) only sets `bad`, which the single branch below consumes.
+    // key as 0 exactly as the explicit zero case did. `dirty` collects "not a power of two" with a
+    // subtraction and an OR per cell; a tile whose exponent does not fit four bits (65536 and up)
+    // is caught by `rowOverflows` instead.
     var key: u16 = 0;
-    var bad = false;
+    var dirty: u32 = 0;
     inline for (line, 0..) |value, i| {
-        bad = bad or (value > 32768) or (@popCount(value) > 1);
+        dirty |= value & (value -% 1);
         const exp: u16 = @as(u4, @truncate(@ctz(value)));
         key |= exp << @intCast(i * 4);
     }
+    if (dirty != 0) return mergeLineSlow(line);
+    return mergeKey(key);
+}
+
+/// The table lookup for a packed line key whose tiles are all powers of two. Kept apart from
+/// `mergeLine` so `GameState.slide` can pack the key while reading the board and never build the
+/// four-tile line: the slide runs ~24k times per searched move.
+inline fn mergeKey(key: u16) MergeResult {
+    if (rowOverflows(key)) return mergeLineSlow(lineFromKey(key));
     const bytes = row_table[key];
-    if (bad or rowOverflows(key)) return mergeLineSlow(line);
     const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
     const first: u8 = bytes[2] & 0xf;
     const second: u8 = bytes[2] >> 4;
@@ -333,6 +354,17 @@ const row_tables: RowTables = blk: {
     }
     break :blk t;
 };
+
+/// The four tiles a packed key describes; only called on the slow path, where every tile is a power
+/// of two the table cannot encode.
+fn lineFromKey(key: u16) [BoardSize]Tile {
+    var line: [BoardSize]Tile = undefined;
+    for (&line, 0..) |*cell, i| {
+        const exp: u4 = @truncate(key >> @intCast(i * 4));
+        cell.* = if (exp == 0) 0 else @as(Tile, 1) << exp;
+    }
+    return line;
+}
 
 fn mergeLineSlow(line: [BoardSize]Tile) MergeResult {
     var packed_tiles: [BoardSize]Tile = @splat(0);
