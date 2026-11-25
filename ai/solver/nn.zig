@@ -202,28 +202,82 @@ fn dotSimd(a: []const f64, b: []const f64) f64 {
 
 /// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
 pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
-    return forwardImpl(net, board, cache, width.simd, width.simd);
+    const mode: ForwardMode = if (width.simd) .simd else .scalar;
+    return forwardImpl(net, board, cache, mode, mode);
 }
 
-/// The search's leaf: the same net, always with the f64x4 second-layer dot (~3.8x the scalar
-/// loop). The four lanes keep their own partial sums, so a value differs from `forward`'s by
-/// rounding (~1e-16) and never by more; moves are pinned by the goldens.
+/// How the first layer's row add and the second layer's dot are computed.
+///   scalar: the reference recipe, in the order the training weights reproduce from.
+///   simd:   f64x4 with the same summation order (bit-identical to `scalar`).
+///   leaf:   f64x4 with four independent accumulators, so neither the 16-row add chain nor the
+///           32-lane dot chain stalls on the FP add/FMA latency. This reassociates both sums
+///           (values move by ~1e-16), which only the search leaf does: a leaf runs millions of
+///           times per game, while training keeps `forward` scalar.
+const ForwardMode = enum { scalar, simd, leaf };
+
+/// The search's leaf: the leaf-mode forward (~2.5x the scalar recipe).
 pub fn forwardLeaf(net: *const Net, board: Board, cache: *Cache) f64 {
-    return forwardImpl(net, board, cache, true, true);
+    return forwardImpl(net, board, cache, .leaf, .leaf);
 }
 
-fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd_rows: bool, comptime simd_dot: bool) f64 {
+/// f64x4 dot with four independent accumulators: a single accumulator is a 32-long chain of
+/// dependent FMAs, which leaves the FP pipes idle for ~2/3 of the loop.
+fn dotLeaf(a: []const f64, b: []const f64) f64 {
+    const V = @Vector(4, f64);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    var acc2: V = @splat(0);
+    var acc3: V = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) {
+        acc0 += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+        acc1 += @as(V, a[i + 4 ..][0..4].*) * @as(V, b[i + 4 ..][0..4].*);
+        acc2 += @as(V, a[i + 8 ..][0..4].*) * @as(V, b[i + 8 ..][0..4].*);
+        acc3 += @as(V, a[i + 12 ..][0..4].*) * @as(V, b[i + 12 ..][0..4].*);
+    }
+    var acc = (acc0 + acc1) + (acc2 + acc3);
+    while (i + 4 <= a.len) : (i += 4) {
+        acc += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+/// The leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator, so
+/// the chunk is four 4-long chains instead of one 16-long chain of dependent adds.
+fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64) void {
+    const V = @Vector(4, f64);
+    const rows_per_lane = core.BoardCellCount / 4;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        inline for (0..rows_per_lane) |k| {
+            inline for (0..4) |lane| {
+                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..4].*);
+            }
+        }
+        z1[c..][0..4].* = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    }
+}
+
+fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode: ForwardMode, comptime dot_mode: ForwardMode) f64 {
     for (0..core.BoardCellCount) |cell| {
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
     }
-    cache.z1 = net.b1;
-    for (cache.rows) |row| {
-        if (comptime simd_rows) {
-            accumulateRowsSimd(&cache.z1, &net.w1[row]);
-        } else {
-            for (0..h1_size) |i| cache.z1[i] += net.w1[row][i];
-        }
+    switch (rows_mode) {
+        .leaf => layer1Leaf(net, &cache.rows, &cache.z1),
+        .scalar, .simd => {
+            cache.z1 = net.b1;
+            for (cache.rows) |row| {
+                if (comptime rows_mode == .simd) {
+                    accumulateRowsSimd(&cache.z1, &net.w1[row]);
+                } else {
+                    for (0..h1_size) |i| cache.z1[i] += net.w1[row][i];
+                }
+            }
+        },
     }
     if (comptime feature_count > 0) {
         cache.feat = features(board);
@@ -237,10 +291,12 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd_rows:
     var out = net.b3;
     for (0..h2_size) |j| {
         var z = net.b2[j];
-        if (comptime simd_dot) {
-            z += dotSimd(&net.w2[j], &cache.a1);
-        } else {
-            for (0..h1_size) |i| z += net.w2[j][i] * cache.a1[i];
+        switch (dot_mode) {
+            .leaf => z += dotLeaf(&net.w2[j], &cache.a1),
+            .simd => z += dotSimd(&net.w2[j], &cache.a1),
+            .scalar => for (0..h1_size) |i| {
+                z += net.w2[j][i] * cache.a1[i];
+            },
         }
         cache.z2[j] = z;
         cache.a2[j] = act(z);
@@ -3999,8 +4055,8 @@ test "SIMD input forward matches scalar activations on varied boards (#317)" {
         };
         var scalar: Cache = .{};
         var vector: Cache = .{};
-        const a = forwardImpl(&net, board, &scalar, false, false);
-        const b = forwardImpl(&net, board, &vector, true, true);
+        const a = forwardImpl(&net, board, &scalar, .scalar, .scalar);
+        const b = forwardImpl(&net, board, &vector, .simd, .simd);
         try expectClose(a, b);
         try std.testing.expectEqualSlices(usize, &scalar.rows, &vector.rows);
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
@@ -4022,7 +4078,7 @@ test "SIMD input forward matches scalar with shipped weights (#317)" {
         };
         var scalar: Cache = .{};
         var vector: Cache = .{};
-        try expectClose(forwardImpl(&net, board, &scalar, false, false), forwardImpl(&net, board, &vector, true, true));
+        try expectClose(forwardImpl(&net, board, &scalar, .scalar, .scalar), forwardImpl(&net, board, &vector, .simd, .simd));
         // the first layer is lane-independent and stays bit-identical; only the dot reassociates
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
         for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);

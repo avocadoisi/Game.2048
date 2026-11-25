@@ -11,6 +11,8 @@ pub fn main(init: std.process.Init) !void {
     var cache: nn.Cache = .{};
     var sum: f64 = 0;
     const iterations: usize = 1_000_000;
+    // `forward` is the recipe (what training runs, scalar unless -Dnn-simd), `leaf` is what the
+    // search pays for every position it evaluates.
     const start = std.Io.Clock.awake.now(init.io);
     for (0..iterations) |i| {
         board[3][3] = @as(u32, 2) << @as(u5, @intCast(i % 12));
@@ -18,4 +20,11 @@ pub fn main(init: std.process.Init) !void {
     }
     const ns = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     std.debug.print("forward: {d} iterations, {d:.2} ns/call, sum={d:.6}\n", .{ iterations, @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(iterations)), sum });
+    const leaf_start = std.Io.Clock.awake.now(init.io);
+    for (0..iterations) |i| {
+        board[3][3] = @as(u32, 2) << @as(u5, @intCast(i % 12));
+        sum += nn.forwardLeaf(&net, board, &cache);
+    }
+    const leaf_ns = leaf_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
+    std.debug.print("leaf: {d} iterations, {d:.2} ns/call, sum={d:.6}\n", .{ iterations, @as(f64, @floatFromInt(leaf_ns)) / @as(f64, @floatFromInt(iterations)), sum });
 }

@@ -47,7 +47,7 @@ best_ns_per_call() {
     ns="$(awk -v c="$cpu" 'BEGIN{printf "%.2f", c * 1000}')"
     if [ -z "$best" ] || awk "BEGIN{exit !($ns < $best)}"; then best="$ns"; fi
   done
-  grep '^forward:' "$TMP/out" || true
+  grep -E '^(forward|leaf):' "$TMP/out" || true
   printf '%s' "$best"
 }
 
