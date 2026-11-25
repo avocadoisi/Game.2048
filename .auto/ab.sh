@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# A/B the serial 2-ply ms/move of the working tree against a git ref, alternately, so clock
+# scaling and contended memory (this box runs other heavy jobs) hit both sides equally.
+#
+# usage: ./.auto/ab.sh [ref]     (env: GAMES=1 REPS=2 SEED=9200 BASE_DIR=.auto/ab-base
+#                                 ANCHOR=4.06 BASE_REF=<ref>)
+# prints: METRIC cpu_ms_per_move_worktree / _ref / ratio (worktree / ref, <1 is faster) and
+# METRIC ms_per_move = ANCHOR * ratio, i.e. this tree's latency on the scale the 4.06 ms baseline
+# was logged on. Anchoring to a fixed ref makes runs separated by hours comparable even when the
+# box is busy: both sides of every ratio are measured in the same window.
+set -euo pipefail
+REF="${1:-${BASE_REF:-HEAD}}"
+ANCHOR="${ANCHOR:-4.06}"
+GAMES="${GAMES:-1}"
+REPS="${REPS:-2}"
+SEED="${SEED:-9200}"
+BASE_DIR="${BASE_DIR:-.auto/ab-base}"
+ARGS=(0 "$GAMES" "$SEED" 0.003 1 resume 30 ai/solver/nn_weights.bin 1 - - - 0,2)
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+exe_from_log() {
+  sed -n "s#^info(verbose): \([^ ]*/nn\)\$#\1#p; s#^info(verbose): \([^ ]*/nn\) .*#\1#p" "$1" | tail -1
+}
+
+# build <dir> <args...>: build + first run in <dir>, echo the absolute exe path.
+build() {
+  local dir="$1"
+  shift
+  (cd "$ROOT" && git worktree remove --force "$dir" >/dev/null 2>&1 || true)
+  git worktree add --force --detach "$dir" "$REF" >/dev/null
+  (cd "$dir" && zig build nn -Doptimize=ReleaseFast --verbose -- "${ARGS[@]}" >/dev/null 2>"$TMP/build-ref")
+  local exe
+  exe="$(exe_from_log "$TMP/build-ref")"
+  printf '%s/%s' "$(cd "$dir" && pwd)" "${exe#./}"
+}
+
+# ms_per_move <dir> <exe>: one timed run; prints ms/move|score|moves|reach8192.
+ms_per_move() {
+  local dir="$1" exe="$2" cpu moves line
+  (cd "$dir" && /usr/bin/time -p "$exe" "${ARGS[@]}") >"$TMP/out" 2>&1 || true
+  cpu="$(sed -n 's/^user //p' "$TMP/out")"
+  line="$(grep '^nn 2-ply' "$TMP/out" || true)"
+  moves="$(sed -n 's/.* moves=\([0-9.]*\) .*/\1/p' <<<"$line")"
+  [ -z "$cpu" ] && { echo "run failed:"; tail -5 "$TMP/out"; exit 1; }
+  local score reach
+  score="$(sed -n 's/.* score=\([0-9.]*\) .*/\1/p' <<<"$line")"
+  reach="$(sed -n 's#.*reach8192=\([0-9]*\)/.*#\1#p' <<<"$line")"
+  # ms|score|moves|reach: the caller runs in a subshell, so values travel on stdout
+  printf '%s|%s|%s|%s' "$(awk -v c="$cpu" -v m="$moves" 'BEGIN{printf "%.3f", c * 1000 / m}')" \
+    "$score" "$moves" "$reach"
+}
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+WT_EXE="$(cd "$ROOT" && zig build nn -Doptimize=ReleaseFast --verbose -- "${ARGS[@]}" >/dev/null 2>"$TMP/build-wt" && exe_from_log "$TMP/build-wt")"
+WT_EXE="$ROOT/${WT_EXE#./}"
+REF_EXE="$(build "$BASE_DIR" ref)"
+trap 'cd "$ROOT" && git worktree remove --force "$BASE_DIR" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
+
+wt_best="" ref_best="" wt_score="" wt_moves="" wt_reach=""
+for _ in $(seq 1 "$REPS"); do
+  res="$(ms_per_move "$ROOT" "$WT_EXE")" || true
+  IFS='|' read -r wt wt_score wt_moves wt_reach <<<"$res"
+  case "$wt" in *[0-9]*) ;; *) echo "worktree run failed: $res"; exit 1 ;; esac
+  res="$(ms_per_move "$BASE_DIR" "$REF_EXE")" || true
+  IFS='|' read -r rf _ _ _ <<<"$res"
+  echo "wt=$wt ref=$rf"
+  if [ -z "$wt_best" ] || awk "BEGIN{exit !($wt < $wt_best)}"; then wt_best="$wt"; fi
+  if [ -z "$ref_best" ] || awk "BEGIN{exit !($rf < $ref_best)}"; then ref_best="$rf"; fi
+done
+echo "METRIC cpu_ms_per_move_worktree=$wt_best"
+echo "METRIC cpu_ms_per_move_ref=$ref_best"
+awk -v a="$wt_best" -v b="$ref_best" -v anchor="$ANCHOR" \
+  'BEGIN{r = a / b; printf "METRIC ratio_worktree_over_ref=%.3f\nMETRIC ms_per_move=%.3f\n", r, anchor * r}'
+echo "METRIC avg2ply=$wt_score"
+echo "METRIC reach8192=$wt_reach"
+echo "METRIC moves=$wt_moves"

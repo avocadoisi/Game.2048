@@ -40,6 +40,9 @@ pub const f32_weights: bool = width.f32_weights;
 pub const leaky: f64 = width.leaky;
 
 inline fn act(z: f64) f64 {
+    // Plain ReLU (`leaky == 0`) is `max`: no branch to mispredict on a 128-wide layer whose
+    // signs are essentially random. The value is the same for every finite z (z > 0 ? z : 0).
+    if (comptime leaky == 0) return @max(z, 0);
     return if (z > 0) z else leaky * z;
 }
 
@@ -172,29 +175,51 @@ pub fn features(board: Board) [feature_count]f64 {
 
 /// Each lane follows the same row-addition order as the scalar loop.
 fn accumulateRowsSimd(dst: []f64, src: []const f64) void {
-    const V = @Vector(2, f64);
+    const V = @Vector(4, f64);
     var i: usize = 0;
-    while (i + 2 <= dst.len) : (i += 2) {
-        const a: V = dst[i..][0..2].*;
-        const b: V = src[i..][0..2].*;
-        dst[i..][0..2].* = a + b;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const a: V = dst[i..][0..4].*;
+        const b: V = src[i..][0..4].*;
+        dst[i..][0..4].* = a + b;
     }
     while (i < dst.len) : (i += 1) dst[i] += src[i];
 }
 
-/// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
-pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
-    return forwardImpl(net, board, cache, width.simd);
+/// f64x4 dot product: the vector lanes keep their own partial sums, the tail is scalar.
+fn dotSimd(a: []const f64, b: []const f64) f64 {
+    const V = @Vector(4, f64);
+    var acc: V = @splat(0);
+    var i: usize = 0;
+    while (i + 4 <= a.len) : (i += 4) {
+        const x: V = a[i..][0..4].*;
+        const y: V = b[i..][0..4].*;
+        acc += x * y;
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
 }
 
-fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd: bool) f64 {
+/// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
+pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
+    return forwardImpl(net, board, cache, width.simd, width.simd);
+}
+
+/// The search's leaf: the same net, always with the f64x4 second-layer dot (~3.8x the scalar
+/// loop). The four lanes keep their own partial sums, so a value differs from `forward`'s by
+/// rounding (~1e-16) and never by more; moves are pinned by the goldens.
+pub fn forwardLeaf(net: *const Net, board: Board, cache: *Cache) f64 {
+    return forwardImpl(net, board, cache, true, true);
+}
+
+fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd_rows: bool, comptime simd_dot: bool) f64 {
     for (0..core.BoardCellCount) |cell| {
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
     }
     cache.z1 = net.b1;
     for (cache.rows) |row| {
-        if (comptime simd) {
+        if (comptime simd_rows) {
             accumulateRowsSimd(&cache.z1, &net.w1[row]);
         } else {
             for (0..h1_size) |i| cache.z1[i] += net.w1[row][i];
@@ -212,7 +237,11 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd: bool
     var out = net.b3;
     for (0..h2_size) |j| {
         var z = net.b2[j];
-        for (0..h1_size) |i| z += net.w2[j][i] * cache.a1[i];
+        if (comptime simd_dot) {
+            z += dotSimd(&net.w2[j], &cache.a1);
+        } else {
+            for (0..h1_size) |i| z += net.w2[j][i] * cache.a1[i];
+        }
         cache.z2[j] = z;
         cache.a2[j] = act(z);
         out += net.w3[j] * cache.a2[j];
@@ -741,10 +770,20 @@ pub const ValueCache = struct {
 fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, stats: *Stats) f64 {
     var cache: Cache = .{};
     stats.leaves += 1;
-    if (!sym_leaf) return valueAt(vfn, board, &cache);
+    if (!sym_leaf) return leafValueFast(vfn, board, &cache);
     var total: f64 = 0;
-    for (0..symmetry_count) |k| total += valueAt(vfn, transformBoard(k, board), &cache);
+    for (0..symmetry_count) |k| total += leafValueFast(vfn, transformBoard(k, board), &cache);
     return total / @as(f64, @floatFromInt(symmetry_count));
+}
+
+/// The single-forward leaf, delegated to `forwardLeaf` (always the f64x4 second layer): a leaf is
+/// evaluated millions of times per game. Training keeps calling `forward`, so the shipped weights
+/// still reproduce bit-for-bit from the scalar recipe; only the search's arithmetic order changes.
+fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
+    return switch (vfn) {
+        .single => |net| forwardLeaf(net, board, cache),
+        else => valueAt(vfn, board, cache),
+    };
 }
 
 /// Per-thread cache reused across moves. A value is a pure function of the board and
@@ -3925,6 +3964,13 @@ test "parallel nn games match the serial loop over 8 seeds" {
     for (out, 0..) |res, i| try std.testing.expectEqual(playSeed(&net, i), res);
 }
 
+/// Scalar and vector values agree to rounding, not bit-for-bit: the second layer's dot keeps four
+/// independent lane sums and adds them at the end for the ~3.8x faster leaf. Values are unit-scale,
+/// so 1e-9 is far above the reassociation error (~1e-16) and far below a policy-relevant change.
+fn expectClose(expected: f64, actual: f64) !void {
+    try std.testing.expectApproxEqAbs(expected, actual, 1e-9);
+}
+
 test "SIMD input accumulation preserves scalar order and handles odd lengths (#317)" {
     var scalar = [_]f64{ 1.0, -2.0, 1e-12, 4.0, -5.0 };
     var vector = scalar;
@@ -3953,14 +3999,14 @@ test "SIMD input forward matches scalar activations on varied boards (#317)" {
         };
         var scalar: Cache = .{};
         var vector: Cache = .{};
-        const a = forwardImpl(&net, board, &scalar, false);
-        const b = forwardImpl(&net, board, &vector, true);
-        try std.testing.expectEqual(a, b);
+        const a = forwardImpl(&net, board, &scalar, false, false);
+        const b = forwardImpl(&net, board, &vector, true, true);
+        try expectClose(a, b);
         try std.testing.expectEqualSlices(usize, &scalar.rows, &vector.rows);
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
         try std.testing.expectEqualSlices(f64, &scalar.a1, &vector.a1);
-        try std.testing.expectEqualSlices(f64, &scalar.z2, &vector.z2);
-        try std.testing.expectEqualSlices(f64, &scalar.a2, &vector.a2);
+        for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);
+        for (scalar.a2, vector.a2) |x, y| try expectClose(x, y);
     }
 }
 
@@ -3976,9 +4022,10 @@ test "SIMD input forward matches scalar with shipped weights (#317)" {
         };
         var scalar: Cache = .{};
         var vector: Cache = .{};
-        try std.testing.expectEqual(forwardImpl(&net, board, &scalar, false), forwardImpl(&net, board, &vector, true));
+        try expectClose(forwardImpl(&net, board, &scalar, false, false), forwardImpl(&net, board, &vector, true, true));
+        // the first layer is lane-independent and stays bit-identical; only the dot reassociates
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
-        try std.testing.expectEqualSlices(f64, &scalar.z2, &vector.z2);
+        for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);
     }
 }
 
@@ -4995,7 +5042,7 @@ test "value cache keeps one entry per board and search depth (#157)" {
     var cache: ValueCache = .{};
     var stats: Stats = .{};
     var scratch: Cache = .{};
-    const plain = forward(&net, sample_board, &scratch);
+    const plain = forwardLeaf(&net, sample_board, &scratch);
     // the leaf itself is depth-free, so both depths give the same number ...
     try std.testing.expectEqual(plain, cache.getValueAtDepth(vfn, sample_board, ply2, &stats));
     try std.testing.expectEqual(plain, cache.getValueAtDepth(vfn, sample_board, ply3, &stats));
@@ -5319,7 +5366,7 @@ test "value cache returns the forward value and counts leaf evaluations" {
     var cache: ValueCache = .{};
     var stats: Stats = .{};
     var scratch: Cache = .{};
-    const plain = forward(&net, sample_board, &scratch);
+    const plain = forwardLeaf(&net, sample_board, &scratch);
     try std.testing.expectEqual(plain, cache.get(&net, sample_board, &stats));
     try std.testing.expectEqual(@as(u64, 1), stats.leaves);
     try std.testing.expectEqual(@as(u64, 0), stats.hits);
@@ -5386,8 +5433,8 @@ test "value cache slot collision drops the entry, never returns a wrong value (#
     var cache: ValueCache = .{};
     var stats: Stats = .{};
     var scratch: Cache = .{};
-    const va = forward(&net, a_board, &scratch);
-    const vb = forward(&net, b_board, &scratch);
+    const va = forwardLeaf(&net, a_board, &scratch);
+    const vb = forwardLeaf(&net, b_board, &scratch);
     try std.testing.expectEqual(va, cache.get(&net, a_board, &stats));
     try std.testing.expectEqual(@as(u64, 1), stats.leaves);
     // the colliding slot must be treated as a miss: a fresh evaluation, never board a's value
@@ -7057,7 +7104,7 @@ test "sym_leaf=false keeps the single-forward leaf and its own cache entry (#178
     var prng = std.Random.DefaultPrng.init(178);
     const net = Net.init(prng.random());
     var scratch: Cache = .{};
-    const plain = forward(&net, sample_board, &scratch);
+    const plain = forwardLeaf(&net, sample_board, &scratch);
     var cache: ValueCache = .{};
     // the default search is the pre-#178 one: one forward pass, the same value as before
     var search: Search = .{ .vfn = .{ .single = &net }, .cache = &cache, .ply = 2 };
