@@ -832,7 +832,10 @@ pub const ValueCache = struct {
 /// over the 8 dihedral transforms (`symmetryMap`), so one leaf costs `symmetry_count` forward passes
 /// instead of one.
 fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, stats: *Stats) f64 {
-    var cache: Cache = .{};
+    // `= .{}` zeroes the whole 2.3 KiB `Cache` on every leaf -- ~900 times per move -- although each
+    // field is written before it is read (`forwardImpl` fills rows, z1, a1 and out). `undefined` is
+    // therefore just as safe and costs nothing.
+    var cache: Cache = undefined;
     stats.leaves += 1;
     if (!sym_leaf) return leafValueFast(vfn, board, &cache);
     var total: f64 = 0;
