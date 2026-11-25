@@ -62,8 +62,16 @@ pub const GameState = struct {
         return result;
     }
 
-    /// Slide and merge without spawning a tile (used by search).
+    /// Slide and merge without spawning a tile (used by search). The direction is comptime-known in
+    /// the worker, so the per-cell index mapping folds to constants instead of eight `switch` reads
+    /// per line: the search slides four directions for every board it visits.
     pub fn slide(self: *GameState, direction: Direction) MoveResult {
+        return switch (direction) {
+            inline else => |d| self.slideOne(d),
+        };
+    }
+
+    fn slideOne(self: *GameState, comptime direction: Direction) MoveResult {
         var changed = false;
         var score_delta: u32 = 0;
 
@@ -135,6 +143,12 @@ pub const GameState = struct {
 
     /// True when `slide(direction)` would change the board. Does not modify the state.
     pub fn canSlide(self: GameState, direction: Direction) bool {
+        return switch (direction) {
+            inline else => |d| self.canSlideOne(d),
+        };
+    }
+
+    fn canSlideOne(self: GameState, comptime direction: Direction) bool {
         for (0..BoardSize) |line_index| {
             var line: [BoardSize]Tile = undefined;
             for (&line, 0..) |*cell, offset| {
@@ -206,25 +220,30 @@ pub fn maxTile(board: Board) Tile {
 /// Uses a precomputed table when every tile is a power of two below 65536; otherwise the
 /// general path (`mergeLineSlow`) runs, so odd tile values still behave the same.
 pub fn mergeLine(line: [BoardSize]Tile) MergeResult {
+    // Packing has no branch: `@ctz(0)` is 32, whose low nibble is 0, so an empty cell lands in the
+    // key as 0 exactly as the explicit zero case did. Values the table cannot encode only reach the
+    // key through their low nibble, which the `bad` flag discards anyway. Anything the table cannot encode (a tile above
+    // 32768, or a non-power-of-two tile) only sets `bad`, which the single branch below consumes.
     var key: u16 = 0;
-    for (line, 0..) |value, i| {
-        if (value > 32768 or @popCount(value) > 1) return mergeLineSlow(line);
-        const exp: u16 = if (value == 0) 0 else @ctz(value);
+    var bad = false;
+    inline for (line, 0..) |value, i| {
+        bad = bad or (value > 32768) or (@popCount(value) > 1);
+        const exp: u16 = @as(u4, @truncate(@ctz(value)));
         key |= exp << @intCast(i * 4);
     }
-    if (rowOverflows(key)) return mergeLineSlow(line);
     const bytes = row_table[key];
+    if (bad or rowOverflows(key)) return mergeLineSlow(line);
     const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
     const first: u8 = bytes[2] & 0xf;
     const second: u8 = bytes[2] >> 4;
     var merged: [BoardSize]Tile = undefined;
-    for (&merged, 0..) |*cell, i| {
+    inline for (&merged, 0..) |*cell, i| {
         const exp: u4 = @truncate(row >> @intCast(i * 4));
         cell.* = if (exp == 0) 0 else @as(Tile, 1) << exp;
     }
-    var score_delta: u32 = 0;
-    if (first != 0) score_delta += @as(u32, 1) << @intCast(first);
-    if (second != 0) score_delta += @as(u32, 1) << @intCast(second);
+    // `1 << exp` with the exp == 0 slot subtracted back out: no branch for "no merge here".
+    const score_delta = ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+        ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
     return .{ .line = merged, .changed = row != key, .score_delta = score_delta };
 }
 
@@ -234,7 +253,8 @@ const RowTables = struct {
     /// - bits 16..19: exponent of the first merged tile (0 = no merge);
     /// - bits 20..23: exponent of the second merged tile (0 = no merge).
     /// A 4-cell row merges at most twice, so the two exponents recover
-    /// `score_delta` exactly as `1 << exp` each.
+    /// `score_delta` exactly as `1 << exp` each. Three bytes, not four: the table is indexed at
+    /// random and 192 KiB already overflows L1, so widening every entry to a word measured slower.
     rows: [65536][3]u8,
     /// Set for keys whose merge produces a tile above 32768: its exponent (16)
     /// does not fit a nibble, so `mergeLine` takes `mergeLineSlow` for them.
@@ -349,7 +369,7 @@ fn mergeLineSlow(line: [BoardSize]Tile) MergeResult {
 
 /// Board cell for the `offset`-th cell of a line, where offset 0 is the cell
 /// the tiles slide toward (left column, right column, top row, bottom row).
-fn cellAt(direction: Direction, line_index: usize, offset: usize) Position {
+fn cellAt(comptime direction: Direction, line_index: usize, offset: usize) Position {
     const far = BoardSize - 1 - offset;
     return switch (direction) {
         .left => .{ .row = line_index, .col = offset },
