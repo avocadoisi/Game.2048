@@ -177,6 +177,11 @@ pub const GameState = struct {
         lines: [4][BoardSize]LineMerge = undefined,
         /// The score of the board that was slid.
         score: u32 = 0,
+        /// The board's own line keys, rows walked left and columns walked up, as `slideAll` packed
+        /// them. A patched line needs one of them plus the nibble of the spawned cell, which is
+        /// cheaper than packing the four cells again.
+        rows: [BoardSize]u16 = undefined,
+        cols: [BoardSize]u16 = undefined,
 
         /// The four children of a board that differs from the slid one by a single cell: only the
         /// line holding that cell can differ from the slide above, so its merge is redone and the
@@ -187,7 +192,7 @@ pub const GameState = struct {
                 // Not a power of two: the caller is not the spawn path, so do the plain four slides.
                 var child = GameState{ .board = base, .score = self.score };
                 var ignored: [4][BoardSize]LineMerge = undefined;
-                return child.slideAllInto(out, &ignored);
+                return child.slideAllInto(out, &ignored, null);
             }
             var results: [4]MoveResult = undefined;
             inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
@@ -195,13 +200,26 @@ pub const GameState = struct {
                     .up, .down => c,
                     .left, .right => r,
                 };
-                var key: u16 = 0;
-                inline for (0..BoardSize) |offset| {
-                    const p = cellAt(direction, line_index, offset);
-                    const value = if (p.row == r and p.col == c) tile else base[p.row][p.col];
-                    const exp: u16 = @as(u4, @truncate(@ctz(value)));
-                    key |= exp << @intCast(offset * 4);
-                }
+                // The afterstate leaves the spawned cell empty, so the line's packed key differs
+                // from the slid board's own key by that one nibble: add it instead of packing the
+                // four cells again.
+                const slid_key = switch (direction) {
+                    .up => self.cols[line_index],
+                    .left => self.rows[line_index],
+                    .down => reverseKey(self.cols[line_index]),
+                    .right => reverseKey(self.rows[line_index]),
+                };
+                const offset: usize = switch (direction) {
+                    .up => r,
+                    .left => c,
+                    .down => BoardSize - 1 - r,
+                    .right => BoardSize - 1 - c,
+                };
+                const exp: u16 = @as(u4, @truncate(@ctz(tile)));
+                const shift: u4 = @intCast(offset * 4);
+                // Replace that nibble: the search always spawns into an empty cell, but the API
+                // also takes a cell that already holds a tile, and the mask makes both cases exact.
+                const key = (slid_key & ~(@as(u16, 0xf) << shift)) | (exp << shift);
                 const merged = mergeKey(key);
                 var changed: bool = merged.changed;
                 var score_delta: u32 = merged.score_delta;
@@ -212,9 +230,9 @@ pub const GameState = struct {
                     }
                 }
                 out[k] = self.states[k];
-                inline for (0..BoardSize) |offset| {
-                    const p = cellAt(direction, line_index, offset);
-                    out[k].board[p.row][p.col] = merged.line[offset];
+                inline for (0..BoardSize) |cell| {
+                    const p = cellAt(direction, line_index, cell);
+                    out[k].board[p.row][p.col] = merged.line[cell];
                 }
                 out[k].score = self.score + score_delta;
                 results[k] = .{ .changed = changed, .spawned = false, .score_delta = score_delta };
@@ -231,12 +249,12 @@ pub const GameState = struct {
     pub fn slideAll(self: *const GameState) SlideAll {
         var out: [4]GameState = undefined;
         var all: SlideAll = .{ .score = self.score };
-        all.results = self.slideAllInto(&out, &all.lines);
+        all.results = self.slideAllInto(&out, &all.lines, &all);
         all.states = out;
         return all;
     }
 
-    fn slideAllInto(self: *const GameState, out: *[4]GameState, lines: *[4][BoardSize]LineMerge) [4]MoveResult {
+    fn slideAllInto(self: *const GameState, out: *[4]GameState, lines: *[4][BoardSize]LineMerge, keys: ?*SlideAll) [4]MoveResult {
         var rows: [BoardSize]u16 = undefined;
         var cols: [BoardSize]u16 = undefined;
         var dirty: u32 = 0;
@@ -256,20 +274,24 @@ pub const GameState = struct {
             rows[line_index] = row_key;
             cols[line_index] = col_key;
         }
+        if (keys) |all| {
+            all.rows = rows;
+            all.cols = cols;
+        }
         if (dirty != 0) return self.slideAllSlow(out, lines);
         var results: [4]MoveResult = undefined;
         inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
-            const keys = switch (direction) {
+            const keys_ = switch (direction) {
                 .up => cols,
                 .left => rows,
                 .down => reverseLineKeys(&cols),
                 .right => reverseLineKeys(&rows),
             };
-            inline for (keys) |key| {
+            inline for (keys_) |key| {
                 if (rowOverflows(key)) return self.slideAllSlow(out, lines);
             }
             out[k] = self.*;
-            results[k] = writeSlides(&out[k], direction, keys, &lines[k]);
+            results[k] = writeSlides(&out[k], direction, keys_, &lines[k]);
         }
         return results;
     }
@@ -317,11 +339,14 @@ pub const GameState = struct {
 
     /// The same four lines walked the other way: nibble 0 becomes the far cell, so `down` and
     /// `right` keys come from the `up` and `left` ones for four shifts and three masks.
+    /// One line's key walked the other way: nibble `i` of the answer is nibble `3 - i` of the input.
+    fn reverseKey(key: u16) u16 {
+        return (key << 12) | ((key & 0x0f00) >> 4) | ((key & 0x00f0) << 4) | (key >> 12);
+    }
+
     fn reverseLineKeys(keys: *const [BoardSize]u16) [BoardSize]u16 {
         var out: [BoardSize]u16 = undefined;
-        for (keys, 0..) |key, i| {
-            out[i] = (key << 12) | ((key & 0x0f00) >> 4) | ((key & 0x00f0) << 4) | (key >> 12);
-        }
+        for (keys, 0..) |key, i| out[i] = reverseKey(key);
         return out;
     }
 
