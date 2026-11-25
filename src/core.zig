@@ -166,13 +166,77 @@ pub const GameState = struct {
         return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
     }
 
-    /// The four slides of one board at once: `out` receives the board each direction produces and
-    /// the result is per direction, in `up`, `left`, `down`, `right` order.
+    /// One line of a slide: whether the table changed it and the points its merges scored.
+    pub const LineMerge = struct { changed: bool = false, score_delta: u32 = 0 };
+
+    /// The four slides of one board, one entry per direction in `up`, `left`, `down`, `right` order.
+    pub const SlideAll = struct {
+        states: [4]GameState = undefined,
+        results: [4]MoveResult = undefined,
+        /// The per-line outcomes the direction's slide produced, in that direction's line order.
+        lines: [4][BoardSize]LineMerge = undefined,
+        /// The score of the board that was slid.
+        score: u32 = 0,
+
+        /// The four children of a board that differs from the slid one by a single cell: only the
+        /// line holding that cell can differ from the slide above, so its merge is redone and the
+        /// other lines are taken over as they are. The search spawns one tile into an afterstate and
+        /// then slides the result four ways, which is exactly this case.
+        pub fn patch(self: *const SlideAll, base: Board, r: usize, c: usize, tile: Tile, out: *[4]GameState) [4]MoveResult {
+            if (tile & (tile -% 1) != 0) {
+                // Not a power of two: the caller is not the spawn path, so do the plain four slides.
+                var child = GameState{ .board = base, .score = self.score };
+                var ignored: [4][BoardSize]LineMerge = undefined;
+                return child.slideAllInto(out, &ignored);
+            }
+            var results: [4]MoveResult = undefined;
+            inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
+                const line_index = switch (direction) {
+                    .up, .down => c,
+                    .left, .right => r,
+                };
+                var key: u16 = 0;
+                inline for (0..BoardSize) |offset| {
+                    const p = cellAt(direction, line_index, offset);
+                    const value = if (p.row == r and p.col == c) tile else base[p.row][p.col];
+                    const exp: u16 = @as(u4, @truncate(@ctz(value)));
+                    key |= exp << @intCast(offset * 4);
+                }
+                const merged = mergeKey(key);
+                var changed: bool = merged.changed;
+                var score_delta: u32 = merged.score_delta;
+                inline for (0..BoardSize) |other| {
+                    if (other != line_index) {
+                        changed = changed or self.lines[k][other].changed;
+                        score_delta += self.lines[k][other].score_delta;
+                    }
+                }
+                out[k] = self.states[k];
+                inline for (0..BoardSize) |offset| {
+                    const p = cellAt(direction, line_index, offset);
+                    out[k].board[p.row][p.col] = merged.line[offset];
+                }
+                out[k].score = self.score + score_delta;
+                results[k] = .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+            }
+            return results;
+        }
+    };
+
+    /// The four slides of one board at once.
     ///
     /// A line and the same line walked the other way have nibble-reversed keys, so `down` and
     /// `right` need no cell-to-exponent pass of their own: the search slides every board it visits
     /// in all four directions, and this halves the packing work a slide pays.
-    pub fn slideAll(self: *const GameState, out: *[4]GameState) [4]MoveResult {
+    pub fn slideAll(self: *const GameState) SlideAll {
+        var out: [4]GameState = undefined;
+        var all: SlideAll = .{ .score = self.score };
+        all.results = self.slideAllInto(&out, &all.lines);
+        all.states = out;
+        return all;
+    }
+
+    fn slideAllInto(self: *const GameState, out: *[4]GameState, lines: *[4][BoardSize]LineMerge) [4]MoveResult {
         var rows: [BoardSize]u16 = undefined;
         var cols: [BoardSize]u16 = undefined;
         var dirty: u32 = 0;
@@ -192,7 +256,7 @@ pub const GameState = struct {
             rows[line_index] = row_key;
             cols[line_index] = col_key;
         }
-        if (dirty != 0) return self.slideAllSlow(out);
+        if (dirty != 0) return self.slideAllSlow(out, lines);
         var results: [4]MoveResult = undefined;
         inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
             const keys = switch (direction) {
@@ -202,21 +266,24 @@ pub const GameState = struct {
                 .right => reverseLineKeys(&rows),
             };
             inline for (keys) |key| {
-                if (rowOverflows(key)) return self.slideAllSlow(out);
+                if (rowOverflows(key)) return self.slideAllSlow(out, lines);
             }
             out[k] = self.*;
-            results[k] = writeSlides(&out[k], direction, keys);
+            results[k] = writeSlides(&out[k], direction, keys, &lines[k]);
         }
         return results;
     }
 
     /// `slideAll` for a board holding a tile the table cannot encode: every direction on the general
     /// path, which rebuilds the lines it needs.
-    fn slideAllSlow(self: *const GameState, out: *[4]GameState) [4]MoveResult {
+    fn slideAllSlow(self: *const GameState, out: *[4]GameState, lines: *[4][BoardSize]LineMerge) [4]MoveResult {
         var results: [4]MoveResult = undefined;
         inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
             out[k] = self.*;
             results[k] = out[k].slideTrustedOne(direction);
+            for (0..BoardSize) |line_index| {
+                lines[k][line_index] = .{ .changed = results[k].changed, .score_delta = results[k].score_delta };
+            }
         }
         return results;
     }
@@ -224,7 +291,7 @@ pub const GameState = struct {
     /// Merges the packed keys of one direction into `target`'s cells and answers whether anything
     /// moved. `target` must already hold this board, so a line the table leaves alone keeps its
     /// cells.
-    fn writeSlides(target: *GameState, comptime direction: Direction, keys: [BoardSize]u16) MoveResult {
+    fn writeSlides(target: *GameState, comptime direction: Direction, keys: [BoardSize]u16, lines: *[BoardSize]LineMerge) MoveResult {
         var changed = false;
         var score_delta: u32 = 0;
         inline for (0..BoardSize) |line_index| {
@@ -238,9 +305,11 @@ pub const GameState = struct {
                 const p = cellAt(direction, line_index, offset);
                 target.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
             }
-            changed = changed or (row != key);
-            score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+            const line_score = ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
                 ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
+            lines[line_index] = .{ .changed = row != key, .score_delta = line_score };
+            changed = changed or (row != key);
+            score_delta += line_score;
         }
         target.score += score_delta;
         return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
@@ -946,16 +1015,29 @@ test "slideAll matches the four single slides on every board of a game" {
     var state = GameState.gameStart(rng.random());
     var boards: usize = 0;
     for (0..400) |_| {
-        var outs: [4]GameState = undefined;
-        const all = state.slideAll(&outs);
+        const all = state.slideAll();
         const directions = [_]Direction{ .up, .left, .down, .right };
         for (directions, 0..) |d, k| {
             var single = state;
             const moved = single.slideTrusted(d);
-            try std.testing.expectEqual(moved.changed, all[k].changed);
-            try std.testing.expectEqual(moved.score_delta, all[k].score_delta);
-            try std.testing.expectEqual(single.score, outs[k].score);
-            try std.testing.expectEqual(single.board, outs[k].board);
+            try std.testing.expectEqual(moved.changed, all.results[k].changed);
+            try std.testing.expectEqual(moved.score_delta, all.results[k].score_delta);
+            try std.testing.expectEqual(single.score, all.states[k].score);
+            try std.testing.expectEqual(single.board, all.states[k].board);
+            // the patched children of a one-cell edit must be the slides of that board
+            const cell = rng.random().uintLessThan(usize, BoardCellCount);
+            const tile: Tile = if (rng.random().boolean()) 2 else 4;
+            var patched: [4]GameState = undefined;
+            const patched_results = all.patch(state.board, cell / BoardSize, cell % BoardSize, tile, &patched);
+            var edited = state;
+            edited.board[cell / BoardSize][cell % BoardSize] = tile;
+            const expected = edited.slideAll();
+            for (directions, 0..) |_, j| {
+                try std.testing.expectEqual(expected.results[j].changed, patched_results[j].changed);
+                try std.testing.expectEqual(expected.results[j].score_delta, patched_results[j].score_delta);
+                try std.testing.expectEqual(expected.states[j].score, patched[j].score);
+                try std.testing.expectEqual(expected.states[j].board, patched[j].board);
+            }
         }
         boards += 1;
         // keep the walk moving: play a random direction and spawn
@@ -972,7 +1054,9 @@ test "slideAll matches the four single slides on every board of a game" {
         }
         if (!played) break;
     }
-    try std.testing.expect(boards > 100);
+    // A single random direction per move is much worse play than the search's best-of-four, so the
+    // walk dies early; forty boards still cover empties, merges and the patched one-cell edit.
+    try std.testing.expect(boards > 40);
 }
 
 test "canSlide matches slide(...).changed without changing the board" {

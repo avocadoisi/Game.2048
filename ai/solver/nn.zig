@@ -1271,15 +1271,19 @@ const Search = struct {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
         if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
         self.stats.value_nodes += 1;
-        var best: f64 = -std.math.inf(f64);
         // One pass for all four directions: `slideAll` packs the eight line keys the two
         // orientations need and derives the other eight by nibble reversal, and the four children
-        // it writes are what the loop below evaluates.
-        var children: [4]GameState = undefined;
-        const moved_all = state.slideAll(&children);
+        // it writes are what the body below evaluates.
+        const all = state.slideAll();
+        return self.valueResultChildren(state.board, &all.states, &all.results, depth, cprob);
+    }
+
+    /// The body of `valueResult` once the four children are known.
+    fn valueResultChildren(self: *Search, board: Board, children: *const [4]GameState, results: *const [4]core.MoveResult, depth: u8, cprob: f64) SearchResult {
+        var best: f64 = -std.math.inf(f64);
         inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
-            if (moved_all[k].changed) {
-                const moved = moved_all[k];
+            if (results[k].changed) {
+                const moved = results[k];
                 const continuation = self.chanceResult(children[k], depth - 1, cprob);
                 const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
                     0
@@ -1289,8 +1293,20 @@ const Search = struct {
             }
         }
         const result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
-        self.nodePut(state.board, .value, depth, cprob, result);
+        self.nodePut(board, .value, depth, cprob, result);
         return result;
+    }
+
+    /// `valueResult` for the child of a chance node: the child differs from the afterstate by one
+    /// spawned cell, so its four slides are the afterstate's slides with a single line re-merged
+    /// (`core.GameState.SlideAll.patch`) instead of four full slides.
+    fn valueResultPatched(self: *Search, state: GameState, all: *const core.GameState.SlideAll, branch: ChanceBranch, depth: u8, cprob: f64) SearchResult {
+        if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
+        if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
+        self.stats.value_nodes += 1;
+        var children: [4]GameState = undefined;
+        const results = all.patch(state.board, branch.r, branch.c, branch.tile, &children);
+        return self.valueResultChildren(state.board, &children, &results, depth, cprob);
     }
 
     fn value(self: *Search, state: GameState, depth: u8, cprob: f64) f64 {
@@ -1354,6 +1370,9 @@ const Search = struct {
                 }
             }
         }
+        // The branches differ from this afterstate by one spawned cell, so one set of slides serves
+        // all of them: each child is these slides with the line holding the spawn re-merged.
+        const all = state.slideAll();
         if (has_cut_branch) {
             var values: [max_chance_branches]f64 = undefined;
             var probabilities: [max_chance_branches]f64 = undefined;
@@ -1363,7 +1382,7 @@ const Search = struct {
                 const cut = depth > 1 and branch.p / empties < self.cutoff;
                 var child = state;
                 child.board[branch.r][branch.c] = branch.tile;
-                const result = self.valueResult(child, spawnBranchDepth(depth, cut, true), branch.p);
+                const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), branch.p);
                 values[evaluated] = result.value;
                 probabilities[evaluated] = spawnProbability(branch.tile) / empties;
                 evaluated += 1;
@@ -1382,7 +1401,7 @@ const Search = struct {
             if (dropped[i] or (depth > 1 and branch.p / empties < self.cutoff)) continue;
             var child = state;
             child.board[branch.r][branch.c] = branch.tile;
-            const result = self.valueResult(child, depth, branch.p);
+            const result = self.valueResultPatched(child, &all, branch, depth, branch.p);
             total += branch.p * result.value;
             mass += branch.p;
             kept_values[kept] = result.value;
