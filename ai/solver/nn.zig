@@ -638,7 +638,7 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
     var n: usize = 0;
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var next = state;
-        const moved = next.slide(d);
+        const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         var cache: Cache = .{};
         const reward = if (death) -1 / reward_scale else @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
@@ -659,7 +659,7 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
     var best: ?Pick = null;
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var next = state;
-        const moved = next.slide(d);
+        const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         var cache: Cache = .{};
         const reward = if (death) -1 / reward_scale else @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
@@ -681,7 +681,7 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
     var best_value: f64 = -std.math.inf(f64);
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var moved = state;
-        const result = moved.slide(d);
+        const result = moved.slideTrusted(d);
         if (!result.changed) continue;
         var total: f64 = 0;
         var empties: f64 = 0;
@@ -1223,7 +1223,7 @@ const Search = struct {
         var best: f64 = -std.math.inf(f64);
         for ([_]Direction{ .up, .left, .down, .right }) |d| {
             var next = state;
-            const moved = next.slide(d);
+            const moved = next.slideTrusted(d);
             if (!moved.changed) continue;
             const v = if (rewards == 0)
                 self.leaf(next.board)
@@ -1274,7 +1274,7 @@ const Search = struct {
         var best: f64 = -std.math.inf(f64);
         for ([_]Direction{ .up, .left, .down, .right }) |d| {
             var next = state;
-            const moved = next.slide(d);
+            const moved = next.slideTrusted(d);
             if (!moved.changed) continue;
             const continuation = self.chanceResult(next, depth - 1, cprob);
             const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
@@ -1413,7 +1413,7 @@ const RootBest = struct {
 
 fn rootMoveScore(search: *Search, state: GameState, dir: Direction) ?f64 {
     var next = state;
-    const moved = next.slide(dir);
+    const moved = next.slideTrusted(dir);
     if (!moved.changed) return null;
     const continuation = search.chanceResult(next, search.ply, 1);
     const reward = if (search.omit_leaf_reward and continuation.direct_leaf)
@@ -1473,7 +1473,7 @@ pub const Rerank = struct {
 /// `Rerank.score` of a move: the foreign evaluator on the afterstate the move leads to.
 fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
     var next = state;
-    _ = next.slide(d);
+    _ = next.slideTrusted(d);
     return r.score(next.board);
 }
 
@@ -1589,7 +1589,7 @@ fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, n
 fn firstLegalMove(state: GameState) ?Direction {
     for (dir_order) |d| {
         var next = state;
-        if (next.slide(d).changed) return d;
+        if (next.slideTrusted(d).changed) return d;
     }
     return null;
 }
@@ -1640,7 +1640,7 @@ fn pickTeacherValue(vfn: Value, state: GameState, mode: Mode, cache: *ValueCache
     var best_value: f64 = -std.math.inf(f64);
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var next = state;
-        const moved = next.slide(d);
+        const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         const pick: Pick = .{
             .dir = d,
@@ -2130,7 +2130,7 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
-        const result = state.slide(dir);
+        const result = state.slideTrusted(dir);
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }

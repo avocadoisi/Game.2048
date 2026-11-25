@@ -118,6 +118,54 @@ pub const GameState = struct {
         return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
     }
 
+    /// Slide for a board whose tiles are all powers of two, which is every board the search builds
+    /// (`spawnRandomTile` adds 2 or 4 and merges only double). Skips the per-cell power-of-two test
+    /// that `slide` keeps for callers holding arbitrary tile values.
+    pub fn slideTrusted(self: *GameState, direction: Direction) MoveResult {
+        return switch (direction) {
+            inline else => |d| self.slideTrustedOne(d),
+        };
+    }
+
+    fn slideTrustedOne(self: *GameState, comptime direction: Direction) MoveResult {
+        var keys: [BoardSize]u16 = undefined;
+        inline for (0..BoardSize) |line_index| {
+            var key: u16 = 0;
+            inline for (0..BoardSize) |offset| {
+                const p = cellAt(direction, line_index, offset);
+                const value = self.board[p.row][p.col];
+                std.debug.assert(value == 0 or std.math.isPowerOfTwo(value));
+                const exp: u16 = @as(u4, @truncate(@ctz(value)));
+                key |= exp << @intCast(offset * 4);
+            }
+            keys[line_index] = key;
+        }
+        inline for (keys) |key| {
+            if (rowOverflows(key)) return self.slideGeneralOne(direction);
+        }
+
+        var changed = false;
+        var score_delta: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            const key = keys[line_index];
+            const bytes = row_table[key];
+            const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
+            const first: u8 = bytes[2] & 0xf;
+            const second: u8 = bytes[2] >> 4;
+            inline for (0..BoardSize) |offset| {
+                const exp: u4 = @truncate(row >> @intCast(offset * 4));
+                const p = cellAt(direction, line_index, offset);
+                self.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
+            }
+            changed = changed or (row != key);
+            score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+                ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
+        }
+
+        self.score += score_delta;
+        return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+    }
+
     /// The general slide, for a board holding a tile the table cannot encode.
     fn slideGeneralOne(self: *GameState, comptime direction: Direction) MoveResult {
         var changed = false;
