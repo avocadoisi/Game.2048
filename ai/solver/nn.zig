@@ -770,15 +770,16 @@ pub const ValueCache = struct {
     /// value), and eight words folded this way spread far better than the ~900 live entries need.
     fn keyOf(board: Board) u64 {
         const words: [8]u64 = @bitCast(board);
-        var h: u64 = 0x9e3779b97f4a7c15;
-        inline for (0..4) |k| {
-            h ^= words[2 * k] *% 0xff51afd7ed558ccd;
-            h = (h << 27) | (h >> 37);
-            h *%= 0xc4ceb9fe1a85ec53;
-            h ^= words[2 * k + 1];
-        }
-        h ^= h >> 33;
-        return (h *% 0xff51afd7ed558ccd) ^ (h >> 29);
+        // Four independent products first, then two, then one: the same number of multiplies as a
+        // serial chain but only three dependency steps instead of eight, and this runs six thousand
+        // times a move.
+        const a = (words[0] *% 0xff51afd7ed558ccd) ^ (words[1] *% 0xc4ceb9fe1a85ec53);
+        const b = (words[2] *% 0x9e3779b97f4a7c15) ^ (words[3] *% 0xbf58476d1ce4e5b9);
+        const c = (words[4] *% 0x94d049bb133111eb) ^ (words[5] *% 0xd6e8feb86659fd93);
+        const d = (words[6] *% 0xa0761d6478bd642f) ^ (words[7] *% 0xe7037ed1a0b428db);
+        var h = ((a ^ b) *% 0x8ebc6af09c88c6e3) ^ ((c ^ d) *% 0x589965cc75374cc3);
+        h ^= h >> 32;
+        return h *% 0xff51afd7ed558ccd;
     }
 
     /// The spawn sampler's seed: the sixteen-cell FNV chain. Unlike `keyOf` this one is **policy** --
@@ -836,7 +837,7 @@ pub const ValueCache = struct {
 
     /// `getValueAtDepth` with the leaf flag: a symmetrically averaged leaf is another value, so
     /// it gets its own key instead of sharing the entry of the single-forward one.
-    pub fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
+    pub inline fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
         const key = keyOfDepthSym(board, depth, sym_leaf);
         if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, stats);
         const slot: usize = @intCast(key & (capacity - 1));
@@ -844,6 +845,12 @@ pub const ValueCache = struct {
             stats.hits += 1;
             return self.entries[slot].value;
         }
+        return self.leafMiss(vfn, board, slot, key, sym_leaf, stats);
+    }
+
+    /// The miss half of `getValueAtDepthSym`, kept out of line so the hot probe inlines into the
+    /// search without dragging the forward pass along with it.
+    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, stats: *Stats) f64 {
         const value_ = leafValueSym(vfn, board, sym_leaf, stats);
         self.entries[slot] = .{ .key = key, .value = value_ };
         return value_;
@@ -1206,7 +1213,7 @@ const Search = struct {
     out_of_budget: bool = false,
 
     /// `cache.getValue` at this search's depth: one entry per (board, ply, cutoff, sym_leaf).
-    fn leaf(self: *Search, board: Board) f64 {
+    inline fn leaf(self: *Search, board: Board) f64 {
         if (self.nodes_left == 0) {
             self.out_of_budget = true;
             return 0;
