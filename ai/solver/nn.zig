@@ -4002,6 +4002,39 @@ fn dotLeafF32(a: []const f32, b: []const f32) f32 {
     return sum;
 }
 
+/// The f32 leaf's second layer: four outputs at a time, so one loaded `a1` chunk feeds four dot
+/// products instead of one. Two accumulators per output keep every chain short; the measured
+/// win comes from halving the loads, the multiply count is unchanged.
+fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
+    const V = @Vector(4, f32);
+    comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 4 == 0);
+    var out: f32 = net.b3;
+    inline for (0..h2_size / 4) |group| {
+        const j = group * 4;
+        var acc_a: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
+        var acc_b: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
+        var i: usize = 0;
+        while (i + 8 <= h1_size) : (i += 8) {
+            const a_first = @as(V, a1[i..][0..4].*);
+            const a_second = @as(V, a1[i + 4 ..][0..4].*);
+            inline for (0..4) |k| {
+                acc_a[k] += a_first * @as(V, net.w2[j + k][i..][0..4].*);
+                acc_b[k] += a_second * @as(V, net.w2[j + k][i + 4 ..][0..4].*);
+            }
+        }
+        while (i + 4 <= h1_size) : (i += 4) {
+            const a_next = @as(V, a1[i..][0..4].*);
+            inline for (0..4) |k| {
+                acc_a[k] += a_next * @as(V, net.w2[j + k][i..][0..4].*);
+            }
+        }
+        inline for (0..4) |k| {
+            out += net.w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
+        }
+    }
+    return out;
+}
+
 /// The f32 leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator,
 /// exactly the shape of `layer1Leaf`.
 fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f32) void {
@@ -4022,6 +4055,17 @@ fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1:
 /// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
 /// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
 pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
+    return forwardLeafF32Impl(net, board, cache, true);
+}
+
+/// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
+/// one output per `dotLeafF32` call. Only the microbenchmark asks for the second shape: it times
+/// both in one process, so the two layouts are compared under the same clock.
+pub fn forwardLeafF32Rows(net: *const Net32, board: Board, cache: *Cache) f64 {
+    return forwardLeafF32Impl(net, board, cache, false);
+}
+
+fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime batched: bool) f64 {
     for (0..core.BoardCellCount) |cell| {
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
@@ -4039,6 +4083,7 @@ pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
     var a1: [h1_size]f32 = undefined;
     for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
+    if (comptime batched) return layer2LeafF32(net, &a1);
     var out: f32 = net.b3;
     for (0..h2_size) |j| {
         const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
