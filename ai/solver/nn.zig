@@ -4054,6 +4054,14 @@ fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
 /// The f32 leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator,
 /// exactly the shape of `layer1Leaf`.
 fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f32) void {
+    layer1LeafF32Into(net, rows, z1, false);
+}
+
+/// `layer1LeafF32` with the activation folded into the store (`relu`): the leaf then writes `a1`
+/// straight from the accumulators instead of writing `z1` and reading it back for the ReLU, which
+/// is one pass over the 128 hidden values inside the hottest loop in the program. Off when the net
+/// takes global features, because those are added to `z1` before the activation.
+fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize, out: *[h1_size]f32, comptime relu: bool) void {
     const V = @Vector(4, f32);
     const rows_per_lane = core.BoardCellCount / 4;
     for (0..h1_size / 4) |chunk| {
@@ -4064,7 +4072,8 @@ fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1:
                 acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..4].*);
             }
         }
-        z1[c..][0..4].* = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        out[c..][0..4].* = if (comptime relu) @max(z, @as(V, @splat(0))) else z;
     }
 }
 
@@ -4086,18 +4095,20 @@ fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime b
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
     }
-    var z1: [h1_size]f32 = undefined;
-    layer1LeafF32(net, &cache.rows, &z1);
-    if (comptime feature_count > 0) {
+    var a1: [h1_size]f32 = undefined;
+    if (comptime feature_count == 0) {
+        layer1LeafF32Into(net, &cache.rows, &a1, true);
+    } else {
+        var z1: [h1_size]f32 = undefined;
+        layer1LeafF32(net, &cache.rows, &z1);
         cache.feat = features(board);
         for (cache.feat, 0..) |f, k| {
             if (f == 0) continue;
             const fk: f32 = @floatCast(f);
             for (0..h1_size) |i| z1[i] += net.wf[k][i] * fk;
         }
+        for (0..h1_size) |i| a1[i] = act32(z1[i]);
     }
-    var a1: [h1_size]f32 = undefined;
-    for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
     if (comptime batched) return layer2LeafF32(net, &a1);
     var out: f32 = net.b3;
