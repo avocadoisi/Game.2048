@@ -23,14 +23,19 @@ const GameState = core.GameState;
 pub const levels = 16;
 /// Learned embedding width per cell.
 pub const emb_dim = 8;
-/// Conv channels.
-pub const ch = 16;
-/// Conv output grid: `(4 + 2*1 - 3) / 2 + 1`.
-pub const grid = 2;
+/// Spatial pooling. `false` keeps every cell's conv output (4x4 x `ch`), which is the shape the
+/// value function needs: 2048 is dominated by where the big tile sits, and a stride-2 conv folds
+/// four cells into one vector at each of 4 positions. `true` is the cheaper quarter-resolution net
+/// (#131 measured it: 50k games, 2-ply 37,572.5 against the one-hot MLP's 96,820.4 on the same seeds).
+pub const pooled = false;
+/// Conv channels: fewer when every position is kept, so the dense layer stays affordable.
+pub const ch = if (pooled) 16 else 8;
+/// Conv output grid: `(4 + 2*pad - kernel) / stride + 1`.
+pub const grid = if (pooled) 2 else 4;
 /// Flattened conv output, the dense layer's input.
 pub const flat = grid * grid * ch;
 pub const kernel = 3;
-pub const stride = 2;
+pub const stride = if (pooled) 2 else 1;
 pub const h1_size = 128;
 pub const h2_size = 32;
 pub const reward_scale: f64 = 1000;

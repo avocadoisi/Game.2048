@@ -48,6 +48,9 @@ pub fn main(init: std.process.Init) !void {
             const frac = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(train_games));
             const r = conv.playTrain(&net, rng, lr * (1 - 0.9 * frac));
             moves += r.moves;
+            // Checkpoint every 10k games: a 300k-game run is hours long, and a mid-run file is the
+            // only way to evaluate progress or survive an interruption.
+            if (path) |p| if ((i + 1) % 10000 == 0 and i + 1 != train_games) try conv.save(&net, init.io, p);
             if ((i + 1) % 1000 == 0 or i + 1 == train_games) {
                 const ns = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
                 std.debug.print("trained {d} games, {d} moves in {d:.1} s (lr={d})\n", .{ i + 1, moves, @as(f64, @floatFromInt(ns)) / 1e9, lr });
