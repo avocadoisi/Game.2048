@@ -17,6 +17,9 @@ simple · short。作らないのが第一、作るのが最後の手段。作�
 - 経緯（どの issue で何を試し、何を却下したか）はコメントに書かない。`docs/solver-history.md` に置く
 - 規約は、それを守らせるコードの隣に置く（同じ文言を `.pi/skills/tdd-2048/SKILL.md` の Local rules にも置いている）
 
+層の分け方・nix + zig の土台・gate・wasm の配り方という共通の開発思想は
+`vendor/skills-game-core/skills/game-core/SKILL.md` を正とし、ここには繰り返さない。
+
 ## クイックスタート
 
 ```bash
