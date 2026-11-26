@@ -96,6 +96,17 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // The learned-representation net (#131): its own module so the shipped MLP, the f32/quantized
+    // leaves and the wasm build keep compiling unchanged.
+    const conv_mod = b.addModule("conv", .{
+        .root_source_file = b.path("ai/solver/conv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+
     const ntuple_mod = b.addModule("ntuple", .{
         .root_source_file = b.path("ai/solver/ntuple.zig"),
         .target = target,
@@ -349,6 +360,27 @@ pub fn build(b: *std.Build) void {
     const nn_step = b.step("nn", "Train the value MLP (TD(0) self-play) and evaluate it against expectimax depth 2");
     nn_step.dependOn(&nn_cmd.step);
 
+    const conv_exe = b.addExecutable(.{
+        .name = "conv",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/conv_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "conv", .module = conv_mod },
+            },
+        }),
+    });
+    const conv_cmd = b.addRunArtifact(conv_exe);
+    conv_cmd.addPassthruArgs();
+
+    const conv_tests = b.addTest(.{ .filters = test_filters, .root_module = conv_mod });
+    const run_conv_tests = b.addRunArtifact(conv_tests);
+
+    const conv_step = b.step("conv", "Train the learned-representation (conv) value net by TD(0) self-play");
+    conv_step.dependOn(&conv_cmd.step);
+
     const forward_bench = b.addExecutable(.{
         .name = "bench-forward",
         .root_module = b.createModule(.{
@@ -577,6 +609,7 @@ pub fn build(b: *std.Build) void {
     // Per-target test steps: `zig build test` compiles all 16 targets in Debug (5-10 min), which is
     // too slow to verify one module and makes an agent look hung. These build one target only.
     b.step("test-nn", "Run the nn unit tests only").dependOn(&run_nn_tests.step);
+    b.step("test-conv", "Run the conv net unit tests only").dependOn(&run_conv_tests.step);
     b.step("test-stats", "Run the eval aggregation unit tests only").dependOn(&run_stats_tests.step);
     b.step("test-nn-main", "Run the nn CLI unit tests only").dependOn(&run_nn_main_tests.step);
     b.step("test-core", "Run the core unit tests only").dependOn(&run_core_tests.step);
@@ -593,6 +626,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_solver_tests.step);
     test_step.dependOn(&run_bench_tests.step);
     test_step.dependOn(&run_nn_tests.step);
+    test_step.dependOn(&run_conv_tests.step);
     test_step.dependOn(&run_stats_tests.step);
     test_step.dependOn(&run_blob_tests.step);
     test_step.dependOn(&run_nn_main_tests.step);
