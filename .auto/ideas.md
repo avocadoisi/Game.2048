@@ -1,52 +1,57 @@
-# Ideas backlog (pruned 2026-11-26, score campaign)
+# Ideas backlog (pruned 2026-11-27, score campaign)
 
 Campaign objective: raise the *average score* of the shipped policy (deep3 = eval row 15, node TT).
-Baseline 158,323.5 over 100 games (5 seeds x 20), se 2,105. Closed out: the latency campaign
-(4.06 -> 0.404 ms/move CPU, 23.7x wall; see `.auto/prompt.md` and the log for every refused edit).
+Baseline now **157,095.2 over 400 games (20 seed blocks x 20), se 1,054.4** (#129). The 100-game
+screen on the first 5 blocks reads 158,323.5 (se 2,105) — the same policy, 1.2k high from seed luck,
+so always compare on the same blocks.
 
-Measurement rules learned here:
-- 100 games (5 seed blocks x 20) -> se ~2.1k on deep3; paired per-seed se ~3.8k. `phase_h4` looked
-  like +2,997 and `phase_h3` like -2,907 on the same suite; neither is distinguishable from 0.
-  Anything below ~4% needs 400+ games. Do not spend a 30-min run on a 2% claim.
-- 2-ply (row 2) is a 1-minute screen for a *net* (shipped 142,740.2 on the 5-seed suite). A net that
-  loses at 2-ply is dead; a net that wins at 2-ply still has to be confirmed at row 15.
-- The box regularly runs at load-average 60-90 with 60% idle CPU (memory pressure), so wall time
-  swings 2-3x; the score itself is deterministic and load-immune. Launch long evals in the
-  background (`&` in a subshell survives the tool call) and poll the log.
+## What the noise floor allows
+- 100 games -> se 2.1k (1.3%); 400 games -> se 1.05k (0.7%); paired per-block diffs -> se ~3.8k on
+  100 games. **Adoption bar: >= 4%.** Everything measured this session sits inside +-2.6%.
+- `phase_h4`'s per-block sd is 11,057 (deep3 is 4,707), so +3k from 4-ply would need 54 blocks
+  (1,080 games, 5+ h) at t=2. The 400-game plan cannot settle it; treat h4 as a product trade
+  (+2.0% point estimate for 2.24x ms/move, 1.75x leaves), not as a measurement to finish.
+- 2-ply (row 2) is a 1-minute screen for a *net* only (shipped 142,740.2 on the 5-seed suite).
+  A net that loses at 2-ply is dead; a win still has to be confirmed at row 15.
+- The box runs at load-average 60-100 with memory pressure, so wall time swings 2-3x; the score is
+  deterministic and load-immune. Long evals go in the background and get polled.
+- Build once before a parallel suite: 5 concurrent `zig build` invocations serialize on the cache
+  lock and are what pushes the load average to ~50 at the start of every wave.
 
-## Open, with a mechanism
-- **Warm capacity growth** (in progress, #128-era): `scripts/widen-net.py --dup` grows 128/32 ->
-  160/40 keeping the value bit-identical while the new units are *alive* (zero-padded units are
-  permanently dead under plain ReLU: act'(0) = 0, so w1_new never leaves 0). Then a 30k polish at
-  lr 3e-4. 2-ply screen after 30k: 146,456.6 vs 142,740.2 (+2.6%), 8192 91/100 vs 87/100. Needs the
-  row-15 number, then a second 30k pass, then a holdout check on seeds 9700/9720.
-- **Global features under `par`** (`-Dfeat`): the author's own verdict (docs/solver-history.md:1595)
-  is that only the input representation or the reward system can still move the net, and `-Dfeat`
-  is the representation half -- but `parSupported` (ai/solver/nn_main.zig:779-793) refuses feature
-  builds because "feat 1, 100k games, sqrt rule: 27,433 under `par` vs 81,959 serial". That is a
-  bug report, not an explanation: the batch merge in `trainBatchOpts` flattens the whole `Net`
-  struct (ai/solver/nn.zig:3735-3750), so `wf` *is* merged. Find the real cause and `-Dfeat=6` at
-  300k+60k under `par` (1.6 h) becomes testable. Serial is 6x slower and not affordable.
-- **`phase_h4` at 400 games**: the only schedule with a positive point estimate (+2,997, 4/5 seeds).
-  A 400-game paired run (8 seeds x 50 games, ~50 min at today's load) would settle it. Worth doing
-  if a quiet window appears or if another change needs the same long run.
-- **CNN / residual MLP representation**: needs a new weight magic, a wasm build, an f32 converter
-  and a full retrain. Expected +0-8%, unknown. The docs' `downmix` best was 90,792 (-14%) and `sym`
-  collapsed, but neither was a learned conv. Only with a user decision.
-- **Rotation-canonical eval**: rotate the board so the max tile sits in a fixed corner, rotate the
-  move back. No format change, ~free, but the net is near-equivariant so expected ~0. Untested.
-- **Product time budget**: endgame 4-ply is 10.03 ms/move native with 12/12 8192 (12 games, 9200).
-  Only shippable if the app accepts ~3-10 ms/move in the browser -- user decision, and the browser
-  wasm build is ~3-5x slower than native.
+## Open (all need a user decision or days of work)
+- **CNN / residual MLP representation**: the only lever the author's own verdict (docs/
+  solver-history.md:1595) leaves standing. Needs a new weight magic, a wasm build, an f32 converter
+  and a full retrain. Expected +0-8%, unknown. `downmix` best was 90,792 (-14%) and `sym` collapsed,
+  but neither was a learned conv.
+- **Reward redefinition**: TD(0) on the game score is the fixed point of this recipe; the untested
+  half of the author's verdict. Candidates: an explicit 4096/8192 arrival term, or a value trained on
+  `score / moves` so the late game is not dominated by accumulation. No mechanism story yet.
+- **Net ensemble at the leaf** (two independently trained nets averaged per leaf): different from
+  SWA / weight averaging, which are refused, because the members are independent. Costs ~40% more
+  per leaf and 1.9 h to train the second member; expected +1-3%, i.e. below the floor. Low priority.
+- **`-Dfeat=6` at 300k serial** (2.7 h): closed by measurement at 20k (feat 6 is 3.5% *below*
+  feat 0 serial), kept here only as the record of why the serial path was not paid for.
+- **Rotation-canonical eval** (rotate so the max tile sits in a fixed corner): no format change,
+  ~free, but the net is near-equivariant so expected ~0. Untested.
+- **Product time budget**: endgame 4-ply is 10.03 ms/move native with 12/12 8192 (12 games, seed
+  9200); the browser wasm build is ~3-5x slower. Shippable only if the app accepts that.
 
-## Refused, do not retry without a changed assumption
+## Refused by measurement, do not retry without a changed assumption
+- Schedule at the endgame: h3 (157,918.2, -2,907, 1 win/4 losses — the historical +4.6% was 40-game
+  luck), h2/h1, cutoff 1e-3/0.02/0.05, recover-1-ply, deep4 whole-tree, spawn sampling K=2/3/4/6,
+  stratified 1/2 cells, iterative deepening, rerank, risk weight.
+- Capacity: warm growth 128/32 -> 160/40 via `scripts/widen-net.py --dup` + 30k polish = 154,157.9
+  (-4,165.6) and the block sd collapsed 4,707 -> 2,178. Capacity from scratch (`h1=160`) diverged.
+  **Note for any future widening: zero-padded units are permanently dead under plain ReLU
+  (act'(0)=0, nn.zig:44-47/58); `--dup` copies columns and zeroes the readout instead.**
+- Global features (`-Dfeat`): feat 0/1/6 serial 20k = 65,941.3 / 66,462.5 / 63,663.9 (60 games, row
+  2), feat 6 par 35,311.7 vs feat 0 par 38,831.6. `par` merges a batch of 8 games into one step, so
+  `par` at 20k games is 2,500 steps — the old "par is bad for feat" comparison was unpaired.
 - Sharpening/distribution changes: `explore` 5% (21,224.4 at 100k, 12,614.2 at 400k), `open8`
-  (30,916.6), `sym`/`symbatch`/`sym_leaf` (29,308.6, "symmetry is information destruction here"),
-  SWA, weight averaging, distillation (`d2`/`d3`/`dson`/`dist` best +1,184 +- 9,370), `tnet`
-  (7,213-7,784 vs 66,186 control), `adam` (67,764 vs 77,798.8 SGD; fix is per-move Adam, untested
-  and 93M steps), `priority`/`midgame`/`midmix` buffers, `nstep`, `lam`/`rlam`, `mstd`, `oi`/`oi16`.
-- Search: spawn-count cutoffs, iterative deepening, spawn sampling, rerank, risk weight, deep4
-  whole-tree, tile-gated depth, TT associativity. Leaves and score are decoupled in both directions.
-- Net recipe (13 rounds): games beyond 300k, stretched or fixed lr, seed 2/3 lotteries, capacity
-  from scratch (`h1=160` diverged), longer constant-lr polish (90k = 578,303 < 584,697), anneal tail
-  at 1e-4, seed-2 polish (won the 4-seed aggregate, lost both fresh seeds).
+  (30,916.6), `sym`/`symbatch`/`sym_leaf` (29,308.6), SWA, weight averaging, distillation
+  (`d2`/`d3`/`dson`/`dist` best +1,184 +- 9,370), `tnet` (7,213-7,784 vs 66,186 control), `adam`
+  (67,764 vs 77,798.8 SGD), `priority`/`midgame`/`midmix` buffers, `nstep`, `lam`/`rlam`, `mstd`,
+  `oi`/`oi16`.
+- Net recipe (13 rounds): games beyond 300k, stretched or fixed lr, seed 2/3 lotteries, longer
+  constant-lr polish (90k = 578,303 < 584,697), anneal tail at 1e-4, seed-2 polish (won the 4-seed
+  aggregate, lost both fresh seeds).
