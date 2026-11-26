@@ -4,7 +4,8 @@
 #
 # usage: ./.auto/ab.sh [ref]     (env: GAMES=1 REPS=3 SEED=9200 BASE_DIR=.auto/ab-base
 #                                 ANCHOR=4.06 BASE_REF=<ref>)
-# prints: METRIC cpu_ms_per_move_worktree / _ref / ratio (worktree / ref, <1 is faster) and
+# prints: METRIC cpu_ms_per_move_worktree / _ref / ratio (wall clock per move; the key names
+# are historical -- see ms_per_move below) (worktree / ref, <1 is faster) and
 # METRIC ms_per_move = ANCHOR * ratio, i.e. this tree's latency on the scale the 4.06 ms baseline
 # was logged on. Anchoring to a fixed ref makes runs separated by hours comparable even when the
 # box is busy: both sides of every ratio are measured in the same window.
@@ -37,12 +38,16 @@ build() {
 
 # ms_per_move <dir> <exe>: one timed run; prints ms/move|score|moves|reach8192.
 ms_per_move() {
-  local dir="$1" exe="$2" cpu moves line
+  local dir="$1" exe="$2" wall moves line
   (cd "$dir" && /usr/bin/time -p "$exe" "${ARGS[@]}") >"$TMP/out" 2>&1 || true
-  cpu="$(sed -n 's/^user //p' "$TMP/out")"
+  # `real`, not `user`: the metric is per-move latency, and user seconds sum every thread, so a
+  # parallel move would look worse the more threads it uses. The METRIC keys keep their historical
+  # names so the log stays one series; both sides of the ratio are always measured in one window,
+  # so a busy box cancels out.
+  wall="$(sed -n 's/^real //p' "$TMP/out")"
   line="$(grep '^nn 2-ply' "$TMP/out" || true)"
   moves="$(sed -n 's/.* moves=\([0-9.]*\) .*/\1/p' <<<"$line")"
-  [ -z "$cpu" ] && {
+  [ -z "$wall" ] && {
     echo "run failed:"
     tail -5 "$TMP/out"
     exit 1
@@ -52,7 +57,7 @@ ms_per_move() {
   reach="$(sed -n 's#.*reach8192=\([0-9]*\)/.*#\1#p' <<<"$line")"
   lpm="$(sed -n 's#.*leaves/move=\([0-9.]*\).*#\1#p' <<<"$line")"
   # ms|score|moves|reach|leaves_per_move: the caller runs in a subshell, so values go on stdout
-  printf '%s|%s|%s|%s|%s' "$(awk -v c="$cpu" -v m="$moves" 'BEGIN{printf "%.3f", c * 1000 / m}')" \
+  printf '%s|%s|%s|%s|%s' "$(awk -v c="$wall" -v m="$moves" 'BEGIN{printf "%.3f", c * 1000 / m}')" \
     "$score" "$moves" "$reach" "$lpm"
 }
 

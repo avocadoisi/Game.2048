@@ -1549,11 +1549,163 @@ fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
     return r.score(next.board);
 }
 
+/// One thread per root move (#389/#92). The four root moves are independent and each keeps the full
+/// per-branch budget, so the move the search picks is bit-identical to `rootMove`'s serial loop: only
+/// the wall clock of a move changes. The workers are persistent -- a spawn per move costs 100 of the
+/// 380 microseconds a move takes -- and each direction owns a value cache, so a warm table survives
+/// across moves even though the threads no longer start per move.
+/// Single-threaded targets (the browser build) and the tests keep `1` and run the serial loop.
+pub const root_threads: usize = if (@import("builtin").single_threaded or @import("builtin").is_test) 1 else 4;
+
+/// Set false by a caller that already runs one search per core (a batch of games), so the root pool
+/// does not put four threads on every game. The tests keep it off for the same reason they want
+/// deterministic single-threaded timing.
+pub var root_pool_enabled: bool = !@import("builtin").is_test;
+
+/// Whether `deepMove` may split a move over the pool.
+fn rootPoolWanted() bool {
+    if (comptime root_threads == 1) return false;
+    return root_pool_enabled;
+}
+
+/// One root move on its own worker: same depth, same budget, own cache, own stats.
+const RootRun = struct {
+    state: GameState,
+    vfn: Value,
+    nodes: ?*NodeCache,
+    depth: Depth,
+    sym_leaf: bool,
+    risk_weight: f64,
+    dir: Direction,
+    score: ?f64 = null,
+    out_of_budget: bool = false,
+    stats: Stats = .{},
+
+    fn run(self: *RootRun) void {
+        const index: usize = switch (self.dir) {
+            .up => 0,
+            .left => 1,
+            .down => 2,
+            .right => 3,
+        };
+        var search = newSearch(self.vfn, &root_caches[index], self.nodes, self.depth, self.sym_leaf, self.risk_weight);
+        self.score = rootMoveScore(&search, self.state, self.dir);
+        self.out_of_budget = search.out_of_budget;
+        self.stats = search.stats;
+    }
+};
+
+/// Per-direction value caches for the parallel root (touched only when `root_threads > 1`).
+var root_caches: [4]ValueCache = @splat(.{});
+
+/// Three persistent workers plus the caller as the fourth: the caller always takes direction 0, so a
+/// batch costs one atomic bump instead of three thread spawns and joins. This std has neither a
+/// blocking mutex usable without an `Io` nor a futex, so the handshake is two atomics and yields;
+/// the workers spin only while a move is in flight, and the caller joins at the end of it.
+const RootPool = struct {
+    batch: *[4]RootRun = undefined,
+    generation: std.atomic.Value(u64) = .init(0),
+    pending: std.atomic.Value(usize) = .init(0),
+    broken: bool = false,
+
+    fn worker(self: *RootPool, index: usize) void {
+        var seen: u64 = 0;
+        while (true) {
+            while (self.generation.load(.acquire) == seen) std.Thread.yield() catch {};
+            seen = self.generation.load(.acquire);
+            self.batch[1 + index].run();
+            _ = self.pending.fetchSub(1, .acq_rel);
+        }
+    }
+
+    /// Runs branches 1..3 on the workers while the caller runs branch 0, then waits for all four.
+    fn dispatch(self: *RootPool, batch: *[4]RootRun) void {
+        self.batch = batch;
+        self.pending.store(3, .release);
+        _ = self.generation.fetchAdd(1, .release);
+        batch[0].run();
+        while (self.pending.load(.acquire) != 0) std.Thread.yield() catch {};
+    }
+};
+
+var root_pool: RootPool = .{};
+var root_pool_ready: bool = false;
+
+/// Starts the workers on first use (from the calling thread, before a batch). A spawn failure marks
+/// the pool broken, and `rootMoveParallel` then runs every branch on the caller: slower, never wrong.
+fn ensureRootPool() *RootPool {
+    if (!root_pool_ready) {
+        root_pool_ready = true;
+        for (0..3) |index| {
+            _ = std.Thread.spawn(.{}, RootPool.worker, .{ &root_pool, index }) catch {
+                root_pool.broken = true;
+                return &root_pool;
+            };
+        }
+    }
+    return &root_pool;
+}
+
+/// `rootMove` with the four branches split over the pool. The selection below is the serial loop's,
+/// in the same direction order and with the same early stop, so ties and budget exhaustion resolve
+/// exactly as they do on one thread.
+fn rootMoveParallel(state: GameState, vfn: Value, nodes: ?*NodeCache, depth: Depth, sym_leaf: bool, rerank: ?Rerank, risk_weight: f64, stats: *Stats) RootBest {
+    var runs: [4]RootRun = undefined;
+    inline for (dir_order, 0..) |d, k| {
+        runs[k] = .{ .state = state, .vfn = vfn, .nodes = nodes, .depth = depth, .sym_leaf = sym_leaf, .risk_weight = risk_weight, .dir = d };
+    }
+    const pool = ensureRootPool();
+    if (pool.broken) {
+        for (runs[0..]) |*run| run.run();
+    } else {
+        pool.dispatch(&runs);
+    }
+
+    var total: Stats = .{};
+    var best: RootBest = .{};
+    var second: RootBest = .{};
+    for (runs[0..]) |*run| {
+        total.leaves += run.stats.leaves;
+        total.hits += run.stats.hits;
+        total.node_probes += run.stats.node_probes;
+        total.node_hits += run.stats.node_hits;
+        total.chance_nodes += run.stats.chance_nodes;
+        total.branches += run.stats.branches;
+        total.value_nodes += run.stats.value_nodes;
+        const v = run.score orelse continue;
+        if (best.dir == null or v > best.value) {
+            second = best;
+            best = .{ .dir = run.dir, .value = v };
+        } else if (second.dir == null or v > second.value) {
+            second = .{ .dir = run.dir, .value = v };
+        }
+        if (run.out_of_budget) break;
+    }
+    stats.* = total;
+    best.second_dir = second.dir;
+    best.second_value = second.value;
+    if (rerank) |r| {
+        if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
+            const best_other = rerankScore(r, state, best.dir.?);
+            const second_other = rerankScore(r, state, second.dir.?);
+            if (second.value + r.weight * second_other > best.value + r.weight * best_other) return second;
+        }
+    }
+    return best;
+}
+
 /// `depth.ply` own moves deep: my move -> spawn -> ... -> afterstate value + score_delta/reward_scale.
 /// `ply` 2 is `deep` (full width); `ply` 3 is `deep3`, whose cost only fits with a spawn-probability cut;
 /// `ply` 4 is `deep4` or `phase_h4`, the former everywhere at that cut and the latter
 /// only where the board is nearly full.
 fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, sym_leaf: bool, rerank: ?Rerank, risk_weight: f64) ?Direction {
+    // The per-direction root caches are keyed on board, depth and sym_leaf only, so a risk-weighted
+    // search (a different value for the same key) keeps the shared cache and the serial loop. A
+    // caller that already runs one search per core (a batch of games) turns the root pool off with
+    // `GAME2048_ROOT_THREADS=1`, otherwise four threads per game oversubscribe the box.
+    if (comptime root_threads > 1) {
+        if (risk_weight == 0 and rootPoolWanted()) return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+    }
     var search = newSearch(vfn, cache, nodes, depth, sym_leaf, risk_weight);
     defer stats.* = search.stats;
     return rootMove(&search, state, dir_order, rerank).dir;

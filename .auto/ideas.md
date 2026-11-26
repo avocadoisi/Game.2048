@@ -33,3 +33,42 @@ The list below is only what still has a mechanism behind it.
       the box's 7% noise. Revisit only if a quiet machine appears.
 - [ ] If a quiet box appears: re-run the four-seed strength gate and #61's compact table, then
       confirm 0.687.
+
+## Speed session floor (2026-11-26, after #83 = 0.404 ms/move, 10.05x)
+The single-thread spine is at its floor: leaf 267 ns (901.5 misses/move = 63% of the move,
+layer 2 is issue/load bound; every arithmetic widening lost), and the rest is ~1,524 nodes'
+worth of hash + probe + reward division + patch (20-25 ns each).
+Four straight losses on the spine: #85 prepay the parent's first layer, #86 patch fast path,
+#87 fast-math on the search functions, plus #84 f16 leaves. Do not re-run these without a
+changed assumption (each has a "why it lost" in log.jsonl).
+
+Remaining levers, in order of size:
+- Root-parallel search: the four root moves are independent; one thread each with today's
+  per-branch budget keeps the move quality and cuts latency 2-4x on native. Needs a
+  per-branch ValueCache (caches are threadlocal), a join, and the wasm build keeping the
+  serial path. Product resource profile changes (uses all cores per move) — user decision.
+- Chance-aware leaf (retrain): 1.2-1.4x ceiling, strength coin-flip, new training run.
+- ~2-3% scraps: `chanceResult` empties count, `patch`'s GameState copies.
+
+## Root-parallel search, measured (#89 — retry only with the changes named here)
+One thread per root move with the full per-branch budget reproduces the serial game bit for bit
+(6048 moves / 148112 / 8192) and cuts in-process latency 1.4-1.65x, but the CLI only gained
+1.14x wall (2.35 s -> 2.05 s) while costing 2.2x CPU, and leaves/move rose 901.5 -> 1073.8
+because four per-direction caches lose the cross-direction sharing the single cache had.
+To make it pay, change two things at once:
+- persistent pool of 3 workers (a spawn+join per move is ~100 us of a ~380 us move), and
+- 2^17+ per-direction caches, or one cache per thread with a direction-stable thread index.
+Also: `.auto/measure.sh` measures per-move USER CPU, so it can never credit parallelism —
+any retry must be judged on `/usr/bin/time real`, with the harness metric recorded as unchanged.
+- Zig 0.17.1 here has **no `std.Thread.Pool` and no `std.Thread.WaitGroup`** (checked in the
+  nix std: only `Thread.zig` exists, no Pool module), so a persistent worker pool has to be
+  hand-rolled with a Mutex + Condition + a generation counter. Budget a full session for it.
+- #90 measured the value-cache key fold at -2.1% in same-clock A/B but the harness said 0.406 vs
+  0.404, so the probe stays as it is: ~1% of a move, not worth the noise.
+
+## Metric discontinuity (#91, 2026-11-26)
+`.auto/ab.sh` now times **wall clock** (`real`) per move instead of `user` seconds, because user
+time sums every thread and structurally hides a parallel win. Consequence, recorded so nobody
+compares across the line: the *same* tree reads 0.455 wall where it read 0.404 cpu time (the gap
+is scheduler time), and per-rep spread on a loaded box grows from ~0.2% to ~3%.
+Decision instrument is still the paired per-rep ratio (median), re-measured on both sides each run.

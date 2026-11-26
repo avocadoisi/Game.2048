@@ -8,6 +8,8 @@ NET="${1:-ai/solver/nn_weights.bin}"
 GAMES="${GAMES:-20}"
 SEED="${SEED:-9200}"
 
+# One search per core already: the root pool would put four threads on every game (#92).
+export GAME2048_ROOT_THREADS="${GAME2048_ROOT_THREADS:-1}"
 OUT="$(zig build nn -Doptimize=ReleaseFast -- 0 "$GAMES" "$SEED" 0.003 1 resume 30 "$NET" 1 - - - 0,2 2>&1)"
 
 line1="$(printf '%s\n' "$OUT" | grep 'nn 1-ply' || true)"
