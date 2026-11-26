@@ -8,6 +8,7 @@
 # usage: .auto/suite.sh <row-index> <seed-base> <n-seeds> [games-per-seed]
 #   e.g. .auto/suite.sh 15 9000 5 20      # shipped 3-ply row, seeds 9000-9099, 100 games
 #   env: NET=<weights file> MAXJOBS=<parallel seeds> KEEP=1 (leave the raw logs in the dir below)
+#        EXTRA=<extra zig build flags> (e.g. "-Dh1=160 -Dh2=40" for a widened net)
 #
 # Seeds are the historical protocol: seed s means games s..s+games-1.
 set -euo pipefail
@@ -17,6 +18,7 @@ NSEEDS="${3:?number of seeds}"
 GAMES="${4:-20}"
 NET="${NET:-ai/solver/nn_weights.bin}"
 MAXJOBS="${MAXJOBS:-5}"
+EXTRA="${EXTRA:-}"
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
 OUT="${SUITE_DIR:-/tmp/suite-last}"
@@ -25,7 +27,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 pids=()
 for i in $(seq 0 $((NSEEDS - 1))); do
     s=$((BASE + i * GAMES))
-    ( GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -- \
+    ( GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast $EXTRA -- \
         0 "$GAMES" "$s" 0.003 1 resume 30 "$NET" 1 - - - "$ROW" >"$OUT/$s.log" 2>&1 ) &
     pids+=($!)
     while [ "$(jobs -rp | wc -l)" -ge "$MAXJOBS" ]; do sleep 1; done

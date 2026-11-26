@@ -780,8 +780,11 @@ fn parSupported(opts: nn.Options, is_mstd: bool) bool {
     // is 30,000 points behind the same serial run at every batch_scale tried, so the batched path
     // is refused rather than silently offered.
     // `-Dfeat` builds stay out too: a feature net trained under `par` lands far below the same
-    // serial run (feat 1, 100k games, sqrt rule: 27,433 under `par` vs 81,959 serial), so the batched
-    // path would silently produce a broken net.
+    // serial run (#129 re-measured it with one protocol: feat 6, 20k games, sqrt rule = 35,311.7 under
+    // `par` vs 63,663.9 serial, and feat 0 on the same rows is 38,831.6 par / 65,941.3 serial), so the
+    // batched path would silently produce a broken net. The features themselves showed nothing at 20k
+    // (feat 0 65,941.3 / feat 1 66,462.5 / feat 6 63,663.9 serial, 60 games each), so the whole axis is
+    // closed for now and the serial path (5.2x slower) is not worth a 300k run.
     return opts.priority == null and !is_mstd and opts.teacher == null and opts.distill == null and
         nn.feature_count == 0 and
         (opts.target == .td1 or opts.target == .search2) and
@@ -1962,7 +1965,7 @@ test "usage text lists the rtgt variant (#273)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "rtgt    (#273") != null);
 }
 
-test "par is refused for the global-feature build (#226)" {
+test "par is refused for the global-feature build (#226, re-measured in #129)" {
     // the default build has no features, so the guard is a no-op there; a `-Dfeat` build must refuse
     try std.testing.expectEqual(nn.feature_count != 0, !parSupported(.{}, false));
 }
