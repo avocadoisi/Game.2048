@@ -63,6 +63,8 @@ const usage =
     \\              oi / oi16 (#107: multiply the initial weights by 4 / 16 = optimistic initialization,
     \\                       then train exactly like base; only the init differs, so `par` works)
     \\              resume  (#66: load weights_path and train train_games more games from those weights, plain per-move path)
+    \\              resumep2 (#130: `resume` with `p2`'s 2-ply self-play, so a fine tune trains on the
+    \\                       distribution the served policy actually visits instead of the 1-ply argmax)
     \\              popart  (#289: plain TD(0) with adaptive target normalization; raw weights plus <weights_path>.popart stats sidecar)
     \\              popartresume (#289: resume PopArt weights and stats sidecar; no parallel training)
     \\              expspawn (#321: TD(0) whose target averages over every spawn outcome of the pending
@@ -220,6 +222,7 @@ const Variant = enum {
     oi,
     oi16,
     @"resume",
+    resumep2,
     mstd,
     dump,
     ft2,
@@ -325,6 +328,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .oi, .build = &buildPlain },
     .{ .variant = .oi16, .build = &buildPlain },
     .{ .variant = .@"resume", .build = &buildPlain, .load_weights = true },
+    .{ .variant = .resumep2, .build = &buildP2, .load_weights = true },
     .{ .variant = .mstd, .build = &buildPlain },
     .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch },
@@ -2143,13 +2147,13 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",   "backward",     "replay",   "tnet", "priority", "midgame",   "midmix", "sym",
-        "symlam", "symbatch",     "rsym",     "rtgt", "explore",  "explore20", "open8",  "open16",
-        "nstep",  "death",        "t2",       "p2",   "tp2",      "d2",        "d3",     "dumpp2",
-        "tch",    "tchadd",       "dist",     "dson", "oi",       "oi16",      "resume", "mstd",
-        "dump",   "ft2",          "restart",  "adam", "tailw",    "clamp",     "shape",  "clip",
-        "pairw",  "pairleaf",     "pairrow",  "leaf", "pair",     "par",       "lam",    "rlam",
-        "popart", "popartresume", "expspawn",
+        "base",   "backward",     "replay",   "tnet",     "priority", "midgame",   "midmix", "sym",
+        "symlam", "symbatch",     "rsym",     "rtgt",     "explore",  "explore20", "open8",  "open16",
+        "nstep",  "death",        "t2",       "p2",       "tp2",      "d2",        "d3",     "dumpp2",
+        "tch",    "tchadd",       "dist",     "dson",     "oi",       "oi16",      "resume", "mstd",
+        "dump",   "ft2",          "restart",  "adam",     "tailw",    "clamp",     "shape",  "clip",
+        "pairw",  "pairleaf",     "pairrow",  "leaf",     "pair",     "par",       "lam",    "rlam",
+        "popart", "popartresume", "expspawn", "resumep2",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2164,7 +2168,7 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumep2", "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
