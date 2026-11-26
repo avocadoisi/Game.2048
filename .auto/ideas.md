@@ -86,3 +86,9 @@ The three ways forward, all of which change the policy and therefore need the us
 - Probability cut at 2-ply (`mass_cutoff` tightened): 20-30% of the move, some moves shift.
 - Chance-aware leaf plus a retrain: 1.2-1.4x, a week of training, strength is a coin flip.
 - Stop: ship 23.7x with the policy provably untouched.
+- **Pool cache capacity (leaf-count test, load-immune signal).** The four per-direction
+  `ValueCache`s are each 2^16 entries (1 MiB), so 4 MiB, and the direction split raised
+  misses from 901.5 to 1,073.8 per move (+19%). Misses per move are a *property of the
+  algorithm*, not the clock, so a retry can be judged at load 3: bump `capacity` to 2^17
+  (8 MiB total) and read `leaves/move` from the golden run. Success = misses fall
+  meaningfully with `avg2ply`/`moves` unchanged; only then spend a quiet window on the clock.
