@@ -72,3 +72,17 @@ time sums every thread and structurally hides a parallel win. Consequence, recor
 compares across the line: the *same* tree reads 0.455 wall where it read 0.404 cpu time (the gap
 is scheduler time), and per-rep spread on a loaded box grows from ~0.2% to ~3%.
 Decision instrument is still the paired per-rep ratio (median), re-measured on both sides each run.
+
+## Converged (2026-11-26, after #110)
+
+Wall 4.06 -> 0.171 ms/move (23.7x), CPU-time 4.06 -> 0.404 (10.05x), strength gate
+585,396.4 unchanged and the golden game bit-identical. Fourteen strength-neutral
+micro-edits were measured (#84-#110): leaf width, precision, prefetch, unrolling,
+cache sizing, hashing, handshakes, fast-math scope, branchless counting. Every one
+was refused for a nameable reason, so the leaf is at the machine's issue limit and
+the spine is at 20-25 ns a node.
+
+The three ways forward, all of which change the policy and therefore need the user:
+- Probability cut at 2-ply (`mass_cutoff` tightened): 20-30% of the move, some moves shift.
+- Chance-aware leaf plus a retrain: 1.2-1.4x, a week of training, strength is a coin flip.
+- Stop: ship 23.7x with the policy provably untouched.
