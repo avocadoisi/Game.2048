@@ -4091,6 +4091,7 @@ fn dotLeafF32(a: []const f32, b: []const f32) f32 {
 /// products instead of one. Two accumulators per output keep every chain short; the measured
 /// win comes from halving the loads, the multiply count is unchanged.
 fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
+    @setFloatMode(.optimized);
     const V = @Vector(4, f32);
     comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 4 == 0);
     var out: f32 = net.b3;
@@ -4131,6 +4132,7 @@ fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1:
 /// is one pass over the 128 hidden values inside the hottest loop in the program. Off when the net
 /// takes global features, because those are added to `z1` before the activation.
 fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize, out: *[h1_size]f32, comptime relu: bool) void {
+    @setFloatMode(.optimized);
     const V = @Vector(4, f32);
     const rows_per_lane = core.BoardCellCount / 4;
     for (0..h1_size / 4) |chunk| {
