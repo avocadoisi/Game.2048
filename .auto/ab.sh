@@ -13,7 +13,7 @@ set -euo pipefail
 REF="${1:-${BASE_REF:-HEAD}}"
 ANCHOR="${ANCHOR:-4.06}"
 GAMES="${GAMES:-1}"
-REPS="${REPS:-3}"
+REPS="${REPS:-5}"
 SEED="${SEED:-9200}"
 BASE_DIR="${BASE_DIR:-.auto/ab-base}"
 ARGS=(0 "$GAMES" "$SEED" 0.003 1 resume 30 ai/solver/nn_weights.bin 1 - - - 0,2)
@@ -100,6 +100,13 @@ echo "METRIC cpu_ms_per_move_ref=$ref_best"
 median="$(printf '%s\n' $ratios | sort -g | awk '{v[NR] = $1} END {print (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2}')"
 awk -v r="$median" -v anchor="$ANCHOR" \
   'BEGIN{printf "METRIC ratio_worktree_over_ref=%.3f\nMETRIC ms_per_move=%.3f\n", r, anchor * r}'
+# The worktree now runs four threads, so its wall time tracks the scheduler: a descheduled worker
+# stalls the whole move while the single-threaded reference never notices. Report the load the
+# verdict was taken under, and refuse to call a slow run a regression when the box was busy.
+load1="$(uptime | sed -n 's/.*load averages*: \([0-9.]*\).*/\1/p')"
+: "${load1:=0}"
+echo "METRIC load1=$load1"
+awk -v l="$load1" 'BEGIN{ if (l + 0 > 2) print "warning: load " l " > 2, parallel wall time is not trustworthy"; }'
 echo "METRIC avg2ply=$wt_score"
 echo "METRIC reach8192=$wt_reach"
 echo "METRIC leaves_per_move=$wt_lpm"
