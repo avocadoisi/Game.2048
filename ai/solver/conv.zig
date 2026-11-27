@@ -32,8 +32,16 @@ pub const pooled = false;
 pub const ch = if (pooled) 16 else 8;
 /// Conv output grid: `(4 + 2*pad - kernel) / stride + 1`.
 pub const grid = if (pooled) 2 else 4;
-/// Flattened conv output, the dense layer's input.
+/// Flattened conv output.
 pub const flat = grid * grid * ch;
+/// The one-hot indicators the MLP sees: one input per (cell, level).
+pub const onehot = core.BoardCellCount * levels;
+/// Hybrid: give the dense layer the MLP's one-hot inputs *in addition* to the conv output, so the
+/// net keeps the MLP's exact first-layer capacity and the conv features ride on top instead of
+/// replacing it. Strictly more information than the MLP, at the cost of a bigger first layer.
+pub const hybrid = false;
+/// Dense layer input width.
+pub const dense_in = flat + (if (hybrid) onehot else 0);
 pub const kernel = 3;
 pub const stride = if (pooled) 2 else 1;
 pub const h1_size = 128;
@@ -51,7 +59,7 @@ pub const Net = extern struct {
     /// Per-output-position bias, so the conv can learn that a corner is not an interior cell.
     cb: [grid][grid][ch]f64,
     /// Dense heads: conv output -> h1 -> h2 -> value.
-    w1: [flat][h1_size]f64,
+    w1: [dense_in][h1_size]f64,
     b1: [h1_size]f64,
     w2: [h2_size][h1_size]f64,
     b2: [h2_size]f64,
@@ -67,7 +75,7 @@ pub const Net = extern struct {
             v.* = uniform(rng, 1.0 / @sqrt(@as(f64, emb_dim * kernel * kernel)));
         };
         for (&net.w1) |*row| for (row) |*w| {
-            w.* = uniform(rng, 1.0 / @sqrt(@as(f64, flat)));
+            w.* = uniform(rng, 1.0 / @sqrt(@as(f64, dense_in)));
         };
         for (&net.w2) |*row| for (row) |*w| {
             w.* = uniform(rng, 1.0 / @sqrt(@as(f64, h1_size)));
@@ -134,6 +142,11 @@ pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
     for (0..h1_size) |i| {
         var acc = net.b1[i];
         for (cache.f, 0..) |fv, k| acc += net.w1[k][i] * fv;
+        if (comptime hybrid) {
+            for (0..core.BoardCellCount) |cell| {
+                acc += net.w1[flat + cell * levels + cache.level[cell]][i];
+            }
+        }
         cache.z1[i] = acc;
         cache.a1[i] = act(acc);
     }
@@ -181,6 +194,12 @@ pub fn gradOf(net: *const Net, cache: *const Cache, target: f64) Net {
         for (0..flat) |k| {
             df[k] += net.w1[k][i] * dz1;
             g.w1[k][i] = dz1 * cache.f[k];
+        }
+        // A one-hot input is 1 where its (cell, level) is active, so its gradient is just dz1.
+        if (comptime hybrid) {
+            for (0..core.BoardCellCount) |cell| {
+                g.w1[flat + cell * levels + cache.level[cell]][i] += dz1;
+            }
         }
     }
 
@@ -430,6 +449,33 @@ test "the conv gradients match a numerical difference (#131)" {
         const numeric = (up - down) / (2 * eps);
         try std.testing.expectApproxEqAbs(numeric, case.analytic, 1e-6);
     }
+}
+
+test "the hybrid one-hot rows are trained, not frozen (#131)" {
+    // Only meaningful with `hybrid` on: the rows for (cell, level) must receive the same gradient a
+    // plain MLP first layer would, otherwise the hybrid is a conv net with dead extra inputs.
+    if (!hybrid) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x1313);
+    var net = Net.init(prng.random());
+    var board = std.mem.zeroes(Board);
+    board[0][0] = 2;
+    board[1][2] = 64;
+    board[3][3] = 512;
+    const target: f64 = 0.31;
+    const eps = 1e-6;
+    var cache: Cache = .{};
+    _ = forward(&net, board, &cache);
+    const grad = gradOf(&net, &cache, target);
+    const cell = 5;
+    const idx = flat + cell * levels + cache.level[cell];
+    const i = 17;
+    const old = net.w1[idx][i];
+    net.w1[idx][i] = old + eps;
+    const up = lossOf(&net, board, target);
+    net.w1[idx][i] = old - eps;
+    const down = lossOf(&net, board, target);
+    net.w1[idx][i] = old;
+    try std.testing.expectApproxEqAbs((up - down) / (2 * eps), grad.w1[idx][i], 1e-6);
 }
 
 test "one conv SGD step lowers the loss on a fixed board (#131)" {
