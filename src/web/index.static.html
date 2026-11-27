@@ -126,7 +126,7 @@ async function solverMove() {
   const algo = policyIndex();
   let dir;
   const policy = document.getElementById("policy").selectedOptions[0]?.textContent;
-  if (workerPool && (policy === "nn2" || policy === "nn3")) {
+  if (workerPool && (policy === "nn2" || policy === "nn3" || policy === "nn3e")) {
     const board = new Uint32Array(w.memory.buffer, w.board_ptr(), 16).slice();
     try {
       dir = await workerPool.solve(board, algo);
