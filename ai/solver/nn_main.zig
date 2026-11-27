@@ -920,6 +920,10 @@ const all_rows = [_]EvalRow{
     // Uniform cells with both tiles, no probability cut, so 2:4 mass stays 0.9:0.1.
     .{ .name = "nn 4-ply stratified 1 cell (#353)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .stratified_cells = 1 } } } },
     .{ .name = "nn 4-ply stratified 2 cells (#353)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .stratified_cells = 2 } } } },
+    .{ .name = "nn phase h5, 5-ply at 2 empties (#137)", .spec = .{ .nn = .{ .mode = .phase_h5 } } },
+    .{ .name = "nn phase h4 full width at 2 empties (#137)", .spec = .{ .nn = .{ .mode = .phase_h4f } } },
+    .{ .name = "nn phase h4 endgame cut 3e-3 (#137)", .spec = .{ .nn = .{ .mode = .phase_h4c3 } } },
+    .{ .name = "nn phase h4 endgame cut 3e-2 (#137)", .spec = .{ .nn = .{ .mode = .phase_h4c30 } } },
 };
 
 const Eval = struct {
@@ -1642,11 +1646,15 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 29), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 33), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
     try std.testing.expectEqualStrings("nn 4-ply spawn sample 2, full last spawn layer (#320)", all_rows[25].name);
+    try std.testing.expectEqualStrings("nn phase h5, 5-ply at 2 empties (#137)", all_rows[29].name);
+    try std.testing.expectEqualStrings("nn phase h4 full width at 2 empties (#137)", all_rows[30].name);
+    try std.testing.expectEqualStrings("nn phase h4 endgame cut 3e-3 (#137)", all_rows[31].name);
+    try std.testing.expectEqualStrings("nn phase h4 endgame cut 3e-2 (#137)", all_rows[32].name);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
