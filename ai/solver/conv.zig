@@ -39,7 +39,7 @@ pub const onehot = core.BoardCellCount * levels;
 /// Hybrid: give the dense layer the MLP's one-hot inputs *in addition* to the conv output, so the
 /// net keeps the MLP's exact first-layer capacity and the conv features ride on top instead of
 /// replacing it. Strictly more information than the MLP, at the cost of a bigger first layer.
-pub const hybrid = false;
+pub const hybrid = true;
 /// Dense layer input width.
 pub const dense_in = flat + (if (hybrid) onehot else 0);
 pub const kernel = 3;
