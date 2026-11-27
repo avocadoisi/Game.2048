@@ -55,3 +55,24 @@ so always compare on the same blocks.
 - Net recipe (13 rounds): games beyond 300k, stretched or fixed lr, seed 2/3 lotteries, longer
   constant-lr polish (90k = 578,303 < 584,697), anneal tail at 1e-4, seed-2 polish (won the 4-seed
   aggregate, lost both fresh seeds).
+
+## Open: the endgame-depth dose (row 29 first measured 2026-11-27)
+- **Row 29 `phase_h5` (5-ply at <=2 empties)**: 4 games seed 9000-9003, shipped net = 171,709.0
+  (7,123 moves, 4/4 8192, 79,315 leaves/move, 13.57 ms/move) against row 8 h4's 163,104.0 on the
+  same 4 games. Cost is 5.6x h4's leaves, so it is the most expensive shippable row tried so far.
+  100-game screen running (`/tmp/h5_5blk.log`, blocks 9000-9080 to pair against #128's h4 numbers).
+- **Cheaper doses to try if h5 wins**: h4w = 4-ply from 3 empties (the zone h4 does not cover);
+  h5n = 5-ply only at <=1 empty (the last zone only, probably ~2x h4 rather than 5.6x).
+- **Whether it is depth or the cut**: at <=2 empties the tree is tiny, so `{0,4,full_width}` (no
+  1e-2 pruning) may buy the same accuracy as the extra ply at a fraction of the cost. `cut 1e-3` at
+  3-ply bought nothing, but that was a different zone and a different polish.
+
+## Open: corner discipline (issue #379, from the user's observation)
+- Measure before coding: (a) the fraction of games whose max tile leaves the corner and the moves
+  left after it does, (b) the shipped net's value delta for the same board with the max tile inside
+  vs outside a corner (one `nn.forward` call per board, no search).
+- Then a leaf term `-alpha * [max tile not in a corner]` as a new row (alpha 0.005/0.01/0.02), the
+  shape of the refused `risk_weight` row 13, so the mechanism is "penalise the board the search
+  returns to", not "add an input feature" (features are closed by #129).
+- Risk: the corner is not free -- holding it costs mobility, so watch the 8192 rate and moves/game,
+  and compare at paired blocks, never on the score mean alone.
