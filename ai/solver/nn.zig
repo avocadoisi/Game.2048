@@ -2035,7 +2035,9 @@ pub fn scoreRootMove(net: *const Net, state: GameState, mode: Mode, dir: Directi
 
 /// `scoreRootMove` for any `Value`, so the f32 build scores root branches with the f32 net (#348).
 pub fn scoreRootMoveValue(vfn: Value, state: GameState, mode: Mode, dir: Direction, cache: *ValueCache) ?f64 {
-    if (mode != .deep and mode != .deep3) return null;
+    // Every scheduled mode has a fixed horizon for the board in front of it, so its root branches
+    // are comparable one at a time. The 1-ply modes have no schedule and no root score (#135).
+    if (schedule(mode).len == 0) return null;
     const depth = searchDepth(mode, state.board, false);
     const nodes: ?*NodeCache = if (depth.ply >= 3) blk: {
         const table = sharedNodeCache();
@@ -4741,7 +4743,7 @@ test "independent root scores match the serial search including illegal moves (#
     };
     for (boards) |board| {
         const state = GameState{ .board = board };
-        for ([_]Mode{ .deep, .deep3 }) |mode| {
+        for ([_]Mode{ .deep, .deep3, .phase_h4 }) |mode| {
             var cache: ValueCache = .{};
             const depth = searchDepth(mode, board, false);
             var search = newSearch(.{ .single = &net }, &cache, null, depth, false, 0);

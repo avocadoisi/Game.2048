@@ -111,9 +111,10 @@ function newGame() {
 // Solver preview: ask the wasm solver for the move, then apply it.
 // The policy list comes straight from the module (`wasm.policies`): the page offers exactly what
 // was compiled in, so a policy the module does not ship cannot be selected by mistake (#154).
-// Default is nn3 (native 152,463 vs nn2's 141,885 on the README's 20+20 protocol) at 4-400 ms
-// per move in V8; nn2 is 9-14 ms, which is why both exist next to the speed picker (issue #152).
-const DEFAULT_POLICY = "nn3";
+// Default is nn3e: nn3 plus one more ply once two or fewer empty cells are left, which measured
+// 161,915 against deep3's 157,730 on 320 games of unused seeds (#135, #136). nn3 is 4-400 ms per
+// move in V8 and nn3e is under 2x that; nn2 is 9-14 ms, which is why all three exist (#152).
+const DEFAULT_POLICY = "nn3e";
 const FRAME_BUDGET_MS = 8;
 let running = false;
 let autoFrame = 0; // pending requestAnimationFrame id, 0 when none is queued

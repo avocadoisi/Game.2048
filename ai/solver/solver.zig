@@ -144,7 +144,7 @@ pub const policy_info = [_]PolicyInfo{
     .{ .policy = .expectimax_id, .depth = 0, .ranked = false, .description = "時間予算付きの反復深化 + 確率枝刈り（#104）。depth 2から1ずつ深くし、予算内に終わった最後の深さの手を選ぶ。予算はdepth引数（ms、0なら既定値）", .score = "平均 75,202 点" },
     .{ .policy = .nn3, .depth = 0, .ranked = false, .description = "TD学習のMLP価値関数で3手先まで探索する（深い層の出現確率が1e-2未満の枝を落として再正規化）。既定のランキングには入れていない（重い）", .score = "平均 152,463 点", .speed = "4〜400 ms" },
     .{ .policy = .ntuple, .depth = 0, .ranked = false, .needs_table = true, .description = "n-tuple 表（量子化した int16、7 パターン）の1手先読み。表は 64 MiB あるので API と CLI 専用", .score = "平均 20,014 点" },
-    .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、1手あたりのコストは2倍弱で済む（#135）", .score = "平均 161,310 点" },
+    .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、1手あたりのコストは2倍弱で済む（#135）", .score = "平均 161,915 点" },
 };
 
 // The table is indexed by `@intFromEnum`, so a missing, out-of-order or unexplained variant is a
@@ -1647,7 +1647,7 @@ test "Policy order is the ranking order" {
     const abi = [_][]const u8{
         "random",        "greedy",        "expectimax", "mcts",   "beam",
         "expectimax_tt", "ga",            "nn",         "nn2",    "nnmcts",
-        "nnbeam",        "expectimax_id", "nn3",        "ntuple",
+        "nnbeam",        "expectimax_id", "nn3",        "ntuple", "nn3e",
     };
     try std.testing.expectEqual(abi.len, std.enums.values(Policy).len);
     for (std.enums.values(Policy), 0..) |p, i| try std.testing.expectEqualStrings(abi[i], @tagName(p));
@@ -1676,8 +1676,9 @@ test "policy_info covers every variant and the ranking depth of each" {
         try std.testing.expectEqual(p, info.policy);
         try std.testing.expect(info.description.len > 0);
     }
-    // only ntuple carries a data-file requirement, so it is the only policy the browser cannot ship
-    try std.testing.expectEqual(Policy.ntuple, std.enums.values(Policy)[policy_info.len - 1]);
+    // ntuple is the only policy that needs a data file, and it keeps the index it has in the HTTP
+    // `algo=` ABI: nn3e was appended after it rather than before, so no earlier index moved (#135).
+    try std.testing.expectEqual(@as(usize, 13), @backingInt(Policy.ntuple));
     for (policy_info) |info| try std.testing.expectEqual(info.policy == .ntuple, info.needs_table);
 }
 
@@ -2110,7 +2111,11 @@ test "nn2 policy reproduces the same move sequence and score on a fixed seed" {
     try std.testing.expectEqual(@as(u32, 5034), g.moves);
     // Re-recorded when the f32 leaf became the default: score, tile and move count came out
     // identical and only one near-tie flipped, so this stays a determinism pin, not a strength pin.
-    try std.testing.expectEqual(@as(u64, 11135931659017742141), g.checksum);
+    // Re-recorded again after the speed campaign tuned the same leaf (54ea82e folds the ReLU into
+    // layer 1's store, c60e146 fuses layer 2 with @mulAdd, c5ddb05 sets .optimized, 6e8cd6a batches
+    // layer 2, a5ee42e drops the f64 round trip): the rounded arithmetic moved back onto the f64
+    // leaf's outcome, so this value is now the one both -Dnn-f32=true and =false produce.
+    try std.testing.expectEqual(@as(u64, 10383812049443369385), g.checksum);
 }
 
 test "nn policy parses the weights once per thread, not once per move" {
