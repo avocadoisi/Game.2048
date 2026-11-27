@@ -76,3 +76,24 @@ so always compare on the same blocks.
   returns to", not "add an input feature" (features are closed by #129).
 - Risk: the corner is not free -- holding it costs mobility, so watch the 8192 rate and moves/game,
   and compare at paired blocks, never on the score mean alone.
+
+## Open: corner discipline (#379, user's own reading of the games)
+
+The user watches the games and says the max tile usually leaves the corner before the game ends, and
+that this is what kills the run. Filed as issue #379. Implemented but not yet measured: `corner_weight`
+in `ValueOptions`/`Depth`/`Search`, subtracted from every leaf whose highest tile is not in a corner
+(`maxTileHoldsCorner`, applied after the symmetric averaging because it is diagonal-invariant, and mixed
+into the leaf cache key only when nonzero so old keys and golden values are untouched). Rows 33/34 are
+`phase_h4` at weight 1 and 3, i.e. 1000 and 3000 score points of one-move value.
+- Sweep first (cheap): weights 0.3 / 1 / 3 on row 8's base at 100 games, then the winner on h4c3 (row 31)
+  because that is the cheap endgame row. Cost is a leaf comparison plus four cell reads, so it should not
+  move ms/move measurably.
+- The risk is the corner costing mobility: `corner_weight` also fires on boards where the corner is
+  occupied by a *small* tile or where leaving it is the only legal progress, so watch 8192 rate and
+  moves/game, not only the score.
+- If it works, the product wiring is one more `ValueOptions` field in `chooseOne`'s `.nn3e` arm, and
+  `wasm.policies` needs a new entry rather than a changed one.
+- Unmeasured and cheap: the *value delta* the net itself assigns to corner vs non-corner, i.e. whether
+  the net already prices this and the search loses it, or the net never learned it at all. A test with
+  `forward` on a board and its corner-rotated twin answers that in seconds and decides whether the
+  penalty should be a leaf term (net blind) or a deeper reward fix (net optimistic).

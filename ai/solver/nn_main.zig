@@ -924,6 +924,14 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn phase h4 full width at 2 empties (#137)", .spec = .{ .nn = .{ .mode = .phase_h4f } } },
     .{ .name = "nn phase h4 endgame cut 3e-3 (#137)", .spec = .{ .nn = .{ .mode = .phase_h4c3 } } },
     .{ .name = "nn phase h4 endgame cut 3e-2 (#137)", .spec = .{ .nn = .{ .mode = .phase_h4c30 } } },
+    .{ .name = "nn phase h4 + corner weight 1 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 1 } } } },
+    .{ .name = "nn phase h4 + corner weight 3 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 3 } } } },
+    .{ .name = "nn 2-ply + corner weight 0.03 (#379)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .corner_weight = 0.03 } } } },
+    .{ .name = "nn 2-ply + corner weight 0.1 (#379)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .corner_weight = 0.1 } } } },
+    .{ .name = "nn 2-ply + corner weight 0.3 (#379)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .corner_weight = 0.3 } } } },
+    .{ .name = "nn phase h4 + corner weight 0.03 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 0.03 } } } },
+    .{ .name = "nn phase h4 + corner weight 0.1 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 0.1 } } } },
+    .{ .name = "nn phase h4 + corner weight 0.3 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 0.3 } } } },
 };
 
 const Eval = struct {
@@ -1646,7 +1654,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 33), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 41), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -1655,6 +1663,14 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn phase h4 full width at 2 empties (#137)", all_rows[30].name);
     try std.testing.expectEqualStrings("nn phase h4 endgame cut 3e-3 (#137)", all_rows[31].name);
     try std.testing.expectEqualStrings("nn phase h4 endgame cut 3e-2 (#137)", all_rows[32].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 1 (#379)", all_rows[33].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 3 (#379)", all_rows[34].name);
+    try std.testing.expectEqualStrings("nn 2-ply + corner weight 0.03 (#379)", all_rows[35].name);
+    try std.testing.expectEqualStrings("nn 2-ply + corner weight 0.1 (#379)", all_rows[36].name);
+    try std.testing.expectEqualStrings("nn 2-ply + corner weight 0.3 (#379)", all_rows[37].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 0.03 (#379)", all_rows[38].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 0.1 (#379)", all_rows[39].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 0.3 (#379)", all_rows[40].name);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
