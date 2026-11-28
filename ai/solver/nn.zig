@@ -1973,6 +1973,10 @@ pub const Mode = enum {
     /// cells are left (#144). The h5 screen (+4.3k over h4 at 5.3x the leaves) spends most of that
     /// cost on the 2-empty band, where h4's own ply already decides the move.
     phase_h5n,
+    /// `phase_h5n` with the fifth ply only on a full board: 4-ply at 1 and 2 empties, 5-ply at 0
+    /// (#144). The 1-empty band is where `h5n` spends most of its extra leaves, so this asks whether
+    /// the last ply is worth anything away from the position that literally ends the game.
+    phase_h5z,
 };
 
 /// One row of a phase schedule: a board with at least `min_empty` empty cells searches `ply`
@@ -2038,6 +2042,11 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-3 },
     };
+    const phase_h5z = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 1, .ply = 4, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
+    };
     const phase_h5n = [_]Phase{
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 2, .ply = 4, .cutoff = deep3_cutoff },
@@ -2072,6 +2081,7 @@ fn schedule(mode: Mode) []const Phase {
         .phase_h4c30 => &phase_schedules.phase_h4c30,
         .phase_h4w => &phase_schedules.phase_h4w,
         .phase_h5n => &phase_schedules.phase_h5n,
+        .phase_h5z => &phase_schedules.phase_h5z,
     };
 }
 
@@ -2192,7 +2202,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2201,7 +2211,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
     };
 }
 
@@ -5212,7 +5222,7 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n };
+const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);

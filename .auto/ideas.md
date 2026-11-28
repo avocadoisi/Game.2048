@@ -97,3 +97,21 @@ into the leaf cache key only when nonzero so old keys and golden values are unto
   the net already prices this and the search loses it, or the net never learned it at all. A test with
   `forward` on a board and its corner-rotated twin answers that in seconds and decides whether the
   penalty should be a leaf term (net blind) or a deeper reward fix (net optimistic).
+
+## 終盤深さの階段（#137, #142, #144）
+
+| 行 | 空きマス | 点数(100 games) | leaves/move | 費用 |
+|---|---|---|---|---|
+| deep3 (15) | 3-ply 全体 | 158.3k | 8,059 | 1.0x |
+| h4 (8) | 4-ply ≤2 | 161.2k | 14,065 | 1.75x |
+| h5n (42) | 5-ply ≤1 | 164.6k | 35,516 | 4.4x |
+| h5 (29) | 5-ply ≤2 | 165.6k | 74,507 | 9.2x |
+| h4w (41) | 4-ply ≤3 | 160.0k | 20,912 | 2.6x ← ゾーンを広げるのは無効 |
+
+- 効くのは「深くする」方向だけ、しかも 1 ply ごとに逓減。
+- **検出力の壁**: 終盤深さの効果は稀な救済ゲームに集中する（fat tail）。h5n のペア sd は 19.4k で、
+  +3.3k を t=2 で示すには ~139 ブロック = 2,800 ゲーム = 12 時間以上。つまりこの軸は有意性で
+  決められない。機構（floor が上がる: 最悪ブロック 142.9k → 178.4k）と費用で判断するしかない。
+- 未確認の宿題: h5n を未使用シード 5000..5220 の 12 ブロックで確認（3.5 時間）。
+- 製品判断: ブラウザは 1 手 10-15 ms まで許容できるので h5n は候補になる。ただし 8192 率は
+  93/100 で h4 の 95/100 より低い（平均は上がるが到達率は下がる）ので、両方見せることになる。
