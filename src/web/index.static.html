@@ -21,8 +21,16 @@
     .animations-enabled .cell.changed { animation: none; }
   }
   button { font-size: 16px; padding: 6px 14px; margin: 4px; }
+  button:disabled { opacity: .45; }
   #msg { min-height: 1.5em; font-weight: bold; }
   #policy-desc { font-size: 12px; line-height: 1.4; color: #8f857d; max-width: 34em; margin: 0 auto; }
+  #detail { margin: 6px auto; font-size: 12px; color: #8f857d; }
+  #detail table { margin: 6px auto; border-collapse: collapse; }
+  #detail td, #detail th { padding: 1px 6px; }
+  #detail caption { caption-side: top; padding-bottom: 2px; }
+  #detail .bar { width: min(120px, 30vw); background: #d9cec3; height: 9px; border-radius: 3px; }
+  #detail .bar div { background: #8f7a66; height: 9px; border-radius: 3px; }
+  #detail .dist { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body class="animations-enabled">
@@ -33,6 +41,7 @@
 <div id="msg"></div>
 <p>
   <button id="new">New game</button>
+  <button id="undo" disabled>Undo (Z)</button>
   <button id="step">Solver: 1 step</button>
   <button id="auto">Solver: auto</button>
   <label><input id="animation-toggle" type="checkbox" checked> Tile animation</label>
@@ -46,6 +55,7 @@
   </select></label>
 </p>
 <p id="policy-desc"></p>
+<div id="detail"></div>
 <script type="module">
 import { RootWorkerPool } from "./search-workers.mjs";
 // Static build: everything runs in WebAssembly, there is no server.
@@ -80,6 +90,8 @@ function render() {
   document.getElementById("score").textContent = w.score();
   document.getElementById("best").textContent = w.best_tile();
   document.getElementById("msg").textContent = gameOver ? "Game over — press New game" : "";
+  // The module remembers the last 20 positions; the button is offered only while one is left.
+  document.getElementById("undo").disabled = w.undo_count() === 0;
 }
 
 function move(dir, paint = true) {
@@ -103,6 +115,17 @@ function newGame() {
   // crypto seed when available, fixed mix otherwise
   const seed = crypto.getRandomValues(new Uint32Array(2));
   w.init(seed[0], seed[1]);
+  gameOver = false;
+  previousBoard = null;
+  render();
+}
+
+// Undo: step back through the last 20 positions the module kept (`undo` = 1 when the board moved
+// back). A restored board can be playable again, so gameOver is cleared and nothing stays marked.
+function undoMove() {
+  stopAuto();
+  revision++;
+  if (w.undo() !== 1) return;
   gameOver = false;
   previousBoard = null;
   render();
@@ -199,6 +222,49 @@ async function autoLoop(now) {
   if (running && epoch === autoEpoch) autoFrame = requestAnimationFrame(autoLoop);
 }
 
+// Score detail of the selected policy: the spread of its measured games, the tiles those games
+// reached and the score bands they ended in. The numbers come from `ranking.json`, the file the server
+// page draws too (`zig build ranking` writes it, `zig build wasm` installs it next to this page); when
+// the file or the policy is missing, the ladder the module carries (`algo_reach`) is shown instead, so
+// the page never invents a curve (issues #369, #371).
+const REACH_TILES = [256, 512, 1024, 2048, 4096, 8192, 16384];
+let stats = null;
+const pctOf = (n, d) => (d ? Math.round((100 * n) / d) : 0);
+const num = (v) => (typeof v === "number" ? Math.round(v).toLocaleString() : "-");
+const bar = (pct) => `<td class="bar"><div style="width:${pct}%"></div></td><td>${pct}%</td>`;
+
+function showDetail(p) {
+  const box = document.getElementById("detail");
+  const e = (stats?.entries || []).find((x) => x.policy === p.name);
+  if (!e || !e.games) return showReach(p.reach);
+  const games = e.games;
+  const dist = `<div class="dist">${e.policy} — ${games} games: avg ${num(e.avg_score)} / median ${num(e.median_score)} / min ${num(e.min_score)} / max ${num(e.max_score)} / sd ${num(e.stddev_score)}</div>`;
+  // reach at a tile and the average score of the games that got there are suffix sums of the same
+  // per-final-tile bins (`max_tiles`), so neither can drift from the other
+  const tiles = REACH_TILES.map((tile) => {
+    const bins = (e.max_tiles || []).filter((b) => b.tile >= tile);
+    const reached = bins.reduce((n, b) => n + b.games, 0);
+    const avg = reached ? bins.reduce((n, b) => n + b.avg_score * b.games, 0) / reached : 0;
+    return `<tr><td>${tile}</td>${bar(pctOf(reached, games))}<td>${reached ? num(avg) : "-"}</td></tr>`;
+  }).join("");
+  const bands = (e.score_bands || []).map((b) => `<tr><td>${b.from / 1000}k–${b.to / 1000}k</td>${bar(pctOf(b.games, games))}</tr>`).join("");
+  box.innerHTML =
+    `${dist}
+    <table><caption>reached at least — share of its games</caption>
+      <tr><th>tile</th><th></th><th></th><th>avg score</th></tr>${tiles}</table>
+    ${bands ? `<table><caption>score bands — where its games ended</caption>${bands}</table>` : ""}`;
+}
+
+// Fallback ladder from the module: `solver.policy_info.reach` ("2048=95,4096=88,…", share of the games
+// that reached at least the tile).
+function showReach(spec) {
+  const box = document.getElementById("detail");
+  const pairs = (spec || "").split(",").filter(Boolean).map((pair) => pair.split("=").map(Number));
+  if (pairs.length === 0) { box.innerHTML = ""; return; }
+  const rows = pairs.map(([tile, pct]) => `<tr><td>${tile}</td>${bar(pct)}</tr>`).join("");
+  box.innerHTML = `<table><caption>reached at least — share of the measured games</caption>${rows}</table>`;
+}
+
 (async () => {
   const bytes = await (await fetch("game2048.wasm")).arrayBuffer();
   const module = await WebAssembly.compile(bytes);
@@ -217,6 +283,7 @@ async function autoLoop(now) {
       name: text(w.algo_name(i), w.algo_name_len(i)),
       score: text(w.algo_score(i), w.algo_score_len(i)),
       speed: text(w.algo_speed(i), w.algo_speed_len(i)),
+      reach: text(w.algo_reach(i), w.algo_reach_len(i)),
     });
   }
   const picker = document.getElementById("policy");
@@ -228,6 +295,9 @@ async function autoLoop(now) {
     option.title = p.speed ? `${p.score} / 1 手 ${p.speed}` : p.score;
     picker.appendChild(option);
   }
+  // Every ranked policy's measured scores, written by `zig build ranking` and installed next to this
+  // page; a page copied elsewhere just falls back to the module's ladder.
+  stats = await fetch("ranking.json").then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const preferred = policies.findIndex((p) => p.name === DEFAULT_POLICY);
   picker.value = String(preferred >= 0 ? preferred : policies.length - 1);
   const showPolicy = () => {
@@ -236,6 +306,7 @@ async function autoLoop(now) {
     // Score first (how strong), then the measured cost per move (how slow) — nothing else.
     const speed = p.speed ? ` / 1 手 ${p.speed}` : "";
     document.getElementById("policy-desc").textContent = `${p.name}: ${p.score}${speed}`;
+    showDetail(p);
   };
   picker.addEventListener("change", () => { revision++; showPolicy(); });
   showPolicy();
@@ -258,6 +329,7 @@ async function autoLoop(now) {
     if (swipeStart?.pointerId === event.pointerId) swipeStart = null;
   });
   document.getElementById("new").addEventListener("click", newGame);
+  document.getElementById("undo").addEventListener("click", undoMove);
   document.getElementById("step").addEventListener("click", () => { stopAuto(); solveStep(); });
   document.getElementById("auto").addEventListener("click", () => {
     if (running) return stopAuto();
@@ -269,6 +341,7 @@ async function autoLoop(now) {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     // A focused <select> owns its arrow keys; do not turn them into board moves.
     if (e.target instanceof Element && e.target.closest("select, input, button")) return;
+    if (e.code === "KeyZ") { e.preventDefault(); return undoMove(); }
     const dir = CODES[e.code];
     if (dir !== undefined) { e.preventDefault(); move(dir); }
   });
