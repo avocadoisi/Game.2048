@@ -941,6 +941,11 @@ const all_rows = [_]EvalRow{
     // separate but that are worth +50k: rerank the top two moves by the snake heuristic there.
     .{ .name = "nn phase h4 + snake rerank 0.2 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.2, .score = &snakeScore } } } } },
     .{ .name = "nn phase h4 + snake rerank 0.5 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.5, .score = &snakeScore } } } } },
+    // #154: the tail penalties above were priced in value units, where 1.0 is 1,000 points, so 0.02
+    // was ~20 points against a tail worth 30,000. Price one ladder pair at 10,000 points instead:
+    // the hinge survey (8 spawn streams per direction) put a broken ladder 34,000 points behind.
+    .{ .name = "nn phase h4 + ladder 1 (#154)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 1 } } } },
+    .{ .name = "nn phase h4 + ladder 3 (#154)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 3 } } } },
 };
 
 const Eval = struct {
@@ -1663,7 +1668,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 48), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 50), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);

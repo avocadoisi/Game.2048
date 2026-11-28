@@ -168,6 +168,109 @@ fn whatIf(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const 
     }
 }
 
+/// Structural features of an afterstate: the candidates a data-driven tail evaluation could use.
+fn features(board: Board) struct { empties: u32, ladder: u32, equal: u32, corner: bool, mass: u32, big: u32, top4: u32 } {
+    var empties: u32 = 0;
+    var ladder: u32 = 0;
+    var equal: u32 = 0;
+    var mass: u32 = 0;
+    var big: u32 = 0;
+    var top4: u32 = 0;
+    var levels: [16]u32 = @splat(0);
+    var n: usize = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            const cell = board[r][c];
+            if (cell == 0) {
+                empties += 1;
+                continue;
+            }
+            const lvl = @ctz(cell);
+            mass += lvl;
+            levels[n] = lvl;
+            n += 1;
+            if (cell >= 512) big += 1;
+            var here: u32 = 0;
+            if (c + 1 < core.BoardSize) here += pairRank(cell, board[r][c + 1], &equal);
+            if (r + 1 < core.BoardSize) here += pairRank(cell, board[r + 1][c], &equal);
+            ladder += here;
+        }
+    }
+    std.mem.sort(u32, levels[0..n], {}, std.sort.desc(u32));
+    for (0..@min(n, 4)) |i| top4 += levels[i];
+    return .{
+        .empties = empties,
+        .ladder = ladder,
+        .equal = equal,
+        .corner = maxCorner(board) == maxTileOf(board),
+        .mass = mass,
+        .big = big,
+        .top4 = top4,
+    };
+}
+
+fn pairRank(cell: core.Tile, other: core.Tile, equal: *u32) u32 {
+    if (other == 0) return 0;
+    const lo = @min(cell, other);
+    const hi = @max(cell, other);
+    if (lo == hi) {
+        equal.* += 1;
+        return 1;
+    }
+    return if (hi == lo * 2) 1 else 0;
+}
+
+/// The hinge survey (#154): for each sampled position, force every legal direction, finish the game
+/// with the policy, and print the branch score next to the structural features of its afterstate, so
+/// a feature that identifies the winning branch can be found in the data instead of guessed.
+fn hinge(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 2;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 9000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const from_move: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 5000;
+    const count: u32 = if (args.len > 6) try std.fmt.parseInt(u32, args[6], 10) else 3;
+    const step: u32 = if (args.len > 7) try std.fmt.parseInt(u32, args[7], 10) else 500;
+    // The tail spawn stream is a knob of its own: re-running the same positions with another base
+    // tells skill (same direction wins again) from luck (the winner flips).
+    const tail_base: u64 = if (args.len > 8) try std.fmt.parseInt(u64, args[8], 10) else 0;
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("pos,dir,score,empties,ladder,equal,corner,mass,big,top4\n", .{});
+
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        // one policy game to find where that seed turns tight; every sample re-plays from the start
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            var replay = std.Random.DefaultPrng.init(first_seed + g);
+            const state = playTo(&net, replay.random(), from_move + i * step);
+            const pos_id: u32 = g * count + i;
+            for ([_]Direction{ .up, .left, .down, .right }) |dir| {
+                var branch = state;
+                if (!branch.slideTrusted(dir).changed) continue;
+                _ = branch.spawnRandomTile(prng.random());
+                const f = features(branch.board);
+                // each branch replays the rest of the game on its own spawn stream, seeded the same
+                // way, so the four branches of one position differ only by the forced move
+                var tail = std.Random.DefaultPrng.init(0x9e3779b9 +% pos_id +% (tail_base *% 0x100000001b3));
+                var moves: u32 = 1;
+                while (true) : (moves += 1) {
+                    const chosen = nn.bestMoveValue(vfn, branch, nn.Mode.phase_h4) orelse break;
+                    _ = branch.slideTrusted(chosen);
+                    _ = branch.spawnRandomTile(tail.random());
+                }
+                std.debug.print("{d},{s},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
+                    pos_id,                 dirName(dir), branch.score, f.empties, f.ladder, f.equal,
+                    @intFromBool(f.corner), f.mass,       f.big,        f.top4,
+                });
+            }
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(gpa);
@@ -178,6 +281,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "whatif")) return whatIf(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "hinge")) return hinge(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;
