@@ -135,7 +135,8 @@ function undoMove() {
 // The policy list comes straight from the module (`wasm.policies`): the page offers exactly what
 // was compiled in, so a policy the module does not ship cannot be selected by mistake (#154).
 // Default is nn3e: nn3 plus one more ply once two or fewer empty cells are left, which measured
-// 161,915 against deep3's 157,730 on 320 games of unused seeds (#135, #136). nn3 is 4-400 ms per
+// 161,915 against deep3's 157,730 on 320 games of unused seeds (#135, #136), and a gain of
+// +3,952 / +4,184 / +5,276 on three disjoint seed ranges (800 games, #147, #156). nn3 is 4-400 ms per
 // move in V8 and nn3e is under 2x that; nn2 is 9-14 ms, which is why all three exist (#152).
 const DEFAULT_POLICY = "nn3e";
 const FRAME_BUDGET_MS = 8;
