@@ -389,6 +389,24 @@ pub fn build(b: *std.Build) void {
     const conv_step = b.step("conv", "Train the learned-representation (conv) value net by TD(0) self-play");
     conv_step.dependOn(&conv_cmd.step);
 
+    const diag_exe = b.addExecutable(.{
+        .name = "diag-play",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/diag_play.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+            },
+        }),
+    });
+    const diag_cmd = b.addRunArtifact(diag_exe);
+    diag_cmd.addPassthruArgs();
+
+    const diag_step = b.step("diag-play", "Play games with the shipped policy and print one CSV row per move (#152)");
+    diag_step.dependOn(&diag_cmd.step);
+
     const forward_bench = b.addExecutable(.{
         .name = "bench-forward",
         .root_module = b.createModule(.{
