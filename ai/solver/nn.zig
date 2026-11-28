@@ -767,6 +767,11 @@ pub const Depth = struct {
     /// net's own units (score deltas over `reward_scale`, so `1` = 1000 points of one-move score).
     /// `0` leaves every pre-#379 tree exactly as it was.
     corner_weight: f64 = 0,
+    /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
+    /// are equal or one double of the other (#152). A saturated board lives on its ladder: the dumps
+    /// of the shipped policy show the big tiles sitting next to strangers while the value says
+    /// nothing, so the pair count prices the structure V is blind to. `0` keeps every pre-#152 tree.
+    tail_weight: f64 = 0,
     omit_leaf_reward: bool = false,
     recover_cut_branches: bool = false,
     /// At most this many spawn branches per chance node, drawn by weighted sampling without replacement.
@@ -854,8 +859,10 @@ pub const ValueCache = struct {
         if (depth.mass_cutoff != 0) h = (h ^ @as(u64, @bitCast(depth.mass_cutoff))) *% 0x100000001b3;
         // The corner term changes the leaf value too, so it earns its own key; a zero weight does not
         // mix, which keeps every pre-#379 key (and the recorded golden values) as is.
-        if (depth.corner_weight == 0) return h;
-        return (h ^ @as(u64, @bitCast(depth.corner_weight))) *% 0x100000001b3;
+        if (depth.corner_weight != 0) h = (h ^ @as(u64, @bitCast(depth.corner_weight))) *% 0x100000001b3;
+        // Same for the tail term: a zero weight keeps every pre-#152 key (and golden value) as is.
+        if (depth.tail_weight == 0) return h;
+        return (h ^ @as(u64, @bitCast(depth.tail_weight))) *% 0x100000001b3;
     }
 
     /// `keyOfDepth` mixed with the leaf flag. The false case keeps the old key bit for bit, so a
@@ -886,19 +893,19 @@ pub const ValueCache = struct {
     /// it gets its own key instead of sharing the entry of the single-forward one.
     pub inline fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
         const key = keyOfDepthSym(board, depth, sym_leaf);
-        if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, depth.corner_weight, stats);
+        if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, depth.corner_weight, depth.tail_weight, stats);
         const slot: usize = @intCast(key & (capacity - 1));
         if (self.entries[slot].key == key) {
             stats.hits += 1;
             return self.entries[slot].value;
         }
-        return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.corner_weight, stats);
+        return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.corner_weight, depth.tail_weight, stats);
     }
 
     /// The miss half of `getValueAtDepthSym`, kept out of line so the hot probe inlines into the
     /// search without dragging the forward pass along with it.
-    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, corner_weight: f64, stats: *Stats) f64 {
-        const value_ = leafValueSym(vfn, board, sym_leaf, corner_weight, stats);
+    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+        const value_ = leafValueSym(vfn, board, sym_leaf, corner_weight, tail_weight, stats);
         self.entries[slot] = .{ .key = key, .value = value_ };
         return value_;
     }
@@ -907,7 +914,7 @@ pub const ValueCache = struct {
 /// The leaf: `sym_leaf = false` is the single forward pass as before; `true` averages the value
 /// over the 8 dihedral transforms (`symmetryMap`), so one leaf costs `symmetry_count` forward passes
 /// instead of one.
-fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, corner_weight: f64, stats: *Stats) f64 {
+fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
     // `= .{}` zeroes the whole 2.3 KiB `Cache` on every leaf -- ~900 times per move -- although each
     // field is written before it is read (`forwardImpl` fills rows, z1, a1 and out). `undefined` is
     // therefore just as safe and costs nothing.
@@ -919,9 +926,50 @@ fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, corner_weight: f64, st
         for (0..symmetry_count) |k| total += leafValueFast(vfn, transformBoard(k, board), &cache);
         break :blk total / @as(f64, @floatFromInt(symmetry_count));
     };
-    // The corner term is diagonal-invariant, so it is applied after the averaging (#379).
-    if (corner_weight == 0 or maxTileHoldsCorner(board)) return value;
-    return value - corner_weight;
+    // Both terms are diagonal-invariant, so they are applied after the averaging (#379, #152).
+    var total = value;
+    if (corner_weight != 0 and !maxTileHoldsCorner(board)) total -= corner_weight;
+    if (tail_weight != 0 and emptyCells(board) <= tail_empty_limit) {
+        total += tail_weight * @as(f64, @floatFromInt(ladderPairs(board)));
+    }
+    return total;
+}
+
+/// A leaf scores its ladder only when the board is this tight. With more room every move has slack
+/// and the pair count would reward clumping exactly where the net is already strong.
+const tail_empty_limit: u32 = 2;
+
+/// Adjacent pairs of tiles that are equal (a merge now) or one double of the other (a merge one
+/// build away): the reserve a saturated board survives on.
+fn ladderPairs(board: Board) u32 {
+    var n: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            const cell = board[r][c];
+            if (cell == 0) continue;
+            if (c + 1 < core.BoardSize) n += pairOf(cell, board[r][c + 1]);
+            if (r + 1 < core.BoardSize) n += pairOf(cell, board[r + 1][c]);
+        }
+    }
+    return n;
+}
+
+fn pairOf(a: core.Tile, b: core.Tile) u32 {
+    if (a == 0 or b == 0) return 0;
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    return if (lo == hi or hi == lo * 2) 1 else 0;
+}
+
+/// Empty cells: the room left to absorb a spawn.
+fn emptyCells(board: Board) u32 {
+    var n: u32 = 0;
+    for (board) |row| {
+        for (row) |cell| {
+            if (cell == 0) n += 1;
+        }
+    }
+    return n;
 }
 
 /// True when a cell holding the board's highest tile sits in one of the four corners. A game is
@@ -1260,6 +1308,8 @@ const Search = struct {
     /// Score value subtracted from a leaf whose highest tile is not in a corner (#379). Unlike
     /// `risk_weight` it changes the leaf itself, so it is part of the leaf cache key.
     corner_weight: f64 = 0,
+    /// Per adjacent equal-or-double pair added to a leaf of a saturated board (#152); part of the key.
+    tail_weight: f64 = 0,
     /// Own-move plies this whole search runs at; with `cutoff` it keys every leaf lookup.
     ply: u8 = 0,
     /// : omit the reward of a move whose following chance node resolves directly to a leaf.
@@ -1295,6 +1345,7 @@ const Search = struct {
             .cutoff = self.cutoff,
             .mass_cutoff = self.mass_cutoff,
             .corner_weight = self.corner_weight,
+            .tail_weight = self.tail_weight,
         }, self.sym_leaf, &self.stats);
     }
 
@@ -1804,6 +1855,7 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         // a phase row may carry its own weight; the caller's option is the one every other row uses
         .risk_weight = if (depth.risk_weight != 0) depth.risk_weight else risk_weight,
         .corner_weight = depth.corner_weight,
+        .tail_weight = depth.tail_weight,
     };
 }
 
@@ -2222,6 +2274,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
             depth = searchDepth(mode, state.board, opts.omit_leaf_reward);
             if (opts.cutoff) |cutoff| depth.cutoff = cutoff;
             if (opts.corner_weight != 0) depth.corner_weight = opts.corner_weight;
+            if (opts.tail_weight != 0) depth.tail_weight = opts.tail_weight;
             if (opts.sample) |sample| depth.sample = sample;
             depth.sample_seed = opts.sample_seed;
             depth.sample_min_depth = opts.sample_min_depth;
@@ -2802,6 +2855,9 @@ pub const Options = struct {
     /// Score value subtracted from every leaf whose highest tile is not in a corner (#379). `0` (the
     /// default) leaves the search bit for bit as before.
     corner_weight: f64 = 0,
+    /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
+    /// are equal or one double of the other (#152). `0` leaves the search bit for bit as before.
+    tail_weight: f64 = 0,
     /// Candidate `dist`: teacher pairs from `computeTeachers`. Every self-play step also takes one
     /// regression step on a uniformly drawn pair, so 1/2 of the updates are distillation.
     distill: ?*Teachers = null,

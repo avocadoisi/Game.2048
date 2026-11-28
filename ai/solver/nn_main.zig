@@ -935,6 +935,8 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn phase h4 wide, 4-ply from 3 empties (#142)", .spec = .{ .nn = .{ .mode = .phase_h4w } } },
     .{ .name = "nn phase h5 narrow, 5-ply at 1 empty (#144)", .spec = .{ .nn = .{ .mode = .phase_h5n } } },
     .{ .name = "nn phase h5 zero, 5-ply only on a full board (#144)", .spec = .{ .nn = .{ .mode = .phase_h5z } } },
+    .{ .name = "nn phase h4 + ladder 0.02 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 0.02 } } } },
+    .{ .name = "nn phase h4 + ladder 0.05 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 0.05 } } } },
 };
 
 const Eval = struct {
@@ -1657,7 +1659,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 44), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 46), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -1677,6 +1679,8 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn phase h4 wide, 4-ply from 3 empties (#142)", all_rows[41].name);
     try std.testing.expectEqualStrings("nn phase h5 narrow, 5-ply at 1 empty (#144)", all_rows[42].name);
     try std.testing.expectEqualStrings("nn phase h5 zero, 5-ply only on a full board (#144)", all_rows[43].name);
+    try std.testing.expectEqualStrings("nn phase h4 + ladder 0.02 (#152)", all_rows[44].name);
+    try std.testing.expectEqualStrings("nn phase h4 + ladder 0.05 (#152)", all_rows[45].name);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
