@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
     // Reward shaping (#148): potential-based shaping on the empty-cell count, gamma = 1. 0 (default)
     // is the shipped reward, so the default build and every measured number stay unchanged.
     const nn_shaping = b.option(f64, "shaping", "reward shaping weight on the empty-cell potential (default 0)") orelse 0;
+    const nn_step_bonus = b.option(f64, "step", "flat bonus per move, in reward_scale units (default 0)") orelse 0;
     // The full-game / training regression tests are the slow part of `zig build test`. The
     // pre-push gate passes -Dslow-tests=false to skip them; CI keeps the default (true) and runs
     // everything. A skipped test returns error.SkipZigTest, so the fast tier still compiles the
@@ -51,6 +52,7 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(f64, "leaky", nn_leaky);
     width_opts.addOption(bool, "f32_weights", nn_f32);
     width_opts.addOption(f64, "shaping", nn_shaping);
+    width_opts.addOption(f64, "step", nn_step_bonus);
     width_opts.addOption(bool, "slow_tests", slow_tests);
 
     // The browser module always ships the f32 leaf with f32x4 lanes (#348): on V8 that is 1.4x fewer
@@ -64,6 +66,7 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", true);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);
+    wasm_width_opts.addOption(f64, "step", nn_step_bonus);
     wasm_width_opts.addOption(bool, "slow_tests", slow_tests);
 
     const parallel_mod = b.addModule("parallel", .{

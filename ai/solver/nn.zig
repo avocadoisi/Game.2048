@@ -34,9 +34,19 @@ pub const reward_scale: f64 = 1000;
 /// Reward of one move: its score delta in `reward_scale` units, plus the potential step when shaping
 /// is on (#148). `before` is the board the move is played from, `after` its result before the spawn.
 fn rewardOf(score_delta: u32, before: Board, after: Board) f64 {
-    const plain = @as(f64, @floatFromInt(score_delta)) / reward_scale;
+    var plain = @as(f64, @floatFromInt(score_delta)) / reward_scale;
+    if (comptime step_bonus != 0) plain += step_bonus;
     if (comptime shaping == 0) return plain;
-    return plain + shaping * (potential(after) - potential(before));
+    return plain + shaping * (spawnedPotential(after) - potential(before));
+}
+
+/// The potential of the state this move leads to, which is the afterstate plus one spawned tile: a
+/// spawn fills one empty cell, so the step must be measured one cell lower or every move carries an
+/// uncompensated `1 / cells` drop that the value function has to absorb as a linear drift. That drift
+/// is what made the 300k run diverge at 49,800 games at beta 0.1 (#149).
+fn spawnedPotential(after: Board) f64 {
+    const p = potential(after);
+    return if (p > 0) p - 1 / @as(f64, core.BoardCellCount) else p;
 }
 
 /// Empty cells over the cell count, the shaping potential (#148). Only called when shaping is on.
@@ -61,6 +71,10 @@ pub const f32_weights: bool = width.f32_weights;
 /// function ranks; what it changes is the TD target the net is trained on, which is the one
 /// reward-side axis this net has never been trained with (#148).
 pub const shaping: f64 = width.shaping;
+/// Flat bonus per move (`-Dstep`, default 0), in `reward_scale` units: `0.00625` is 6.25 points of
+/// score per move survived. The uncompensated potential of #148 quietly added exactly this, and it
+/// turned out to be the whole effect, so it is measured on its own here (#150).
+pub const step_bonus: f64 = width.step;
 
 /// Leaky-ReLU slope (`-Dleaky`, default 0 = the plain ReLU the shipped net uses). Only the activation
 /// differs, so the weight layout and every file stay the same.
@@ -5706,8 +5720,10 @@ test "search leaf reward can be omitted without changing intermediate or termina
         var after = before;
         after[0][0] = 2;
         after[0][1] = 0;
-        const step = 1 / @as(f64, core.BoardCellCount);
-        try std.testing.expectApproxEqAbs(4 / reward_scale + shaping * step, rewardOf(4, before, after), 1e-12);
+        // before: 14 empties, afterstate `after`: 15 empties, and the move leads to a spawn, so the
+        // potential step is (15 - 1) / 16 - 14 / 16 = 0: a merge that frees one cell and then spawns
+        // back into it is potential-neutral.
+        try std.testing.expectApproxEqAbs(4 / reward_scale, rewardOf(4, before, after), 1e-12);
         try std.testing.expectApproxEqAbs(4 / reward_scale, rewardOf(4, before, before), 1e-12);
     }
     try std.testing.expectApproxEqAbs(@as(f64, 0), omit.value(full, 1, 1), 1e-12);
