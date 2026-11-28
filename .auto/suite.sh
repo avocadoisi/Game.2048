@@ -21,7 +21,10 @@ MAXJOBS="${MAXJOBS:-5}"
 EXTRA="${EXTRA:-}"
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
-OUT="${SUITE_DIR:-/tmp/suite-last}"
+# A run-owned directory: two suites sharing one path made the second run's `rm -rf` delete the
+# first run's per-seed logs while its games were still running, and the parser then died at the end
+# with FileNotFoundError after hours of compute (#144).
+OUT="${SUITE_DIR:-/tmp/suite-$(date +%Y%m%d-%H%M%S)-$$}"
 rm -rf "$OUT"; mkdir -p "$OUT"
 
 pids=()
