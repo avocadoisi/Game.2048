@@ -237,6 +237,11 @@ function showDetail(p) {
   const box = document.getElementById("detail");
   const e = (stats?.entries || []).find((x) => x.policy === p.name);
   if (!e || !e.games) return showReach(p.reach);
+  // `ranking.json` predates the per-final-tile bins (#369): an entry without `max_tiles` can only
+  // render a 0% row for every tile, which reads as "this model never reached anything". Fall back
+  // to the module's measured ladder instead, so an older stats file degrades to the coarse answer
+  // rather than to a wrong one.
+  if (!(e.max_tiles || []).length) return showReach(p.reach);
   const games = e.games;
   const dist = `<div class="dist">${e.policy} — ${games} games: avg ${num(e.avg_score)} / median ${num(e.median_score)} / min ${num(e.min_score)} / max ${num(e.max_score)} / sd ${num(e.stddev_score)}</div>`;
   // reach at a tile and the average score of the games that got there are suffix sums of the same
@@ -260,7 +265,10 @@ function showDetail(p) {
 function showReach(spec) {
   const box = document.getElementById("detail");
   const pairs = (spec || "").split(",").filter(Boolean).map((pair) => pair.split("=").map(Number));
-  if (pairs.length === 0) { box.innerHTML = ""; return; }
+  if (pairs.length === 0) {
+    box.innerHTML = `<div class="dist">this model has no measured tile-reach table yet</div>`;
+    return;
+  }
   const rows = pairs.map(([tile, pct]) => `<tr><td>${tile}</td>${bar(pct)}</tr>`).join("");
   box.innerHTML = `<table><caption>reached at least — share of the measured games</caption>${rows}</table>`;
 }
