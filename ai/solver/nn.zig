@@ -31,10 +31,36 @@ pub const feature_count: u32 = width.feat;
 pub const feature_all = 6;
 /// Score deltas are divided by this before they enter the value target, so values stay near unit scale.
 pub const reward_scale: f64 = 1000;
+/// Reward of one move: its score delta in `reward_scale` units, plus the potential step when shaping
+/// is on (#148). `before` is the board the move is played from, `after` its result before the spawn.
+fn rewardOf(score_delta: u32, before: Board, after: Board) f64 {
+    const plain = @as(f64, @floatFromInt(score_delta)) / reward_scale;
+    if (comptime shaping == 0) return plain;
+    return plain + shaping * (potential(after) - potential(before));
+}
+
+/// Empty cells over the cell count, the shaping potential (#148). Only called when shaping is on.
+fn potential(board: Board) f64 {
+    var empties: f64 = 0;
+    for (board) |row| {
+        for (row) |cell| {
+            if (cell == 0) empties += 1;
+        }
+    }
+    return empties / @as(f64, core.BoardCellCount);
+}
+
 /// `-Dnn-f32`: the shipped net is evaluated from f32 weights (#348). On by default since the f32
 /// leaf measured 1.4x faster per move at the same score (the browser module always shipped f32);
 /// `-Dnn-f32=false` restores the f64 reference path.
 pub const f32_weights: bool = width.f32_weights;
+
+/// Reward shaping (`-Dshaping`, default 0 = the shipped reward). Potential-based shaping with
+/// gamma = 1 adds `Phi(after) - Phi(before)` to every move's reward, `Phi` = empty cells over the
+/// number of cells. Because it telescopes through a search, it cannot reorder the moves a fixed value
+/// function ranks; what it changes is the TD target the net is trained on, which is the one
+/// reward-side axis this net has never been trained with (#148).
+pub const shaping: f64 = width.shaping;
 
 /// Leaky-ReLU slope (`-Dleaky`, default 0 = the plain ReLU the shipped net uses). Only the activation
 /// differs, so the weight layout and every file stay the same.
@@ -641,7 +667,7 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
         const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         var cache: Cache = .{};
-        const reward = if (death) -1 / reward_scale else @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+        const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         picks[n] = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         n += 1;
     }
@@ -662,7 +688,7 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
         const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         var cache: Cache = .{};
-        const reward = if (death) -1 / reward_scale else @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+        const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
     }
@@ -697,7 +723,7 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
             }
         }
         const chance = if (empties == 0) bestAfterValue(vfn, moved) else total / empties;
-        const value = @as(f64, @floatFromInt(result.score_delta)) / reward_scale + chance;
+        const value = rewardOf(result.score_delta, state.board, moved.board) + chance;
         if (best == null or value > best_value) {
             best = d;
             best_value = value;
@@ -1289,7 +1315,7 @@ const Search = struct {
             const v = if (rewards == 0)
                 self.leaf(next.board)
             else
-                @as(f64, @floatFromInt(moved.score_delta)) / reward_scale + self.bootChance(next, rewards - 1, cprob);
+                rewardOf(moved.score_delta, state.board, next.board) + self.bootChance(next, rewards - 1, cprob);
             best = @max(best, v);
         }
         return if (best == -std.math.inf(f64)) 0 else best;
@@ -1353,7 +1379,7 @@ const Search = struct {
                     const reward = if (self.omit_leaf_reward)
                         0
                     else
-                        @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+                        rewardOf(moved.score_delta, board, children[k].board);
                     best = @max(best, reward + leaf_value);
                 }
             }
@@ -1368,7 +1394,7 @@ const Search = struct {
                 const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
                     0
                 else
-                    @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+                    rewardOf(moved.score_delta, board, children[k].board);
                 best = @max(best, reward + continuation.value);
             }
         }
@@ -1523,7 +1549,7 @@ fn rootMoveScore(search: *Search, state: GameState, dir: Direction) ?f64 {
     const reward = if (search.omit_leaf_reward and continuation.direct_leaf)
         0
     else
-        @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+        rewardOf(moved.score_delta, state.board, next.board);
     return reward + continuation.value;
 }
 
@@ -1902,7 +1928,7 @@ fn pickTeacherValue(vfn: Value, state: GameState, mode: Mode, cache: *ValueCache
         const pick: Pick = .{
             .dir = d,
             .after = next.board,
-            .reward = @as(f64, @floatFromInt(moved.score_delta)) / reward_scale,
+            .reward = rewardOf(moved.score_delta, state.board, next.board),
             .value = search.chance(next, depth.ply, 1),
         };
         const value = pick.reward + pick.value;
@@ -5671,6 +5697,19 @@ test "search leaf reward can be omitted without changing intermediate or termina
 
     // At depth 1, the move's afterstate is the leaf: retain the old r + V(A), or use only V(A).
     try std.testing.expectApproxEqAbs(4 / reward_scale, plain.value(full, 1, 1), 1e-12);
+    // #148: the shaped reward is the score delta plus the potential step, and the potential is the
+    // empty-cell fraction, so a merge that frees a cell adds `shaping / cells`.
+    {
+        var before: Board = @splat(@splat(0));
+        before[0][0] = 1;
+        before[0][1] = 1;
+        var after = before;
+        after[0][0] = 2;
+        after[0][1] = 0;
+        const step = 1 / @as(f64, core.BoardCellCount);
+        try std.testing.expectApproxEqAbs(4 / reward_scale + shaping * step, rewardOf(4, before, after), 1e-12);
+        try std.testing.expectApproxEqAbs(4 / reward_scale, rewardOf(4, before, before), 1e-12);
+    }
     try std.testing.expectApproxEqAbs(@as(f64, 0), omit.value(full, 1, 1), 1e-12);
 
     // The top-level root uses the same convention rather than bypassing `Search.value`'s flag.
