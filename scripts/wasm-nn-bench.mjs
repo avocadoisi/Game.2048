@@ -37,12 +37,15 @@ for (const policy of policies) {
   let score = 0;
   let best = 0;
   let search_ns = 0;
+  const per_move = [];
   for (let game = 0; game < games; game++) {
     wasm.init(seed + game, 0);
     for (;;) {
       const t0 = performance.now();
       const dir = wasm.solve(algo, 0);
-      search_ns += (performance.now() - t0) * 1e6;
+      const elapsed_us = (performance.now() - t0) * 1e3;
+      search_ns += elapsed_us * 1e3;
+      per_move.push(elapsed_us);
       if (dir < 0) break;
       moves++;
       const result = wasm.move(dir);
@@ -52,6 +55,11 @@ for (const policy of policies) {
     score += wasm.score();
     best = Math.max(best, wasm.best_tile());
   }
+  // A mean hides the tail a player actually feels: a 3-ply root plus the endgame 4-ply (`nn3e`) makes
+  // moves differ by an order of magnitude, so report the median and the p95 beside it (#375).
+  const sorted = [...per_move].sort((a, b) => a - b);
+  const pct = (p) => sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length))] / 1e3;
   console.log(`${policy}: ${games} games, ${moves} moves, mean score ${(score / games).toFixed(0)}, best tile ${best}, ` +
-    `${(search_ns / moves / 1e6).toFixed(2)} ms/move (search only)`);
+    `${(search_ns / moves / 1e6).toFixed(2)} ms/move mean, ${pct(50).toFixed(2)} ms median, ` +
+    `${pct(95).toFixed(1)} ms p95, ${(sorted[sorted.length - 1] / 1e3).toFixed(1)} ms max (search only)`);
 }
