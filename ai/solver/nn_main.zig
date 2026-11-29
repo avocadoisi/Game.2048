@@ -946,6 +946,10 @@ const all_rows = [_]EvalRow{
     // the hinge survey (8 spawn streams per direction) put a broken ladder 34,000 points behind.
     .{ .name = "nn phase h4 + ladder 1 (#154)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 1 } } } },
     .{ .name = "nn phase h4 + ladder 3 (#154)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 3 } } } },
+    // #381 plan A: the trigger that buys h4's ply is "2 or fewer empty cells", but the hinge probe
+    // found the same near-ties at 3-4 empties while a ladder was on the board, so pay the ply there
+    // too — and only there, since on a roomy board a ladder still has room to recover.
+    .{ .name = "nn phase h4 big, 4-ply at 3-4 empties with a ladder (#381)", .spec = .{ .nn = .{ .mode = .phase_h4b } } },
 };
 
 const Eval = struct {
@@ -1668,7 +1672,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 50), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 51), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);

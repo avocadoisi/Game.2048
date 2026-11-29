@@ -2069,13 +2069,21 @@ pub const Mode = enum {
     /// (#144). The 1-empty band is where `h5n` spends most of its extra leaves, so this asks whether
     /// the last ply is worth anything away from the position that literally ends the game.
     phase_h5z,
+    /// `phase_h4` that also covers the 3-4 empty band while two or more tiles of 1024 are on the
+    /// board: the tail's decisions are worth a ply before the board is nearly full, but only while a
+    /// ladder of big tiles makes one bad slide fatal (#381).
+    phase_h4b,
 };
 
 /// One row of a phase schedule: a board with at least `min_empty` empty cells searches `ply`
 /// own moves deep, dropping spawn branches under path probability `cutoff` (`full_width_cutoff` keeps
 /// every branch) and dropping the lowest-probability branches up to `mass_cutoff` of a chance node's
 /// mass.
-pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1 };
+///
+/// `big_min` asks for a ladder: the row applies only when the board holds at least that many tiles of
+/// 1024 or more, so a schedule can raise the ply on a tight board that still has big tiles on it
+/// while leaving the same empty-cell count alone earlier in the game (#381).
+pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0 };
 
 /// A row cutoff that keeps every spawn branch: no branch probability ever reaches 1.
 const full_width_cutoff: f64 = 1;
@@ -2139,6 +2147,12 @@ const phase_schedules = struct {
         .{ .min_empty = 1, .ply = 4, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
     };
+    const phase_h4b = [_]Phase{
+        .{ .min_empty = 5, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 3, .ply = 4, .cutoff = deep3_cutoff, .big_min = 2 },
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
     const phase_h5n = [_]Phase{
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 2, .ply = 4, .cutoff = deep3_cutoff },
@@ -2174,6 +2188,7 @@ fn schedule(mode: Mode) []const Phase {
         .phase_h4w => &phase_schedules.phase_h4w,
         .phase_h5n => &phase_schedules.phase_h5n,
         .phase_h5z => &phase_schedules.phase_h5z,
+        .phase_h4b => &phase_schedules.phase_h4b,
     };
 }
 
@@ -2194,8 +2209,10 @@ fn phaseDepth(mode: Mode, board: Board) Depth {
     const rows = schedule(mode);
     std.debug.assert(rows.len != 0);
     const empties = countEmpty(board);
+    var big: ?u8 = null;
     for (rows) |row| {
-        if (empties >= row.min_empty) return .{
+        if (row.big_min != 0 and big == null) big = bigTiles(board);
+        if (empties >= row.min_empty and (row.big_min == 0 or big.? >= row.big_min)) return .{
             .ply = row.ply,
             .cutoff = searchCutoff(row.cutoff),
             .mass_cutoff = searchMassCutoff(row.mass_cutoff),
@@ -2295,7 +2312,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2304,7 +2321,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
     };
 }
 
@@ -2648,6 +2665,16 @@ pub const Diag = struct {
 
 /// Thin alias so the existing `nn.countEmpty` callers (training diagnostics, replay buckets) keep
 /// compiling; the scan itself is the core board predicate.
+/// Tiles of 1024 or more on the board: one row of the ladder that `phase_h4b` wants to see before it
+/// spends an extra ply on a tight board (#381).
+pub fn bigTiles(board: Board) u8 {
+    var n: u8 = 0;
+    for (board) |row| for (row) |v| {
+        if (v >= 1024) n += 1;
+    };
+    return n;
+}
+
 pub fn countEmpty(board: Board) usize {
     return core.countEmpty(board);
 }
@@ -5318,7 +5345,7 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z };
+const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);
@@ -5503,6 +5530,32 @@ test "phase h4 depth 4 only in the last two empty cells (#171)" {
     _ = bestMoveWithStats(&net, endgame, .deep3, &deep3_stats);
     try std.testing.expect(h4_move != null);
     try std.testing.expect(h4_stats.leaves > deep3_stats.leaves);
+}
+
+test "phase_h4b buys the extra ply only on a tight board with a ladder (#381)" {
+    if (!width.slow_tests) return error.SkipZigTest;
+    // A roomy board keeps `phase_h4`'s schedule whatever the ladder is.
+    for (5..17) |empties| {
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4b, boardWithEmpties(empties)).ply);
+    }
+    // 3-4 empty cells: one more ply only once two tiles of 1024 or more are on the board, and the
+    // ladder alone decides it — `phase_h4` stays at 3-ply on the same board.
+    for ([_]usize{ 3, 4 }) |empties| {
+        const small = boardWithEmpties(empties);
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4b, small).ply);
+        var one = small;
+        one[3][3] = 1024;
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4b, one).ply);
+        var two = small;
+        two[3][3] = 1024;
+        two[3][2] = 2048;
+        try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_h4b, two).ply);
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4, two).ply);
+    }
+    // The last two empty cells are `phase_h4`'s own zone, ladder or not.
+    for (0..3) |empties| {
+        try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_h4b, boardWithEmpties(empties)).ply);
+    }
 }
 
 test "deep4 searches one row at 4-ply and the deep3 cutoff (#267)" {
