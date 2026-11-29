@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -62,3 +63,52 @@ jobs:
 
       - name: Gate
         run: scripts/gate.sh all
+
+  # A regression watch, not a gate. The number is user CPU seconds per move of one 2-ply game
+  # (`.auto/speed.sh`), which the machine's load cannot inflate — but a shared GitHub runner is not
+  # this laptop, so the limit has to be calibrated there before it can fail a build. Until the
+  # `SPEED_MS_PER_MOVE` repository variable is set, the job only reports the metric (#376).
+  speed:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.zig-cache
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.zig-global-cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cache Zig build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            .zig-global-cache
+          key: zig-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**/*', 'ai/**/*') }}
+          restore-keys: |
+            zig-${{ runner.os }}-
+
+      - name: Measure serial 2-ply cost
+        run: |
+          # `.auto/speed.sh` reads user CPU from /usr/bin/time, which a minimal image may lack.
+          [ -x /usr/bin/time ] || sudo apt-get install -y time
+          GAMES=1 REPS=2 bash .auto/speed.sh | tee /tmp/speed.txt
+          ms="$(sed -n 's/^METRIC ms_per_move=\([0-9.]*\)$/\1/p' /tmp/speed.txt | tail -1)"
+          if [ -z "$ms" ]; then
+            echo "::error::speed.sh printed no ms_per_move"
+            exit 1
+          fi
+          echo "2-ply cost: ${ms} ms/move (user CPU)" >> "$GITHUB_STEP_SUMMARY"
+          limit="${{ vars.SPEED_MS_PER_MOVE }}"
+          if [ -z "$limit" ]; then
+            echo "no SPEED_MS_PER_MOVE variable set: reporting only (see #376)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if awk -v a="$ms" -v b="$limit" 'BEGIN{exit !(a > b)}'; then
+            echo "::error::${ms} ms/move exceeds the ${limit} ms/move limit"
+            exit 1
+          fi

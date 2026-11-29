@@ -7,6 +7,12 @@
 #
 # usage: ./.auto/speed.sh    (env: GAMES=1 REPS=3 SEED=9200)
 set -euo pipefail
+# `/usr/bin/time -p` is the whole metric, and a minimal container may not ship it.
+[ -x /usr/bin/time ] || {
+  echo "speed.sh needs /usr/bin/time (apt-get install -y time)" >&2
+  exit 1
+}
+
 GAMES="${GAMES:-1}"
 REPS="${REPS:-3}"
 SEED="${SEED:-9200}"
