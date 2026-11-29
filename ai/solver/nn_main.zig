@@ -950,6 +950,11 @@ const all_rows = [_]EvalRow{
     // found the same near-ties at 3-4 empties while a ladder was on the board, so pay the ply there
     // too — and only there, since on a roomy board a ladder still has room to recover.
     .{ .name = "nn phase h4 big, 4-ply at 3-4 empties with a ladder (#381)", .spec = .{ .nn = .{ .mode = .phase_h4b } } },
+    // #383: the tail's value differences sit inside the spawn noise, so when the best two moves are
+    // within `pad_margin` (net units: 1 = 1000 points) only those two are scored one ply deeper.
+    .{ .name = "nn phase h4 + pad 0.5 (#383)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .pad_margin = 0.5 } } } },
+    .{ .name = "nn phase h4 + pad 1 (#383)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .pad_margin = 1 } } } },
+    .{ .name = "nn phase h4 + pad 3 (#383)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .pad_margin = 3 } } } },
 };
 
 const Eval = struct {
@@ -1076,6 +1081,16 @@ fn parseTargetEvery(args: []const []const u8) !usize {
     return every;
 }
 
+/// Arg 5 is the seed-range count, `diag` or `-`. A variant name landing here means the caller
+/// dropped the slot (`... 0 pairw ...`, #367); the bare integer parse surfaced that only as
+/// `error.InvalidCharacter`, so `main` names the slot and prints the usage instead.
+/// `null` = the argument is not a seed-range value.
+fn parseSeedRanges(arg: ?[]const u8) ?u32 {
+    const a = arg orelse return default_seed_ranges;
+    if (std.mem.eql(u8, a, "diag") or std.mem.eql(u8, a, "-")) return 1;
+    return std.fmt.parseInt(u32, a, 10) catch null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     // `zig build nn` without `--` used to run the defaults (2000 games, write weights_path = the shipped
@@ -1103,8 +1118,11 @@ pub fn main(init: std.process.Init) !void {
     // arg 5 is either the seed-range count or the literal "diag" ("-" = no diag, 1 range)
     const arg5: ?[]const u8 = if (args.len > 5) args[5] else null;
     const want_diag = arg5 != null and std.mem.eql(u8, arg5.?, "diag");
-    const no_diag = arg5 != null and std.mem.eql(u8, arg5.?, "-");
-    const seed_ranges: u32 = if (arg5) |a| (if (want_diag or no_diag) 1 else try std.fmt.parseInt(u32, a, 10)) else default_seed_ranges;
+    const seed_ranges: u32 = parseSeedRanges(arg5) orelse {
+        std.debug.print("arg 5 must be the seed-range count, `diag` or `-`, got `{s}`\n" ++
+            "  the variant name belongs at arg 6; fill the slot: `... <lr> - {s} ...`\n{s}", .{ arg5.?, arg5.?, usage });
+        return;
+    };
     const variant_name = if (args.len > 6) args[6] else "base";
     // arg 6 `par` means base + parallel (unchanged); arg 10 `par` batches the variant of arg 6
     const par_tail = try parseParFlag(args);
@@ -1684,7 +1702,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 51), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 54), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -2526,6 +2544,14 @@ test "builders take the slots' values and the borrowed buffers from the context 
     const td_rate: f64 = fixture.learning_rate;
     try std.testing.expectEqual(td_rate / 10, dist.distill_lr);
     try std.testing.expect((try buildDson(&ctx)).distill_only);
+}
+
+test "arg 5 takes a seed-range count, diag or -, and reports a variant that landed there (#367)" {
+    try std.testing.expectEqual(@as(u32, 1), parseSeedRanges(null).?);
+    try std.testing.expectEqual(@as(u32, 4), parseSeedRanges("4").?);
+    try std.testing.expectEqual(@as(u32, 1), parseSeedRanges("diag").?);
+    try std.testing.expectEqual(@as(u32, 1), parseSeedRanges("-").?);
+    try std.testing.expectEqual(@as(?u32, null), parseSeedRanges("pairw"));
 }
 
 test "clip puts the cap in the field its mode names (#315)" {
