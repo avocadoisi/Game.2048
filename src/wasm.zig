@@ -30,6 +30,9 @@ var state: core.GameState = .{};
 var prng: std.Random.DefaultPrng = undefined;
 /// Positions the last `core.History.depth` moves came from, for the page's Undo button (issue #369).
 var history: core.History = .{};
+/// Which cells of the last applied move merged and where its spawn landed, so the page can animate
+/// a merge differently from a fresh tile. Cleared on init and undo: those boards have no history.
+var last_hint: core.MergeHint = .{};
 
 /// Policies this module ships, in `wasm.policies` order. Only these kernels are linked in —
 /// `chooseAt` specialises per policy, so everything else is dead code — and the page builds its
@@ -124,10 +127,12 @@ fn indexToDirection(dir: u32) ?core.Direction {
 
 export fn move(dir: u32) u32 {
     const direction = indexToDirection(dir) orelse return 0;
+    const before = state.board;
     history.push(state);
     const result = state.move(direction, prng.random());
     // A move that changed nothing is not a position to go back to.
     if (!result.changed) _ = history.pop();
+    last_hint = if (result.changed) core.classifyMove(before, state.board, direction) else .{};
     if (state.isGameOver()) return 2;
     return if (result.changed) 1 else 0;
 }
@@ -137,7 +142,18 @@ export fn move(dir: u32) u32 {
 export fn undo() u32 {
     const previous = history.pop() orelse return 0;
     state = previous;
+    last_hint = .{};
     return 1;
+}
+
+/// Cell the last move's new tile appeared in, `core.BoardCellCount` when it spawned nothing.
+export fn last_spawn_cell() u32 {
+    return last_hint.spawn;
+}
+
+/// Bit `row * 4 + col` set for every cell of the last move that is two tiles merged into one.
+export fn last_merge_mask() u32 {
+    return last_hint.merges;
 }
 
 /// Moves still undoable (`0..=core.History.depth`); the page disables Undo on 0.

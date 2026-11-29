@@ -42,6 +42,20 @@ for (let step = 0; step < 40 && applied < 10; step++) {
   if (result === 1) {
     applied++;
     if (before.join() === after.join()) fail(`move(${dir}) returned 1 but the board did not change`);
+    // Animation hints (#380): a merge cell holds a tile of 4 or more, and the spawn cell is where a
+    // fresh 2 or 4 landed (a cell the slide just vacated, so it may have been occupied before).
+    const spawn = w.last_spawn_cell();
+    const merges = w.last_merge_mask() >>> 0;
+    if (spawn > 16) fail(`last_spawn_cell() = ${spawn}, expected < 16 or 16 for none`);
+    if (spawn < 16 && ![2, 4].includes(after[spawn])) {
+      fail(`spawn cell ${spawn} holds ${after[spawn]}, expected a fresh 2 or 4`);
+    }
+    for (let i = 0; i < 16; i++) {
+      if (!(merges & (1 << i))) continue;
+      if (after[i] < 4 || before[i] !== 0 && after[i] === before[i]) {
+        fail(`merged cell ${i} holds ${after[i]} after a move from ${before[i]}`);
+      }
+    }
   }
   if (!after.every((v) => v === 0 || (v >= 2 && Number.isInteger(Math.log2(v))))) {
     fail("invalid tile after move: " + JSON.stringify(after));

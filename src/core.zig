@@ -699,9 +699,75 @@ fn mergeLineSlow(line: [BoardSize]Tile) MergeResult {
     };
 }
 
+/// Where the tiles that changed came from, for the UI's per-cell animation: `spawn` is the cell the
+/// new tile appeared in (`BoardCellCount` when the move spawned nothing) and `merges` has a bit set
+/// for every cell that is the result of two tiles merging.
+pub const MergeHint = struct {
+    spawn: u32 = BoardCellCount,
+    merges: u32 = 0,
+};
+
+/// Classify one applied move into "this cell is a merge result" and "this cell is the new spawn".
+///
+/// The slide itself is table-driven and does not keep the merge positions, and putting that in its
+/// inner loop would cost the search: this walks the lines a second time instead, which is fine for
+/// the one call per human move. `after` must be the board after the slide *and* the spawn.
+pub fn classifyMove(before: Board, after: Board, direction: Direction) MergeHint {
+    // `cellAt` needs the direction at comptime, so each direction gets its own instantiation.
+    return switch (direction) {
+        inline else => |d| classifyMoveOne(before, after, d),
+    };
+}
+
+fn classifyMoveOne(before: Board, after: Board, comptime direction: Direction) MergeHint {
+    var hint = MergeHint{};
+    // Replay the slide, keeping the merge positions the table cannot report.
+    var slid = before;
+    inline for (0..BoardSize) |line| {
+        // Vacated cells go first: a merge compares neighbours in the packed line, not on the board.
+        var dense: [BoardSize]Tile = @splat(0);
+        var kept: usize = 0;
+        for (0..BoardSize) |offset| {
+            const p = cellAt(direction, line, offset);
+            const value = before[p.row][p.col];
+            if (value != 0) {
+                dense[kept] = value;
+                kept += 1;
+            }
+        }
+        var output: [BoardSize]Tile = @splat(0);
+        var put: usize = 0;
+        var read: usize = 0;
+        while (read < kept) {
+            if (read + 1 < kept and dense[read + 1] == dense[read]) {
+                output[put] = dense[read] * 2;
+                const p = cellAt(direction, line, put);
+                hint.merges |= @as(u32, 1) << @intCast(p.row * BoardSize + p.col);
+                read += 2;
+            } else {
+                output[put] = dense[read];
+                read += 1;
+            }
+            put += 1;
+        }
+        for (0..BoardSize) |offset| {
+            const p = cellAt(direction, line, offset);
+            slid[p.row][p.col] = output[offset];
+        }
+    }
+    // The spawn is the cell that differs from the replayed slide. A 4 that came from a merge is
+    // already in `slid`, so only the freshly placed tile shows up here.
+    for (0..BoardSize) |row| {
+        for (0..BoardSize) |col| {
+            if (after[row][col] != slid[row][col]) hint.spawn = @intCast(row * BoardSize + col);
+        }
+    }
+    return hint;
+}
+
 /// Board cell for the `offset`-th cell of a line, where offset 0 is the cell
 /// the tiles slide toward (left column, right column, top row, bottom row).
-fn cellAt(comptime direction: Direction, line_index: usize, offset: usize) Position {
+pub fn cellAt(comptime direction: Direction, line_index: usize, offset: usize) Position {
     const far = BoardSize - 1 - offset;
     return switch (direction) {
         .left => .{ .row = line_index, .col = offset },
@@ -803,6 +869,111 @@ test "moveLeft merges line vectors and then spawns" {
     try std.testing.expect(result.spawned);
     try std.testing.expectEqual(@as(u32, 8), result.score_delta);
     try std.testing.expectEqual(@as(u32, 8), game.score);
+}
+
+test "classifyMove's merge mask explains the whole score of a slide (#380)" {
+    // Property check: over random boards and all four directions, the cells the mask names hold
+    // exactly the tiles that were created by a merge, so their sum is the slide's score delta.
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    for (0..200) |_| {
+        var game = GameState{};
+        for (0..BoardSize) |row| {
+            for (0..BoardSize) |col| {
+                const roll = random.intRangeAtMost(u8, 0, 5);
+                game.board[row][col] = if (roll < 2) 0 else @as(Tile, 1) << @intCast(roll);
+            }
+        }
+        const before = game.board;
+        inline for (std.enums.values(Direction)) |direction| {
+            var slid_game = GameState{ .board = before };
+            const slid = slid_game.slide(direction);
+            const hint = classifyMove(before, slid_game.board, direction);
+            var merged_total: u32 = 0;
+            for (0..BoardSize) |row| {
+                for (0..BoardSize) |col| {
+                    const bit = @as(u32, 1) << @intCast(row * BoardSize + col);
+                    if (hint.merges & bit == 0) continue;
+                    merged_total += slid_game.board[row][col];
+                }
+            }
+            try std.testing.expectEqual(slid.score_delta, merged_total);
+            // No spawn happened, so the board equals the replay and there is nothing to point at.
+            try std.testing.expectEqual(@as(u32, BoardCellCount), hint.spawn);
+        }
+    }
+}
+
+test "classifyMove marks the merged cell and the cell the spawn landed in (#379)" {
+    const before: Board = .{
+        .{ 2, 2, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const after: Board = .{
+        .{ 4, 0, 0, 0 },
+        .{ 0, 0, 0, 2 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const hint = classifyMove(before, after, .left);
+    try std.testing.expectEqual(@as(u32, 1), hint.merges);
+    try std.testing.expectEqual(@as(u32, 7), hint.spawn);
+}
+
+test "classifyMove keeps a slide separate from a merge (#379)" {
+    const before: Board = .{
+        .{ 0, 2, 4, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const after: Board = .{
+        .{ 2, 4, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 2 },
+    };
+    const hint = classifyMove(before, after, .left);
+    try std.testing.expectEqual(@as(u32, 0), hint.merges);
+    try std.testing.expectEqual(@as(u32, 15), hint.spawn);
+}
+
+test "classifyMove merges a triple once, like the slide does (#379)" {
+    const before: Board = .{
+        .{ 2, 2, 2, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const after: Board = .{
+        .{ 4, 2, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const hint = classifyMove(before, after, .left);
+    try std.testing.expectEqual(@as(u32, 1), hint.merges);
+    try std.testing.expectEqual(@as(u32, BoardCellCount), hint.spawn);
+}
+
+test "classifyMove reads the merge positions along the direction (#379)" {
+    const before: Board = .{
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 8, 0, 0, 8 },
+    };
+    const after: Board = .{
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 16 },
+    };
+    const hint = classifyMove(before, after, .right);
+    try std.testing.expectEqual(@as(u32, 1) << 15, hint.merges);
+    try std.testing.expectEqual(@as(u32, BoardCellCount), hint.spawn);
 }
 
 test "moveLeft does not spawn on unchanged board" {

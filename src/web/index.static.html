@@ -17,8 +17,24 @@
     55% { transform: scale(1.08); box-shadow: 0 0 0 2px #f4cd42; }
     100% { transform: scale(1); box-shadow: 0 0 0 0 transparent; }
   }
+  /* A merge keeps the warm gold flash and grows; a fresh tile arrives cool and small, so the two
+     are told apart by both colour and motion (issue #380). */
+  .animations-enabled .cell.merged { animation: tile-merge 260ms ease-out; }
+  @keyframes tile-merge {
+    0% { transform: scale(.82); box-shadow: 0 0 0 4px #f4cd42; filter: brightness(1.4); }
+    55% { transform: scale(1.1); box-shadow: 0 0 0 2px #f4cd42; filter: brightness(1.15); }
+    100% { transform: scale(1); box-shadow: 0 0 0 0 transparent; filter: none; }
+  }
+  .animations-enabled .cell.spawned { animation: tile-spawn 260ms ease-out; }
+  @keyframes tile-spawn {
+    0% { transform: scale(.55); opacity: .25; box-shadow: 0 0 0 4px #4f9cd6; }
+    60% { transform: scale(1.05); opacity: 1; box-shadow: 0 0 0 2px #4f9cd6; }
+    100% { transform: scale(1); opacity: 1; box-shadow: 0 0 0 0 transparent; }
+  }
   @media (prefers-reduced-motion: reduce) {
-    .animations-enabled .cell.changed { animation: none; }
+    .animations-enabled .cell.changed,
+    .animations-enabled .cell.merged,
+    .animations-enabled .cell.spawned { animation: none; }
   }
   button { font-size: 16px; padding: 6px 14px; margin: 4px; }
   button:disabled { opacity: .45; }
@@ -78,11 +94,19 @@ let previousBoard = null;
 function render() {
   const board = new Uint32Array(w.memory.buffer, w.board_ptr(), 16);
   const grid = document.getElementById("grid");
+  // The module reports which cell the new tile landed in and which cells are merge results, so a
+  // merge and a spawn can be given different colours and effects (issue #380). Before the first
+  // move there is no hint to show.
+  const spawn = previousBoard === null ? 16 : w.last_spawn_cell();
+  const merges = previousBoard === null ? 0 : w.last_merge_mask() >>> 0;
   grid.innerHTML = "";
   for (const [i, v] of board.entries()) {
     const c = document.createElement("div");
     const changed = previousBoard !== null && previousBoard[i] !== v && v !== 0;
-    c.className = "cell " + (v === 0 ? "" : v > 64 ? "big" : "v" + v) + (changed ? " changed" : "");
+    const merged = changed && (merges & (1 << i)) !== 0;
+    const spawned = changed && i === spawn;
+    const motion = merged ? " merged" : spawned ? " spawned" : changed ? " changed" : "";
+    c.className = "cell " + (v === 0 ? "" : v > 64 ? "big" : "v" + v) + motion;
     c.textContent = v === 0 ? "" : v;
     grid.appendChild(c);
   }
