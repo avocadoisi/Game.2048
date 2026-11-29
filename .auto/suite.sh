@@ -30,7 +30,7 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 pids=()
 for i in $(seq 0 $((NSEEDS - 1))); do
     s=$((BASE + i * GAMES))
-    ( GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast $EXTRA -- \
+    ( GAME2048_ROOT_THREADS=1 GAME2048_THREADS="${BLOCK_THREADS:-2}" zig build nn -Doptimize=ReleaseFast $EXTRA -- \
         0 "$GAMES" "$s" 0.003 1 resume 30 "$NET" 1 - - - "$ROW" >"$OUT/$s.log" 2>&1 ) &
     pids+=($!)
     while [ "$(jobs -rp | wc -l)" -ge "$MAXJOBS" ]; do sleep 1; done

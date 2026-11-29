@@ -3,6 +3,11 @@ const std = @import("std");
 /// Upper bound on worker threads (40: min(cpu count, 8)).
 pub const max_threads = 8;
 
+/// How many of those a caller wants right now. A suite that runs one process per seed block has to
+/// divide the cores between the processes, so `nn_main` sets this from `GAME2048_THREADS` (#159);
+/// left alone it is `max_threads`, which is what a single interactive run wants.
+pub var thread_limit: usize = max_threads;
+
 /// Fills `out[i] = play(ctx, i)` for every i, split into contiguous chunks over threads.
 /// `play` must depend only on `(ctx, i)` (e.g. seed a PRNG from i), so the result is the same for any thread count.
 /// If a thread cannot be spawned, its chunk runs on the calling thread instead.
@@ -15,7 +20,7 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
     };
     const n = out.len;
     const cpus = std.Thread.getCpuCount() catch 1;
-    const threads = @max(1, @min(cpus, max_threads, n));
+    const threads = @max(1, @min(cpus, thread_limit, max_threads, n));
     if (threads == 1) return Work.run(ctx, out, 0);
 
     var handles: [max_threads]std.Thread = undefined;

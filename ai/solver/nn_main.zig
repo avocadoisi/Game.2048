@@ -1084,6 +1084,18 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     }
+    // `GAME2048_ROOT_THREADS=1` turns the per-move root pool off. Nothing read this before #159, so
+    // every game in a suite ran four threads while `.auto/suite.sh` ran eight games at once: the box
+    // spent its time in the scheduler and two 240-game suites finished no block in six hours.
+    if (init.environ_map.get("GAME2048_ROOT_THREADS")) |threads| {
+        nn.root_pool_enabled = !std.mem.eql(u8, threads, "1");
+    }
+    // The eval itself maps its games over worker threads, so a suite running several seed blocks at
+    // once has to divide the cores: `GAME2048_THREADS=2` with four blocks is the shape that keeps the
+    // box at eight busy threads instead of thirty-two (#159).
+    if (init.environ_map.get("GAME2048_THREADS")) |threads| {
+        parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
+    }
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
     const eval_seed: u64 = try cli.argOr(u64, args, 3, default_eval_seed);
