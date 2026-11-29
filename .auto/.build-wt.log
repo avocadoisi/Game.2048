@@ -1,0 +1,10 @@
+info(verbose): /nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/bin/zig build-exe -Ofast --dep core --dep nn -Mroot=ai/solver/bench_forward.zig -Ofast -Mcore=src/core.zig -Ofast --dep core --dep game_limit --dep parallel --dep stats --dep blob --dep nn_width -Mnn=ai/solver/nn.zig -Ofast --dep core -Mgame_limit=ai/solver/game_limit.zig -Ofast -Mparallel=ai/solver/parallel.zig -Ofast -Mstats=ai/solver/stats.zig -Ofast -Mblob=ai/solver/blob.zig -Mnn_width=.zig-cache/o/3e74d82c2a87d5b2ec401d05e6a4615b/options.zig --cache-dir .zig-cache --global-cache-dir /Users/avo29/.cache/zig --build-root . --name bench-forward --zig-lib-dir /nix/store/vsb8352yk7l875zmv6m0d9zlnraw1pib-zig-0.17.1/lib/zig/ --listen=-
+info(verbose): ./.zig-cache/o/baf4aaa29c9bc1d785afe950dba68048/bench-forward
+merge: 1000000 iterations, 8.88 ns/call, sum=6265798968
+forward: 1000000 iterations, 3522.67 ns/call, sum=-6747688.764181
+leaf: 1000000 iterations, 784.11 ns/call, sum=-13495377.528257
+leafl32: 1000000 iterations, 314.98 ns/call, sum=-20243064.193090
+leafl32_rows: 1000000 iterations, 350.73 ns/call, sum=-26990751.414239
+leafl32_rand: 1000000 iterations, 364.97 ns/call, sum=-76292881.968235
+lookup_hit: 1000000 iterations, 7.06 ns/call, sum=-82095247.937824, hits=999988
+search_deep: 6048 moves, 455939 ns/move, score=148112, tile=8192, leaves=5450234, leaves/move=901.2, values/move=1524.2, chances/move=133.8, branches/move=1524.2

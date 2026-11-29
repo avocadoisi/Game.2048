@@ -62,28 +62,312 @@ pub const GameState = struct {
         return result;
     }
 
-    /// Slide and merge without spawning a tile (used by search).
+    /// Slide and merge without spawning a tile (used by search). The direction is comptime-known in
+    /// the worker, so the per-cell index mapping folds to constants instead of eight `switch` reads
+    /// per line: the search slides four directions for every board it visits.
     pub fn slide(self: *GameState, direction: Direction) MoveResult {
+        return switch (direction) {
+            inline else => |d| self.slideOne(d),
+        };
+    }
+
+    fn slideOne(self: *GameState, comptime direction: Direction) MoveResult {
+        // Two passes over the four lines on purpose: packing all four keys first leaves four
+        // independent table loads for the second pass, and a line merge is dominated by the load
+        // (`row_table` is 192 KiB, so it comes from L2). Doing pack-merge-write per line instead
+        // serialises each load behind the previous write.
+        var keys: [BoardSize]u16 = undefined;
+        var dirty: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            var key: u16 = 0;
+            inline for (0..BoardSize) |offset| {
+                const p = cellAt(direction, line_index, offset);
+                const value = self.board[p.row][p.col];
+                dirty |= value & (value -% 1);
+                const exp: u16 = @as(u4, @truncate(@ctz(value)));
+                key |= exp << @intCast(offset * 4);
+            }
+            keys[line_index] = key;
+        }
+        // A tile that is not a power of two, or one above 32768, cannot come from the table.
+        if (dirty != 0) return self.slideGeneralOne(direction);
+        inline for (keys) |key| {
+            if (rowOverflows(key)) return self.slideGeneralOne(direction);
+        }
+
         var changed = false;
         var score_delta: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            const key = keys[line_index];
+            const bytes = row_table[key];
+            const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
+            const first: u8 = bytes[2] & 0xf;
+            const second: u8 = bytes[2] >> 4;
+            inline for (0..BoardSize) |offset| {
+                const exp: u4 = @truncate(row >> @intCast(offset * 4));
+                const p = cellAt(direction, line_index, offset);
+                self.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
+            }
+            changed = changed or (row != key);
+            // `1 << exp` with the exp == 0 slot subtracted back out: no branch for "no merge here".
+            score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+                ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
+        }
 
+        self.score += score_delta;
+        return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+    }
+
+    /// Slide for a board whose tiles are all powers of two, which is every board the search builds
+    /// (`spawnRandomTile` adds 2 or 4 and merges only double). Skips the per-cell power-of-two test
+    /// that `slide` keeps for callers holding arbitrary tile values.
+    pub fn slideTrusted(self: *GameState, direction: Direction) MoveResult {
+        return switch (direction) {
+            inline else => |d| self.slideTrustedOne(d),
+        };
+    }
+
+    fn slideTrustedOne(self: *GameState, comptime direction: Direction) MoveResult {
+        var keys: [BoardSize]u16 = undefined;
+        inline for (0..BoardSize) |line_index| {
+            var key: u16 = 0;
+            inline for (0..BoardSize) |offset| {
+                const p = cellAt(direction, line_index, offset);
+                const value = self.board[p.row][p.col];
+                std.debug.assert(value == 0 or std.math.isPowerOfTwo(value));
+                const exp: u16 = @as(u4, @truncate(@ctz(value)));
+                key |= exp << @intCast(offset * 4);
+            }
+            keys[line_index] = key;
+        }
+        inline for (keys) |key| {
+            if (rowOverflows(key)) return self.slideGeneralOne(direction);
+        }
+
+        var changed = false;
+        var score_delta: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            const key = keys[line_index];
+            const bytes = row_table[key];
+            const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
+            const first: u8 = bytes[2] & 0xf;
+            const second: u8 = bytes[2] >> 4;
+            inline for (0..BoardSize) |offset| {
+                const exp: u4 = @truncate(row >> @intCast(offset * 4));
+                const p = cellAt(direction, line_index, offset);
+                self.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
+            }
+            changed = changed or (row != key);
+            score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+                ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
+        }
+
+        self.score += score_delta;
+        return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+    }
+
+    /// One line of a slide: whether the table changed it and the points its merges scored.
+    pub const LineMerge = struct { changed: bool = false, score_delta: u32 = 0 };
+
+    /// The four slides of one board, one entry per direction in `up`, `left`, `down`, `right` order.
+    pub const SlideAll = struct {
+        states: [4]GameState = undefined,
+        results: [4]MoveResult = undefined,
+        /// The per-line outcomes the direction's slide produced, in that direction's line order.
+        lines: [4][BoardSize]LineMerge = undefined,
+        /// The score of the board that was slid.
+        score: u32 = 0,
+        /// The board's own line keys, rows walked left and columns walked up, as `slideAll` packed
+        /// them. A patched line needs one of them plus the nibble of the spawned cell, which is
+        /// cheaper than packing the four cells again.
+        rows: [BoardSize]u16 = undefined,
+        cols: [BoardSize]u16 = undefined,
+
+        /// The four children of a board that differs from the slid one by a single cell: only the
+        /// line holding that cell can differ from the slide above, so its merge is redone and the
+        /// other lines are taken over as they are. The search spawns one tile into an afterstate and
+        /// then slides the result four ways, which is exactly this case.
+        pub fn patch(self: *const SlideAll, base: Board, r: usize, c: usize, tile: Tile, out: *[4]GameState) [4]MoveResult {
+            if (tile & (tile -% 1) != 0) {
+                // Not a power of two: the caller is not the spawn path, so do the plain four slides.
+                var child = GameState{ .board = base, .score = self.score };
+                var ignored: [4][BoardSize]LineMerge = undefined;
+                return child.slideAllInto(out, &ignored, null);
+            }
+            var results: [4]MoveResult = undefined;
+            inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
+                const line_index = switch (direction) {
+                    .up, .down => c,
+                    .left, .right => r,
+                };
+                // The afterstate leaves the spawned cell empty, so the line's packed key differs
+                // from the slid board's own key by that one nibble: add it instead of packing the
+                // four cells again.
+                const slid_key = switch (direction) {
+                    .up => self.cols[line_index],
+                    .left => self.rows[line_index],
+                    .down => reverseKey(self.cols[line_index]),
+                    .right => reverseKey(self.rows[line_index]),
+                };
+                const offset: usize = switch (direction) {
+                    .up => r,
+                    .left => c,
+                    .down => BoardSize - 1 - r,
+                    .right => BoardSize - 1 - c,
+                };
+                const exp: u16 = @as(u4, @truncate(@ctz(tile)));
+                const shift: u4 = @intCast(offset * 4);
+                // Replace that nibble: the search always spawns into an empty cell, but the API
+                // also takes a cell that already holds a tile, and the mask makes both cases exact.
+                const key = (slid_key & ~(@as(u16, 0xf) << shift)) | (exp << shift);
+                const merged = mergeKey(key);
+                var changed: bool = merged.changed;
+                var score_delta: u32 = merged.score_delta;
+                inline for (0..BoardSize) |other| {
+                    if (other != line_index) {
+                        changed = changed or self.lines[k][other].changed;
+                        score_delta += self.lines[k][other].score_delta;
+                    }
+                }
+                out[k] = self.states[k];
+                inline for (0..BoardSize) |cell| {
+                    const p = cellAt(direction, line_index, cell);
+                    out[k].board[p.row][p.col] = merged.line[cell];
+                }
+                out[k].score = self.score + score_delta;
+                results[k] = .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+            }
+            return results;
+        }
+    };
+
+    /// The four slides of one board at once.
+    ///
+    /// A line and the same line walked the other way have nibble-reversed keys, so `down` and
+    /// `right` need no cell-to-exponent pass of their own: the search slides every board it visits
+    /// in all four directions, and this halves the packing work a slide pays.
+    pub fn slideAll(self: *const GameState) SlideAll {
+        var out: [4]GameState = undefined;
+        var all: SlideAll = .{ .score = self.score };
+        all.results = self.slideAllInto(&out, &all.lines, &all);
+        all.states = out;
+        return all;
+    }
+
+    fn slideAllInto(self: *const GameState, out: *[4]GameState, lines: *[4][BoardSize]LineMerge, keys: ?*SlideAll) [4]MoveResult {
+        var rows: [BoardSize]u16 = undefined;
+        var cols: [BoardSize]u16 = undefined;
+        var dirty: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            var row_key: u16 = 0;
+            var col_key: u16 = 0;
+            inline for (0..BoardSize) |offset| {
+                const h = cellAt(.left, line_index, offset);
+                const v = cellAt(.up, line_index, offset);
+                const row_value = self.board[h.row][h.col];
+                const col_value = self.board[v.row][v.col];
+                dirty |= row_value & (row_value -% 1);
+                dirty |= col_value & (col_value -% 1);
+                row_key |= @as(u16, @as(u4, @truncate(@ctz(row_value)))) << @intCast(offset * 4);
+                col_key |= @as(u16, @as(u4, @truncate(@ctz(col_value)))) << @intCast(offset * 4);
+            }
+            rows[line_index] = row_key;
+            cols[line_index] = col_key;
+        }
+        if (keys) |all| {
+            all.rows = rows;
+            all.cols = cols;
+        }
+        if (dirty != 0) return self.slideAllSlow(out, lines);
+        var results: [4]MoveResult = undefined;
+        inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
+            const keys_ = switch (direction) {
+                .up => cols,
+                .left => rows,
+                .down => reverseLineKeys(&cols),
+                .right => reverseLineKeys(&rows),
+            };
+            inline for (keys_) |key| {
+                if (rowOverflows(key)) return self.slideAllSlow(out, lines);
+            }
+            out[k] = self.*;
+            results[k] = writeSlides(&out[k], direction, keys_, &lines[k]);
+        }
+        return results;
+    }
+
+    /// `slideAll` for a board holding a tile the table cannot encode: every direction on the general
+    /// path, which rebuilds the lines it needs.
+    fn slideAllSlow(self: *const GameState, out: *[4]GameState, lines: *[4][BoardSize]LineMerge) [4]MoveResult {
+        var results: [4]MoveResult = undefined;
+        inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |direction, k| {
+            out[k] = self.*;
+            results[k] = out[k].slideTrustedOne(direction);
+            for (0..BoardSize) |line_index| {
+                lines[k][line_index] = .{ .changed = results[k].changed, .score_delta = results[k].score_delta };
+            }
+        }
+        return results;
+    }
+
+    /// Merges the packed keys of one direction into `target`'s cells and answers whether anything
+    /// moved. `target` must already hold this board, so a line the table leaves alone keeps its
+    /// cells.
+    fn writeSlides(target: *GameState, comptime direction: Direction, keys: [BoardSize]u16, lines: *[BoardSize]LineMerge) MoveResult {
+        var changed = false;
+        var score_delta: u32 = 0;
+        inline for (0..BoardSize) |line_index| {
+            const key = keys[line_index];
+            const bytes = row_table[key];
+            const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
+            const first: u8 = bytes[2] & 0xf;
+            const second: u8 = bytes[2] >> 4;
+            inline for (0..BoardSize) |offset| {
+                const exp: u4 = @truncate(row >> @intCast(offset * 4));
+                const p = cellAt(direction, line_index, offset);
+                target.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
+            }
+            const line_score = ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+                ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
+            lines[line_index] = .{ .changed = row != key, .score_delta = line_score };
+            changed = changed or (row != key);
+            score_delta += line_score;
+        }
+        target.score += score_delta;
+        return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
+    }
+
+    /// The same four lines walked the other way: nibble 0 becomes the far cell, so `down` and
+    /// `right` keys come from the `up` and `left` ones for four shifts and three masks.
+    /// One line's key walked the other way: nibble `i` of the answer is nibble `3 - i` of the input.
+    fn reverseKey(key: u16) u16 {
+        return (key << 12) | ((key & 0x0f00) >> 4) | ((key & 0x00f0) << 4) | (key >> 12);
+    }
+
+    fn reverseLineKeys(keys: *const [BoardSize]u16) [BoardSize]u16 {
+        var out: [BoardSize]u16 = undefined;
+        for (keys, 0..) |key, i| out[i] = reverseKey(key);
+        return out;
+    }
+
+    /// The general slide, for a board holding a tile the table cannot encode.
+    fn slideGeneralOne(self: *GameState, comptime direction: Direction) MoveResult {
+        var changed = false;
+        var score_delta: u32 = 0;
         for (0..BoardSize) |line_index| {
             var line: [BoardSize]Tile = undefined;
             for (&line, 0..) |*cell, offset| {
                 const p = cellAt(direction, line_index, offset);
                 cell.* = self.board[p.row][p.col];
             }
-
             const merged = mergeLine(line);
             for (merged.line, 0..) |value, offset| {
                 const p = cellAt(direction, line_index, offset);
                 self.board[p.row][p.col] = value;
             }
-
             changed = changed or merged.changed;
             score_delta += merged.score_delta;
         }
-
         self.score += score_delta;
         return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
     }
@@ -135,6 +419,12 @@ pub const GameState = struct {
 
     /// True when `slide(direction)` would change the board. Does not modify the state.
     pub fn canSlide(self: GameState, direction: Direction) bool {
+        return switch (direction) {
+            inline else => |d| self.canSlideOne(d),
+        };
+    }
+
+    fn canSlideOne(self: GameState, comptime direction: Direction) bool {
         for (0..BoardSize) |line_index| {
             var line: [BoardSize]Tile = undefined;
             for (&line, 0..) |*cell, offset| {
@@ -156,6 +446,43 @@ pub const GameState = struct {
             }
         }
         return true;
+    }
+};
+
+/// Positions remembered for undo, newest last (issue #369). A ring, so remembering a move never
+/// allocates or shifts: once `depth` states are held, the oldest is forgotten, which is exactly the
+/// "20 steps back, older boards may be dropped" contract of the UI.
+pub const History = struct {
+    /// Steps the pages offer. 20 states are 20 * 68 B = 1.4 KB, small enough to keep in wasm memory.
+    pub const depth: usize = 20;
+
+    states: [depth]GameState = undefined,
+    /// Index of the oldest remembered state.
+    first: usize = 0,
+    /// Remembered states, `0..depth`.
+    count: usize = 0,
+
+    pub fn clear(self: *History) void {
+        self.first = 0;
+        self.count = 0;
+    }
+
+    /// Remember `state` as the position that a following `pop` goes back to.
+    pub fn push(self: *History, state: GameState) void {
+        if (self.count < depth) {
+            self.states[(self.first + self.count) % depth] = state;
+            self.count += 1;
+            return;
+        }
+        self.states[self.first] = state;
+        self.first = (self.first + 1) % depth;
+    }
+
+    /// Remove and return the newest remembered state; null when there is nothing left to undo.
+    pub fn pop(self: *History) ?GameState {
+        if (self.count == 0) return null;
+        self.count -= 1;
+        return self.states[(self.first + self.count) % depth];
     }
 };
 
@@ -203,28 +530,41 @@ pub fn maxTile(board: Board) Tile {
 }
 
 /// Slide tiles toward index 0 and merge each equal pair once (left-to-right).
-/// Uses a precomputed table when every tile is a power of two below 65536; otherwise the
+/// Uses a precomputed table when every tile is a power of two the table can encode; otherwise the
 /// general path (`mergeLineSlow`) runs, so odd tile values still behave the same.
 pub fn mergeLine(line: [BoardSize]Tile) MergeResult {
+    // Packing has no branch: `@ctz(0)` is 32, whose low nibble is 0, so an empty cell lands in the
+    // key as 0 exactly as the explicit zero case did. `dirty` collects "not a power of two" with a
+    // subtraction and an OR per cell; a tile whose exponent does not fit four bits (65536 and up)
+    // is caught by `rowOverflows` instead.
     var key: u16 = 0;
-    for (line, 0..) |value, i| {
-        if (value > 32768 or @popCount(value) > 1) return mergeLineSlow(line);
-        const exp: u16 = if (value == 0) 0 else @ctz(value);
+    var dirty: u32 = 0;
+    inline for (line, 0..) |value, i| {
+        dirty |= value & (value -% 1);
+        const exp: u16 = @as(u4, @truncate(@ctz(value)));
         key |= exp << @intCast(i * 4);
     }
-    if (rowOverflows(key)) return mergeLineSlow(line);
+    if (dirty != 0) return mergeLineSlow(line);
+    return mergeKey(key);
+}
+
+/// The table lookup for a packed line key whose tiles are all powers of two. Kept apart from
+/// `mergeLine` so `GameState.slide` can pack the key while reading the board and never build the
+/// four-tile line: the slide runs ~24k times per searched move.
+inline fn mergeKey(key: u16) MergeResult {
+    if (rowOverflows(key)) return mergeLineSlow(lineFromKey(key));
     const bytes = row_table[key];
     const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
     const first: u8 = bytes[2] & 0xf;
     const second: u8 = bytes[2] >> 4;
     var merged: [BoardSize]Tile = undefined;
-    for (&merged, 0..) |*cell, i| {
+    inline for (&merged, 0..) |*cell, i| {
         const exp: u4 = @truncate(row >> @intCast(i * 4));
         cell.* = if (exp == 0) 0 else @as(Tile, 1) << exp;
     }
-    var score_delta: u32 = 0;
-    if (first != 0) score_delta += @as(u32, 1) << @intCast(first);
-    if (second != 0) score_delta += @as(u32, 1) << @intCast(second);
+    // `1 << exp` with the exp == 0 slot subtracted back out: no branch for "no merge here".
+    const score_delta = ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
+        ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
     return .{ .line = merged, .changed = row != key, .score_delta = score_delta };
 }
 
@@ -234,7 +574,8 @@ const RowTables = struct {
     /// - bits 16..19: exponent of the first merged tile (0 = no merge);
     /// - bits 20..23: exponent of the second merged tile (0 = no merge).
     /// A 4-cell row merges at most twice, so the two exponents recover
-    /// `score_delta` exactly as `1 << exp` each.
+    /// `score_delta` exactly as `1 << exp` each. Three bytes, not four: the table is indexed at
+    /// random and 192 KiB already overflows L1, so widening every entry to a word measured slower.
     rows: [65536][3]u8,
     /// Set for keys whose merge produces a tile above 32768: its exponent (16)
     /// does not fit a nibble, so `mergeLine` takes `mergeLineSlow` for them.
@@ -314,6 +655,17 @@ const row_tables: RowTables = blk: {
     break :blk t;
 };
 
+/// The four tiles a packed key describes; only called on the slow path, where every tile is a power
+/// of two the table cannot encode.
+fn lineFromKey(key: u16) [BoardSize]Tile {
+    var line: [BoardSize]Tile = undefined;
+    for (&line, 0..) |*cell, i| {
+        const exp: u4 = @truncate(key >> @intCast(i * 4));
+        cell.* = if (exp == 0) 0 else @as(Tile, 1) << exp;
+    }
+    return line;
+}
+
 fn mergeLineSlow(line: [BoardSize]Tile) MergeResult {
     var packed_tiles: [BoardSize]Tile = @splat(0);
     var count: usize = 0;
@@ -347,9 +699,75 @@ fn mergeLineSlow(line: [BoardSize]Tile) MergeResult {
     };
 }
 
+/// Where the tiles that changed came from, for the UI's per-cell animation: `spawn` is the cell the
+/// new tile appeared in (`BoardCellCount` when the move spawned nothing) and `merges` has a bit set
+/// for every cell that is the result of two tiles merging.
+pub const MergeHint = struct {
+    spawn: u32 = BoardCellCount,
+    merges: u32 = 0,
+};
+
+/// Classify one applied move into "this cell is a merge result" and "this cell is the new spawn".
+///
+/// The slide itself is table-driven and does not keep the merge positions, and putting that in its
+/// inner loop would cost the search: this walks the lines a second time instead, which is fine for
+/// the one call per human move. `after` must be the board after the slide *and* the spawn.
+pub fn classifyMove(before: Board, after: Board, direction: Direction) MergeHint {
+    // `cellAt` needs the direction at comptime, so each direction gets its own instantiation.
+    return switch (direction) {
+        inline else => |d| classifyMoveOne(before, after, d),
+    };
+}
+
+fn classifyMoveOne(before: Board, after: Board, comptime direction: Direction) MergeHint {
+    var hint = MergeHint{};
+    // Replay the slide, keeping the merge positions the table cannot report.
+    var slid = before;
+    inline for (0..BoardSize) |line| {
+        // Vacated cells go first: a merge compares neighbours in the packed line, not on the board.
+        var dense: [BoardSize]Tile = @splat(0);
+        var kept: usize = 0;
+        for (0..BoardSize) |offset| {
+            const p = cellAt(direction, line, offset);
+            const value = before[p.row][p.col];
+            if (value != 0) {
+                dense[kept] = value;
+                kept += 1;
+            }
+        }
+        var output: [BoardSize]Tile = @splat(0);
+        var put: usize = 0;
+        var read: usize = 0;
+        while (read < kept) {
+            if (read + 1 < kept and dense[read + 1] == dense[read]) {
+                output[put] = dense[read] * 2;
+                const p = cellAt(direction, line, put);
+                hint.merges |= @as(u32, 1) << @intCast(p.row * BoardSize + p.col);
+                read += 2;
+            } else {
+                output[put] = dense[read];
+                read += 1;
+            }
+            put += 1;
+        }
+        for (0..BoardSize) |offset| {
+            const p = cellAt(direction, line, offset);
+            slid[p.row][p.col] = output[offset];
+        }
+    }
+    // The spawn is the cell that differs from the replayed slide. A 4 that came from a merge is
+    // already in `slid`, so only the freshly placed tile shows up here.
+    for (0..BoardSize) |row| {
+        for (0..BoardSize) |col| {
+            if (after[row][col] != slid[row][col]) hint.spawn = @intCast(row * BoardSize + col);
+        }
+    }
+    return hint;
+}
+
 /// Board cell for the `offset`-th cell of a line, where offset 0 is the cell
 /// the tiles slide toward (left column, right column, top row, bottom row).
-fn cellAt(direction: Direction, line_index: usize, offset: usize) Position {
+pub fn cellAt(comptime direction: Direction, line_index: usize, offset: usize) Position {
     const far = BoardSize - 1 - offset;
     return switch (direction) {
         .left => .{ .row = line_index, .col = offset },
@@ -451,6 +869,111 @@ test "moveLeft merges line vectors and then spawns" {
     try std.testing.expect(result.spawned);
     try std.testing.expectEqual(@as(u32, 8), result.score_delta);
     try std.testing.expectEqual(@as(u32, 8), game.score);
+}
+
+test "classifyMove's merge mask explains the whole score of a slide (#380)" {
+    // Property check: over random boards and all four directions, the cells the mask names hold
+    // exactly the tiles that were created by a merge, so their sum is the slide's score delta.
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    for (0..200) |_| {
+        var game = GameState{};
+        for (0..BoardSize) |row| {
+            for (0..BoardSize) |col| {
+                const roll = random.intRangeAtMost(u8, 0, 5);
+                game.board[row][col] = if (roll < 2) 0 else @as(Tile, 1) << @intCast(roll);
+            }
+        }
+        const before = game.board;
+        inline for (std.enums.values(Direction)) |direction| {
+            var slid_game = GameState{ .board = before };
+            const slid = slid_game.slide(direction);
+            const hint = classifyMove(before, slid_game.board, direction);
+            var merged_total: u32 = 0;
+            for (0..BoardSize) |row| {
+                for (0..BoardSize) |col| {
+                    const bit = @as(u32, 1) << @intCast(row * BoardSize + col);
+                    if (hint.merges & bit == 0) continue;
+                    merged_total += slid_game.board[row][col];
+                }
+            }
+            try std.testing.expectEqual(slid.score_delta, merged_total);
+            // No spawn happened, so the board equals the replay and there is nothing to point at.
+            try std.testing.expectEqual(@as(u32, BoardCellCount), hint.spawn);
+        }
+    }
+}
+
+test "classifyMove marks the merged cell and the cell the spawn landed in (#379)" {
+    const before: Board = .{
+        .{ 2, 2, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const after: Board = .{
+        .{ 4, 0, 0, 0 },
+        .{ 0, 0, 0, 2 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const hint = classifyMove(before, after, .left);
+    try std.testing.expectEqual(@as(u32, 1), hint.merges);
+    try std.testing.expectEqual(@as(u32, 7), hint.spawn);
+}
+
+test "classifyMove keeps a slide separate from a merge (#379)" {
+    const before: Board = .{
+        .{ 0, 2, 4, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const after: Board = .{
+        .{ 2, 4, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 2 },
+    };
+    const hint = classifyMove(before, after, .left);
+    try std.testing.expectEqual(@as(u32, 0), hint.merges);
+    try std.testing.expectEqual(@as(u32, 15), hint.spawn);
+}
+
+test "classifyMove merges a triple once, like the slide does (#379)" {
+    const before: Board = .{
+        .{ 2, 2, 2, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const after: Board = .{
+        .{ 4, 2, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    const hint = classifyMove(before, after, .left);
+    try std.testing.expectEqual(@as(u32, 1), hint.merges);
+    try std.testing.expectEqual(@as(u32, BoardCellCount), hint.spawn);
+}
+
+test "classifyMove reads the merge positions along the direction (#379)" {
+    const before: Board = .{
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 8, 0, 0, 8 },
+    };
+    const after: Board = .{
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 16 },
+    };
+    const hint = classifyMove(before, after, .right);
+    try std.testing.expectEqual(@as(u32, 1) << 15, hint.merges);
+    try std.testing.expectEqual(@as(u32, BoardCellCount), hint.spawn);
 }
 
 test "moveLeft does not spawn on unchanged board" {
@@ -720,6 +1243,55 @@ test "countEmpty and maxTile on an empty, a full and an equal-maximum board" {
     try std.testing.expectEqual(@as(Tile, 2048), maxTile(tie));
 }
 
+test "slideAll matches the four single slides on every board of a game" {
+    var rng = std.Random.DefaultPrng.init(9000);
+    var state = GameState.gameStart(rng.random());
+    var boards: usize = 0;
+    for (0..400) |_| {
+        const all = state.slideAll();
+        const directions = [_]Direction{ .up, .left, .down, .right };
+        for (directions, 0..) |d, k| {
+            var single = state;
+            const moved = single.slideTrusted(d);
+            try std.testing.expectEqual(moved.changed, all.results[k].changed);
+            try std.testing.expectEqual(moved.score_delta, all.results[k].score_delta);
+            try std.testing.expectEqual(single.score, all.states[k].score);
+            try std.testing.expectEqual(single.board, all.states[k].board);
+            // the patched children of a one-cell edit must be the slides of that board
+            const cell = rng.random().uintLessThan(usize, BoardCellCount);
+            const tile: Tile = if (rng.random().boolean()) 2 else 4;
+            var patched: [4]GameState = undefined;
+            const patched_results = all.patch(state.board, cell / BoardSize, cell % BoardSize, tile, &patched);
+            var edited = state;
+            edited.board[cell / BoardSize][cell % BoardSize] = tile;
+            const expected = edited.slideAll();
+            for (directions, 0..) |_, j| {
+                try std.testing.expectEqual(expected.results[j].changed, patched_results[j].changed);
+                try std.testing.expectEqual(expected.results[j].score_delta, patched_results[j].score_delta);
+                try std.testing.expectEqual(expected.states[j].score, patched[j].score);
+                try std.testing.expectEqual(expected.states[j].board, patched[j].board);
+            }
+        }
+        boards += 1;
+        // keep the walk moving: play a random direction and spawn
+        var played = false;
+        for (0..16) |_| {
+            const d = directions[rng.random().uintLessThan(usize, 4)];
+            var next = state;
+            if (next.slide(d).changed) {
+                _ = next.spawnRandomTile(rng.random());
+                state = next;
+                played = true;
+                break;
+            }
+        }
+        if (!played) break;
+    }
+    // A single random direction per move is much worse play than the search's best-of-four, so the
+    // walk dies early; forty boards still cover empties, merges and the patched one-cell edit.
+    try std.testing.expect(boards > 40);
+}
+
 test "canSlide matches slide(...).changed without changing the board" {
     var prng = std.Random.DefaultPrng.init(99);
     const rng = prng.random();
@@ -737,4 +1309,33 @@ test "canSlide matches slide(...).changed without changing the board" {
         }
         try std.testing.expectEqual(board, state.board);
     }
+}
+
+test "history pops the pushes newest first" {
+    var history: History = .{};
+    try std.testing.expect(history.pop() == null); // nothing to undo yet
+    history.push(.{ .score = 1 });
+    history.push(.{ .score = 2 });
+    try std.testing.expectEqual(@as(u32, 2), history.pop().?.score);
+    try std.testing.expectEqual(@as(u32, 1), history.pop().?.score);
+    try std.testing.expect(history.pop() == null);
+}
+
+test "history forgets the oldest state once it holds depth" {
+    var history: History = .{};
+    for (0..History.depth + 5) |i| history.push(.{ .score = @intCast(i) });
+    try std.testing.expectEqual(History.depth, history.count);
+    // the five oldest are gone, so the last of the `depth` undos lands on score 5
+    var last: u32 = 0;
+    for (0..History.depth) |_| last = history.pop().?.score;
+    try std.testing.expectEqual(@as(u32, 5), last);
+    try std.testing.expectEqual(@as(usize, 0), history.count);
+}
+
+test "history clear drops every remembered state" {
+    var history: History = .{};
+    history.push(.{ .score = 7 });
+    history.clear();
+    try std.testing.expectEqual(@as(usize, 0), history.count);
+    try std.testing.expect(history.pop() == null);
 }

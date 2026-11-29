@@ -31,9 +31,72 @@ pub const feature_count: u32 = width.feat;
 pub const feature_all = 6;
 /// Score deltas are divided by this before they enter the value target, so values stay near unit scale.
 pub const reward_scale: f64 = 1000;
-/// `-Dnn-f32`: the shipped net is evaluated from `nn_weights.f32.bin` (#348). Off by default, so the
-/// shipped policy code and the f64 weight file stay the reference.
+/// Reward of one move: its score delta in `reward_scale` units, plus the potential step when shaping
+/// is on (#148). `before` is the board the move is played from, `after` its result before the spawn.
+fn rewardOf(score_delta: u32, before: Board, after: Board) f64 {
+    var plain = @as(f64, @floatFromInt(score_delta)) / reward_scale;
+    if (comptime step_bonus != 0) plain += step_bonus;
+    if (comptime shaping == 0) return plain;
+    return plain + shaping * (spawnedPotential(after) - potential(before));
+}
+
+/// The potential of the state this move leads to, which is the afterstate plus one spawned tile: a
+/// spawn fills one empty cell, so the step must be measured one cell lower or every move carries an
+/// uncompensated `1 / cells` drop that the value function has to absorb as a linear drift. That drift
+/// is what made the 300k run diverge at 49,800 games at beta 0.1 (#149).
+fn spawnedPotential(after: Board) f64 {
+    const p = potential(after);
+    return if (p > 0) p - 1 / @as(f64, core.BoardCellCount) else p;
+}
+
+/// Empty cells over the cell count, the shaping potential (#148). Only called when shaping is on.
+fn potential(board: Board) f64 {
+    var empties: f64 = 0;
+    for (board) |row| {
+        for (row) |cell| {
+            if (cell == 0) empties += 1;
+        }
+    }
+    return empties / @as(f64, core.BoardCellCount);
+}
+
+/// `-Dnn-f32`: the shipped net is evaluated from f32 weights (#348). On by default since the f32
+/// leaf measured 1.4x faster per move at the same score (the browser module always shipped f32);
+/// `-Dnn-f32=false` restores the f64 reference path.
 pub const f32_weights: bool = width.f32_weights;
+
+/// Reward shaping (`-Dshaping`, default 0 = the shipped reward). Potential-based shaping with
+/// gamma = 1 adds `Phi(after) - Phi(before)` to every move's reward, `Phi` = empty cells over the
+/// number of cells. Because it telescopes through a search, it cannot reorder the moves a fixed value
+/// function ranks; what it changes is the TD target the net is trained on, which is the one
+/// reward-side axis this net has never been trained with (#148).
+pub const shaping: f64 = width.shaping;
+/// Flat bonus per move (`-Dstep`, default 0), in `reward_scale` units: `0.00625` is 6.25 points of
+/// score per move survived. The uncompensated potential of #148 quietly added exactly this, and it
+/// turned out to be the whole effect, so it is measured on its own here (#150).
+pub const step_bonus: f64 = width.step;
+
+/// Leaky-ReLU slope (`-Dleaky`, default 0 = the plain ReLU the shipped net uses). Only the activation
+/// differs, so the weight layout and every file stay the same.
+pub const leaky: f64 = width.leaky;
+
+inline fn act(z: f64) f64 {
+    // Plain ReLU (`leaky == 0`) is `max`: no branch to mispredict on a 128-wide layer whose
+    // signs are essentially random. The value is the same for every finite z (z > 0 ? z : 0).
+    if (comptime leaky == 0) return @max(z, 0);
+    return if (z > 0) z else leaky * z;
+}
+
+/// `act` for the f32 nets: `act` takes f64, so calling it on f32 costs two conversions per element
+/// and stops the ReLU from vectorizing. Same value, one sign test.
+inline fn act32(z: f32) f32 {
+    if (comptime leaky == 0) return @max(z, 0);
+    return if (z > 0) z else @as(f32, @floatCast(leaky)) * z;
+}
+
+inline fn actGrad(z: f64, g: f64) f64 {
+    return if (z > 0) g else leaky * g;
+}
 
 /// Plain f64 weights. `extern` keeps the layout fixed, so the file is the raw struct bytes.
 pub const Net = extern struct {
@@ -160,33 +223,109 @@ pub fn features(board: Board) [feature_count]f64 {
 
 /// Each lane follows the same row-addition order as the scalar loop.
 fn accumulateRowsSimd(dst: []f64, src: []const f64) void {
-    const V = @Vector(2, f64);
+    const V = @Vector(4, f64);
     var i: usize = 0;
-    while (i + 2 <= dst.len) : (i += 2) {
-        const a: V = dst[i..][0..2].*;
-        const b: V = src[i..][0..2].*;
-        dst[i..][0..2].* = a + b;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const a: V = dst[i..][0..4].*;
+        const b: V = src[i..][0..4].*;
+        dst[i..][0..4].* = a + b;
     }
     while (i < dst.len) : (i += 1) dst[i] += src[i];
 }
 
-/// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
-pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
-    return forwardImpl(net, board, cache, width.simd);
+/// f64x4 dot product: the vector lanes keep their own partial sums, the tail is scalar.
+fn dotSimd(a: []const f64, b: []const f64) f64 {
+    const V = @Vector(4, f64);
+    var acc: V = @splat(0);
+    var i: usize = 0;
+    while (i + 4 <= a.len) : (i += 4) {
+        const x: V = a[i..][0..4].*;
+        const y: V = b[i..][0..4].*;
+        acc += x * y;
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
 }
 
-fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd: bool) f64 {
+/// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
+pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
+    const mode: ForwardMode = if (width.simd) .simd else .scalar;
+    return forwardImpl(net, board, cache, mode, mode);
+}
+
+/// How the first layer's row add and the second layer's dot are computed.
+///   scalar: the reference recipe, in the order the training weights reproduce from.
+///   simd:   f64x4 with the same summation order (bit-identical to `scalar`).
+///   leaf:   f64x4 with four independent accumulators, so neither the 16-row add chain nor the
+///           32-lane dot chain stalls on the FP add/FMA latency. This reassociates both sums
+///           (values move by ~1e-16), which only the search leaf does: a leaf runs millions of
+///           times per game, while training keeps `forward` scalar.
+const ForwardMode = enum { scalar, simd, leaf };
+
+/// The search's leaf: the leaf-mode forward (~2.5x the scalar recipe).
+pub fn forwardLeaf(net: *const Net, board: Board, cache: *Cache) f64 {
+    return forwardImpl(net, board, cache, .leaf, .leaf);
+}
+
+/// f64x4 dot with four independent accumulators: a single accumulator is a 32-long chain of
+/// dependent FMAs, which leaves the FP pipes idle for ~2/3 of the loop.
+fn dotLeaf(a: []const f64, b: []const f64) f64 {
+    const V = @Vector(4, f64);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    var acc2: V = @splat(0);
+    var acc3: V = @splat(0);
+    var i: usize = 0;
+    while (i + 16 <= a.len) : (i += 16) {
+        acc0 += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+        acc1 += @as(V, a[i + 4 ..][0..4].*) * @as(V, b[i + 4 ..][0..4].*);
+        acc2 += @as(V, a[i + 8 ..][0..4].*) * @as(V, b[i + 8 ..][0..4].*);
+        acc3 += @as(V, a[i + 12 ..][0..4].*) * @as(V, b[i + 12 ..][0..4].*);
+    }
+    var acc = (acc0 + acc1) + (acc2 + acc3);
+    while (i + 4 <= a.len) : (i += 4) {
+        acc += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+    }
+    var sum: f64 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+/// The leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator, so
+/// the chunk is four 4-long chains instead of one 16-long chain of dependent adds.
+fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64) void {
+    const V = @Vector(4, f64);
+    const rows_per_lane = core.BoardCellCount / 4;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        inline for (0..rows_per_lane) |k| {
+            inline for (0..4) |lane| {
+                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..4].*);
+            }
+        }
+        z1[c..][0..4].* = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    }
+}
+
+fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode: ForwardMode, comptime dot_mode: ForwardMode) f64 {
     for (0..core.BoardCellCount) |cell| {
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
     }
-    cache.z1 = net.b1;
-    for (cache.rows) |row| {
-        if (comptime simd) {
-            accumulateRowsSimd(&cache.z1, &net.w1[row]);
-        } else {
-            for (0..h1_size) |i| cache.z1[i] += net.w1[row][i];
-        }
+    switch (rows_mode) {
+        .leaf => layer1Leaf(net, &cache.rows, &cache.z1),
+        .scalar, .simd => {
+            cache.z1 = net.b1;
+            for (cache.rows) |row| {
+                if (comptime rows_mode == .simd) {
+                    accumulateRowsSimd(&cache.z1, &net.w1[row]);
+                } else {
+                    for (0..h1_size) |i| cache.z1[i] += net.w1[row][i];
+                }
+            }
+        },
     }
     if (comptime feature_count > 0) {
         cache.feat = features(board);
@@ -195,14 +334,20 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime simd: bool
             for (0..h1_size) |i| cache.z1[i] += net.wf[k][i] * f;
         }
     }
-    for (0..h1_size) |i| cache.a1[i] = @max(cache.z1[i], 0);
+    for (0..h1_size) |i| cache.a1[i] = act(cache.z1[i]);
 
     var out = net.b3;
     for (0..h2_size) |j| {
         var z = net.b2[j];
-        for (0..h1_size) |i| z += net.w2[j][i] * cache.a1[i];
+        switch (dot_mode) {
+            .leaf => z += dotLeaf(&net.w2[j], &cache.a1),
+            .simd => z += dotSimd(&net.w2[j], &cache.a1),
+            .scalar => for (0..h1_size) |i| {
+                z += net.w2[j][i] * cache.a1[i];
+            },
+        }
         cache.z2[j] = z;
-        cache.a2[j] = @max(z, 0);
+        cache.a2[j] = act(z);
         out += net.w3[j] * cache.a2[j];
     }
     cache.out = out;
@@ -227,7 +372,7 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     var dz2: [h2_size]f64 = undefined;
     var da1 = std.mem.zeroes([h1_size]f64);
     for (0..h2_size) |j| {
-        dz2[j] = if (cache.z2[j] > 0) d * net.w3[j] else 0;
+        dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
         for (0..h1_size) |i| da1[i] += net.w2[j][i] * dz2[j];
     }
 
@@ -239,7 +384,7 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     }
 
     for (0..h1_size) |i| {
-        const dz1 = if (cache.z1[i] > 0) da1[i] else 0;
+        const dz1 = actGrad(cache.z1[i], da1[i]);
         net.b1[i] -= capStep(lr * dz1, step_clip);
         for (cache.rows) |row| net.w1[row][i] -= capStep(lr * dz1, step_clip);
         if (comptime feature_count > 0) {
@@ -533,10 +678,10 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
     var n: usize = 0;
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var next = state;
-        const moved = next.slide(d);
+        const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         var cache: Cache = .{};
-        const reward = if (death) -1 / reward_scale else @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+        const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         picks[n] = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         n += 1;
     }
@@ -554,10 +699,10 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
     var best: ?Pick = null;
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var next = state;
-        const moved = next.slide(d);
+        const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         var cache: Cache = .{};
-        const reward = if (death) -1 / reward_scale else @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+        const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
     }
@@ -576,7 +721,7 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
     var best_value: f64 = -std.math.inf(f64);
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var moved = state;
-        const result = moved.slide(d);
+        const result = moved.slideTrusted(d);
         if (!result.changed) continue;
         var total: f64 = 0;
         var empties: f64 = 0;
@@ -592,7 +737,7 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
             }
         }
         const chance = if (empties == 0) bestAfterValue(vfn, moved) else total / empties;
-        const value = @as(f64, @floatFromInt(result.score_delta)) / reward_scale + chance;
+        const value = rewardOf(result.score_delta, state.board, moved.board) + chance;
         if (best == null or value > best_value) {
             best = d;
             best_value = value;
@@ -603,7 +748,7 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
 
 /// Search statistics for one move: afterstate evaluations and value-cache hits, plus the interior-node
 /// lookups of the transposition table (both counters stay 0 when it is off).
-pub const Stats = struct { leaves: u64 = 0, hits: u64 = 0, node_probes: u64 = 0, node_hits: u64 = 0 };
+pub const Stats = struct { leaves: u64 = 0, hits: u64 = 0, node_probes: u64 = 0, node_hits: u64 = 0, chance_nodes: u64 = 0, branches: u64 = 0, value_nodes: u64 = 0 };
 
 /// Default seed of the per-chance-node spawn sampler. Any fixed value does; it only has to make a sampled
 /// run reproducible, so an A/B on the same spawn tape sees only the policy difference.
@@ -618,6 +763,15 @@ pub const Depth = struct {
     cutoff: f64 = 0,
     mass_cutoff: f64 = 0,
     risk_weight: f64 = 0,
+    /// Score value subtracted from every leaf whose highest tile is not in a corner (#379), in the
+    /// net's own units (score deltas over `reward_scale`, so `1` = 1000 points of one-move score).
+    /// `0` leaves every pre-#379 tree exactly as it was.
+    corner_weight: f64 = 0,
+    /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
+    /// are equal or one double of the other (#152). A saturated board lives on its ladder: the dumps
+    /// of the shipped policy show the big tiles sitting next to strangers while the value says
+    /// nothing, so the pair count prices the structure V is blind to. `0` keeps every pre-#152 tree.
+    tail_weight: f64 = 0,
     omit_leaf_reward: bool = false,
     recover_cut_branches: bool = false,
     /// At most this many spawn branches per chance node, drawn by weighted sampling without replacement.
@@ -630,6 +784,8 @@ pub const Depth = struct {
     /// directly above the leaves at full width, so the spawn that decides whether the last move survives is
     /// never thinned.
     sample_min_depth: u8 = 1,
+    /// Number of uniformly sampled empty cells, each with both spawn tiles; 0 disables it.
+    stratified_cells: usize = 0,
 };
 
 /// A completed search node: its value and whether that value is a direct leaf. The node table
@@ -640,11 +796,11 @@ const SearchResult = struct { value: f64 = 0, direct_leaf: bool = false };
 pub const leaf_depth: Depth = .{};
 
 /// Bounded transposition table for afterstate values, direct-mapped and deterministic.
-/// shortcut: 2^13 slots (128 KiB) keyed by the board hash and the search depth; a collision drops the
+/// shortcut: 2^16 slots (1 MiB) keyed by the board hash and the search depth; a collision drops the
 /// entry (a miss, never a wrong value), so the table only changes speed, not the chosen move.
 pub const ValueCache = struct {
     /// The cache lives on the stack: wasm gets a smaller one (the 8K-entry version overflowed it).
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 10 else 1 << 13;
+    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 10 else 1 << 16;
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
@@ -656,7 +812,30 @@ pub const ValueCache = struct {
         self.entries = @splat(.{});
     }
 
+    /// Cache key: the board as eight u64 words, folded by four multiply-xor-rotate rounds.
+    /// The sixteen-cell FNV chain costs roughly ten nanoseconds of dependent multiplies and this
+    /// table is probed once per value node -- six thousand times per move -- so the cheap fold is
+    /// what the cache uses. Quality only decides how often a slot collides (a miss, never a wrong
+    /// value), and eight words folded this way spread far better than the ~900 live entries need.
     fn keyOf(board: Board) u64 {
+        const words: [8]u64 = @bitCast(board);
+        // Four independent products first, then two, then one: the same number of multiplies as a
+        // serial chain but only three dependency steps instead of eight, and this runs six thousand
+        // times a move.
+        const a = (words[0] *% 0xff51afd7ed558ccd) ^ (words[1] *% 0xc4ceb9fe1a85ec53);
+        const b = (words[2] *% 0x9e3779b97f4a7c15) ^ (words[3] *% 0xbf58476d1ce4e5b9);
+        const c = (words[4] *% 0x94d049bb133111eb) ^ (words[5] *% 0xd6e8feb86659fd93);
+        const d = (words[6] *% 0xa0761d6478bd642f) ^ (words[7] *% 0xe7037ed1a0b428db);
+        var h = ((a ^ b) *% 0x8ebc6af09c88c6e3) ^ ((c ^ d) *% 0x589965cc75374cc3);
+        h ^= h >> 32;
+        return h *% 0xff51afd7ed558ccd;
+    }
+
+    /// The spawn sampler's seed: the sixteen-cell FNV chain. Unlike `keyOf` this one is **policy** --
+    /// it decides which of a chance node's branches the search keeps, so changing it changes the move
+    /// the solver plays (measured: 148,112 -> 120,992 on the golden game). It is needed once per
+    /// chance node, a hundred and thirty times a move, so its cost does not matter.
+    fn keyOfPolicy(board: Board) u64 {
         var h: u64 = 0xcbf29ce484222325;
         for (board) |row| for (row) |value| {
             h = (h ^ @as(u64, value)) *% 0x100000001b3;
@@ -677,8 +856,13 @@ pub const ValueCache = struct {
         // The spawn sample stays out on purpose: a leaf is the net's exact V whatever the sample
         // size, and this table holds leaves only. Sampled interior values live in the per-search node
         // table, which is cleared before every top-level search, so its config cannot leak across runs.
-        if (depth.mass_cutoff == 0) return h;
-        return (h ^ @as(u64, @bitCast(depth.mass_cutoff))) *% 0x100000001b3;
+        if (depth.mass_cutoff != 0) h = (h ^ @as(u64, @bitCast(depth.mass_cutoff))) *% 0x100000001b3;
+        // The corner term changes the leaf value too, so it earns its own key; a zero weight does not
+        // mix, which keeps every pre-#379 key (and the recorded golden values) as is.
+        if (depth.corner_weight != 0) h = (h ^ @as(u64, @bitCast(depth.corner_weight))) *% 0x100000001b3;
+        // Same for the tail term: a zero weight keeps every pre-#152 key (and golden value) as is.
+        if (depth.tail_weight == 0) return h;
+        return (h ^ @as(u64, @bitCast(depth.tail_weight))) *% 0x100000001b3;
     }
 
     /// `keyOfDepth` mixed with the leaf flag. The false case keeps the old key bit for bit, so a
@@ -707,15 +891,21 @@ pub const ValueCache = struct {
 
     /// `getValueAtDepth` with the leaf flag: a symmetrically averaged leaf is another value, so
     /// it gets its own key instead of sharing the entry of the single-forward one.
-    pub fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
+    pub inline fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
         const key = keyOfDepthSym(board, depth, sym_leaf);
-        if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, stats);
+        if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, depth.corner_weight, depth.tail_weight, stats);
         const slot: usize = @intCast(key & (capacity - 1));
         if (self.entries[slot].key == key) {
             stats.hits += 1;
             return self.entries[slot].value;
         }
-        const value_ = leafValueSym(vfn, board, sym_leaf, stats);
+        return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.corner_weight, depth.tail_weight, stats);
+    }
+
+    /// The miss half of `getValueAtDepthSym`, kept out of line so the hot probe inlines into the
+    /// search without dragging the forward pass along with it.
+    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+        const value_ = leafValueSym(vfn, board, sym_leaf, corner_weight, tail_weight, stats);
         self.entries[slot] = .{ .key = key, .value = value_ };
         return value_;
     }
@@ -724,13 +914,89 @@ pub const ValueCache = struct {
 /// The leaf: `sym_leaf = false` is the single forward pass as before; `true` averages the value
 /// over the 8 dihedral transforms (`symmetryMap`), so one leaf costs `symmetry_count` forward passes
 /// instead of one.
-fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, stats: *Stats) f64 {
-    var cache: Cache = .{};
+fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+    // `= .{}` zeroes the whole 2.3 KiB `Cache` on every leaf -- ~900 times per move -- although each
+    // field is written before it is read (`forwardImpl` fills rows, z1, a1 and out). `undefined` is
+    // therefore just as safe and costs nothing.
+    var cache: Cache = undefined;
     stats.leaves += 1;
-    if (!sym_leaf) return valueAt(vfn, board, &cache);
-    var total: f64 = 0;
-    for (0..symmetry_count) |k| total += valueAt(vfn, transformBoard(k, board), &cache);
-    return total / @as(f64, @floatFromInt(symmetry_count));
+    const value = blk: {
+        if (!sym_leaf) break :blk leafValueFast(vfn, board, &cache);
+        var total: f64 = 0;
+        for (0..symmetry_count) |k| total += leafValueFast(vfn, transformBoard(k, board), &cache);
+        break :blk total / @as(f64, @floatFromInt(symmetry_count));
+    };
+    // Both terms are diagonal-invariant, so they are applied after the averaging (#379, #152).
+    var total = value;
+    if (corner_weight != 0 and !maxTileHoldsCorner(board)) total -= corner_weight;
+    if (tail_weight != 0 and emptyCells(board) <= tail_empty_limit) {
+        total += tail_weight * @as(f64, @floatFromInt(ladderPairs(board)));
+    }
+    return total;
+}
+
+/// A leaf scores its ladder only when the board is this tight. With more room every move has slack
+/// and the pair count would reward clumping exactly where the net is already strong.
+const tail_empty_limit: u32 = 2;
+
+/// Adjacent pairs of tiles that are equal (a merge now) or one double of the other (a merge one
+/// build away): the reserve a saturated board survives on.
+fn ladderPairs(board: Board) u32 {
+    var n: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            const cell = board[r][c];
+            if (cell == 0) continue;
+            if (c + 1 < core.BoardSize) n += pairOf(cell, board[r][c + 1]);
+            if (r + 1 < core.BoardSize) n += pairOf(cell, board[r + 1][c]);
+        }
+    }
+    return n;
+}
+
+fn pairOf(a: core.Tile, b: core.Tile) u32 {
+    if (a == 0 or b == 0) return 0;
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    return if (lo == hi or hi == lo * 2) 1 else 0;
+}
+
+/// Empty cells: the room left to absorb a spawn.
+fn emptyCells(board: Board) u32 {
+    var n: u32 = 0;
+    for (board) |row| {
+        for (row) |cell| {
+            if (cell == 0) n += 1;
+        }
+    }
+    return n;
+}
+
+/// True when a cell holding the board's highest tile sits in one of the four corners. A game is
+/// usually lost by letting the biggest tile wander out of its corner, so the corner rows (#379) price
+/// exactly that state instead of trusting the net to have learned it.
+fn maxTileHoldsCorner(board: Board) bool {
+    var max_tile: u32 = 0;
+    for (board) |row| {
+        for (row) |tile| max_tile = @max(max_tile, tile);
+    }
+    if (max_tile == 0) return true;
+    const size = core.BoardSize;
+    for ([_]usize{ 0, size - 1, core.BoardCellCount - size, core.BoardCellCount - 1 }) |c| {
+        if (board[c / size][c % size] == max_tile) return true;
+    }
+    return false;
+}
+
+/// The single-forward leaf, delegated to `forwardLeaf` (always the f64x4 second layer): a leaf is
+/// evaluated millions of times per game. Training keeps calling `forward`, so the shipped weights
+/// still reproduce bit-for-bit from the scalar recipe; only the search's arithmetic order changes.
+fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
+    return switch (vfn) {
+        .single => |net| forwardLeaf(net, board, cache),
+        .f32 => |net| forwardLeafF32(net, board, cache),
+        else => valueAt(vfn, board, cache),
+    };
 }
 
 /// Per-thread cache reused across moves. A value is a pure function of the board and
@@ -756,7 +1022,7 @@ pub fn sharedValueCache() *ValueCache {
 pub const NodeCache = struct {
     /// The table lives in thread-local storage like `ValueCache`; wasm gets the smaller one because
     /// the 8K-entry leaf cache already overflowed that stack.
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 9 else 1 << 12;
+    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 9 else 1 << 14;
     /// `0xff` marks an unused slot; a real cell stores the tile's exponent plus one (1..32, 0 empty),
     /// so no board the game can produce collides with the sentinel.
     const unused_cell = 0xff;
@@ -971,7 +1237,8 @@ fn sampleUniform(seed: u64, board_hash: u64, depth: u8, index: usize) f64 {
 /// marks all but `keep` branches of one chance node as dropped, choosing them by weighted
 /// sampling without replacement (Efraimidis-Spirakis: keep the largest `u^(1/p)`, equivalently the
 /// smallest `-ln(u)/p`). Probabilities are the same `cprob * spawn.p` the full enumeration averages
-/// with, so a kept set still renormalizes over its own mass below and the 2/4 ratio is preserved.
+/// with, but renormalizing over the kept mass does not in general preserve the 2/4 ratio or give an
+/// unbiased estimate. The stratified sampler below separately retains both tiles in sampled cells.
 /// Every key depends only on the node identity and the branch index, so the choice is deterministic
 /// for a seed. `keep` at or above the branch count drops nothing, and branches already dropped by the
 /// mass cut are never brought back.
@@ -1000,6 +1267,27 @@ fn sampleMask(branches: []const ChanceBranch, keep: usize, seed: u64, board_hash
     }
 }
 
+/// Uniformly sample cells without replacement, keeping both spawn values for each selected cell.
+/// Branches are generated in cell order, 2 followed by 4. Their original probabilities then give
+/// 0.9 * mean(V2) + 0.1 * mean(V4); fixed child values have an unbiased expectation over seeds.
+fn stratifiedMask(branches: []const ChanceBranch, keep: usize, seed: u64, hash: u64, depth: u8, dropped: *[max_chance_branches]bool) void {
+    const cells = branches.len / 2;
+    if (keep == 0 or keep >= cells) return;
+    var taken: [core.BoardSize * core.BoardSize]bool = @splat(false);
+    for (0..keep) |_| {
+        var best: ?usize = null;
+        for (0..cells) |i| {
+            if (taken[i]) continue;
+            if (best == null or sampleUniform(seed, hash, depth, i) < sampleUniform(seed, hash, depth, best.?)) best = i;
+        }
+        taken[best.?] = true;
+    }
+    for (0..cells) |i| {
+        dropped[2 * i] = !taken[i];
+        dropped[2 * i + 1] = !taken[i];
+    }
+}
+
 /// Depth-limited expectimax: our moves and every spawn (2 at 0.9, 4 at 0.1), no RNG.
 /// The caller owns the value cache so a game can reuse one workspace for all of its moves.
 const Search = struct {
@@ -1017,6 +1305,11 @@ const Search = struct {
     /// returns `total / mass` exactly as before, bit for bit; `1` scores the node by its CVaR alone.
     /// Only the aggregation at chance nodes changes, never a leaf, so it is not part of the cache key.
     risk_weight: f64 = 0,
+    /// Score value subtracted from a leaf whose highest tile is not in a corner (#379). Unlike
+    /// `risk_weight` it changes the leaf itself, so it is part of the leaf cache key.
+    corner_weight: f64 = 0,
+    /// Per adjacent equal-or-double pair added to a leaf of a saturated board (#152); part of the key.
+    tail_weight: f64 = 0,
     /// Own-move plies this whole search runs at; with `cutoff` it keys every leaf lookup.
     ply: u8 = 0,
     /// : omit the reward of a move whose following chance node resolves directly to a leaf.
@@ -1032,6 +1325,7 @@ const Search = struct {
     sample_seed: u64 = default_sample_seed,
     /// : chance nodes shallower than this keep every branch (see `Depth.sample_min_depth`).
     sample_min_depth: u8 = 1,
+    stratified_cells: usize = 0,
     /// : `leaf` calls this search may still make (cache hits count too). Unbounded by default, so
     /// every pre-#183 tree is searched exactly as before; the iterative deepening sets it per iteration.
     nodes_left: usize = std.math.maxInt(usize),
@@ -1040,7 +1334,7 @@ const Search = struct {
     out_of_budget: bool = false,
 
     /// `cache.getValue` at this search's depth: one entry per (board, ply, cutoff, sym_leaf).
-    fn leaf(self: *Search, board: Board) f64 {
+    inline fn leaf(self: *Search, board: Board) f64 {
         if (self.nodes_left == 0) {
             self.out_of_budget = true;
             return 0;
@@ -1050,6 +1344,8 @@ const Search = struct {
             .ply = self.ply,
             .cutoff = self.cutoff,
             .mass_cutoff = self.mass_cutoff,
+            .corner_weight = self.corner_weight,
+            .tail_weight = self.tail_weight,
         }, self.sym_leaf, &self.stats);
     }
 
@@ -1079,12 +1375,12 @@ const Search = struct {
         var best: f64 = -std.math.inf(f64);
         for ([_]Direction{ .up, .left, .down, .right }) |d| {
             var next = state;
-            const moved = next.slide(d);
+            const moved = next.slideTrusted(d);
             if (!moved.changed) continue;
             const v = if (rewards == 0)
                 self.leaf(next.board)
             else
-                @as(f64, @floatFromInt(moved.score_delta)) / reward_scale + self.bootChance(next, rewards - 1, cprob);
+                rewardOf(moved.score_delta, state.board, next.board) + self.bootChance(next, rewards - 1, cprob);
             best = @max(best, v);
         }
         return if (best == -std.math.inf(f64)) 0 else best;
@@ -1126,21 +1422,62 @@ const Search = struct {
     fn valueResult(self: *Search, state: GameState, depth: u8, cprob: f64) SearchResult {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
         if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
+        self.stats.value_nodes += 1;
+        // One pass for all four directions: `slideAll` packs the eight line keys the two
+        // orientations need and derives the other eight by nibble reversal, and the four children
+        // it writes are what the body below evaluates.
+        const all = state.slideAll();
+        return self.valueResultChildren(state.board, &all.states, &all.results, depth, cprob);
+    }
+
+    /// The body of `valueResult` once the four children are known.
+    fn valueResultChildren(self: *Search, board: Board, children: *const [4]GameState, results: *const [4]core.MoveResult, depth: u8, cprob: f64) SearchResult {
         var best: f64 = -std.math.inf(f64);
-        for ([_]Direction{ .up, .left, .down, .right }) |d| {
-            var next = state;
-            const moved = next.slide(d);
-            if (!moved.changed) continue;
-            const continuation = self.chanceResult(next, depth - 1, cprob);
-            const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
-                0
-            else
-                @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
-            best = @max(best, reward + continuation.value);
+        if (depth == 1) {
+            // the children sit exactly on the leaf, so `chanceResult` would answer `self.leaf` for
+            // each of them -- and it is a big function that the compiler does not inline here, six
+            // thousand calls a move. Same values, same budget decrements, no call.
+            inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
+                if (results[k].changed) {
+                    const moved = results[k];
+                    const leaf_value = self.leaf(children[k].board);
+                    const reward = if (self.omit_leaf_reward)
+                        0
+                    else
+                        rewardOf(moved.score_delta, board, children[k].board);
+                    best = @max(best, reward + leaf_value);
+                }
+            }
+            const leaf_result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
+            self.nodePut(board, .value, depth, cprob, leaf_result);
+            return leaf_result;
+        }
+        inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
+            if (results[k].changed) {
+                const moved = results[k];
+                const continuation = self.chanceResult(children[k], depth - 1, cprob);
+                const reward = if (self.omit_leaf_reward and continuation.direct_leaf)
+                    0
+                else
+                    rewardOf(moved.score_delta, board, children[k].board);
+                best = @max(best, reward + continuation.value);
+            }
         }
         const result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
-        self.nodePut(state.board, .value, depth, cprob, result);
+        self.nodePut(board, .value, depth, cprob, result);
         return result;
+    }
+
+    /// `valueResult` for the child of a chance node: the child differs from the afterstate by one
+    /// spawned cell, so its four slides are the afterstate's slides with a single line re-merged
+    /// (`core.GameState.SlideAll.patch`) instead of four full slides.
+    fn valueResultPatched(self: *Search, state: GameState, all: *const core.GameState.SlideAll, branch: ChanceBranch, depth: u8, cprob: f64) SearchResult {
+        if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
+        if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
+        self.stats.value_nodes += 1;
+        var children: [4]GameState = undefined;
+        const results = all.patch(state.board, branch.r, branch.c, branch.tile, &children);
+        return self.valueResultChildren(state.board, &children, &results, depth, cprob);
     }
 
     fn value(self: *Search, state: GameState, depth: u8, cprob: f64) f64 {
@@ -1178,6 +1515,8 @@ const Search = struct {
             }
         }
         std.debug.assert(count <= max_chance_branches);
+        self.stats.chance_nodes += 1;
+        self.stats.branches += count;
         // the mass cut drops the smallest branches first, the fixed cut its usual depth > 1 way
         var dropped: [max_chance_branches]bool = @splat(false);
         _ = massCutMask(branches[0..count], self.mass_cutoff, &dropped);
@@ -1185,8 +1524,10 @@ const Search = struct {
         // the cut path below, so the kept ones renormalize over their own mass exactly as a cut node
         // does and the value keeps the scale of a full average. Not combined with the recovery:
         // that row evaluates every branch one layer shallower, which sampling would silently undo.
-        if (self.sample > 0 and depth >= self.sample_min_depth and !self.recover_cut_branches) {
-            sampleMask(branches[0..count], self.sample, self.sample_seed, ValueCache.keyOf(state.board), depth, &dropped);
+        if (self.stratified_cells > 0) {
+            stratifiedMask(branches[0..count], self.stratified_cells, self.sample_seed, ValueCache.keyOfPolicy(state.board), depth, &dropped);
+        } else if (self.sample > 0 and depth >= self.sample_min_depth and !self.recover_cut_branches) {
+            sampleMask(branches[0..count], self.sample, self.sample_seed, ValueCache.keyOfPolicy(state.board), depth, &dropped);
         }
         // : if the fixed cutoff removes any branch, evaluate every spawn from its real child
         // board. Kept branches retain this depth; cut branches lose one own-move/reward layer. Their
@@ -1200,6 +1541,9 @@ const Search = struct {
                 }
             }
         }
+        // The branches differ from this afterstate by one spawned cell, so one set of slides serves
+        // all of them: each child is these slides with the line holding the spawn re-merged.
+        const all = state.slideAll();
         if (has_cut_branch) {
             var values: [max_chance_branches]f64 = undefined;
             var probabilities: [max_chance_branches]f64 = undefined;
@@ -1209,7 +1553,7 @@ const Search = struct {
                 const cut = depth > 1 and branch.p / empties < self.cutoff;
                 var child = state;
                 child.board[branch.r][branch.c] = branch.tile;
-                const result = self.valueResult(child, spawnBranchDepth(depth, cut, true), branch.p);
+                const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), branch.p);
                 values[evaluated] = result.value;
                 probabilities[evaluated] = spawnProbability(branch.tile) / empties;
                 evaluated += 1;
@@ -1228,7 +1572,7 @@ const Search = struct {
             if (dropped[i] or (depth > 1 and branch.p / empties < self.cutoff)) continue;
             var child = state;
             child.board[branch.r][branch.c] = branch.tile;
-            const result = self.valueResult(child, depth, branch.p);
+            const result = self.valueResultPatched(child, &all, branch, depth, branch.p);
             total += branch.p * result.value;
             mass += branch.p;
             kept_values[kept] = result.value;
@@ -1264,13 +1608,13 @@ const RootBest = struct {
 
 fn rootMoveScore(search: *Search, state: GameState, dir: Direction) ?f64 {
     var next = state;
-    const moved = next.slide(dir);
+    const moved = next.slideTrusted(dir);
     if (!moved.changed) return null;
     const continuation = search.chanceResult(next, search.ply, 1);
     const reward = if (search.omit_leaf_reward and continuation.direct_leaf)
         0
     else
-        @as(f64, @floatFromInt(moved.score_delta)) / reward_scale;
+        rewardOf(moved.score_delta, state.board, next.board);
     return reward + continuation.value;
 }
 
@@ -1324,8 +1668,153 @@ pub const Rerank = struct {
 /// `Rerank.score` of a move: the foreign evaluator on the afterstate the move leads to.
 fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
     var next = state;
-    _ = next.slide(d);
+    _ = next.slideTrusted(d);
     return r.score(next.board);
+}
+
+/// One thread per root move (#389/#92). The four root moves are independent and each keeps the full
+/// per-branch budget, so the move the search picks is bit-identical to `rootMove`'s serial loop: only
+/// the wall clock of a move changes. The workers are persistent -- a spawn per move costs 100 of the
+/// 380 microseconds a move takes -- and each direction owns a value cache, so a warm table survives
+/// across moves even though the threads no longer start per move.
+/// Single-threaded targets (the browser build) and the tests keep `1` and run the serial loop.
+pub const root_threads: usize = if (@import("builtin").single_threaded or @import("builtin").is_test) 1 else 4;
+
+/// Set false by a caller that already runs one search per core (a batch of games), so the root pool
+/// does not put four threads on every game. The tests keep it off for the same reason they want
+/// deterministic single-threaded timing.
+pub var root_pool_enabled: bool = !@import("builtin").is_test;
+
+/// Whether `deepMove` may split a move over the pool.
+fn rootPoolWanted() bool {
+    if (comptime root_threads == 1) return false;
+    return root_pool_enabled;
+}
+
+/// One root move on its own worker: same depth, same budget, own cache, own stats.
+const RootRun = struct {
+    state: GameState,
+    vfn: Value,
+    nodes: ?*NodeCache,
+    depth: Depth,
+    sym_leaf: bool,
+    risk_weight: f64,
+    dir: Direction,
+    score: ?f64 = null,
+    out_of_budget: bool = false,
+    stats: Stats = .{},
+
+    fn run(self: *RootRun) void {
+        const index: usize = switch (self.dir) {
+            .up => 0,
+            .left => 1,
+            .down => 2,
+            .right => 3,
+        };
+        var search = newSearch(self.vfn, &root_caches[index], self.nodes, self.depth, self.sym_leaf, self.risk_weight);
+        self.score = rootMoveScore(&search, self.state, self.dir);
+        self.out_of_budget = search.out_of_budget;
+        self.stats = search.stats;
+    }
+};
+
+/// Per-direction value caches for the parallel root (touched only when `root_threads > 1`).
+var root_caches: [4]ValueCache = @splat(.{});
+
+/// Three persistent workers plus the caller as the fourth: the caller always takes direction 0, so a
+/// batch costs one atomic bump instead of three thread spawns and joins. This std has neither a
+/// blocking mutex usable without an `Io` nor a futex, so the handshake is two atomics and yields;
+/// the workers spin only while a move is in flight, and the caller joins at the end of it.
+const RootPool = struct {
+    batch: *[4]RootRun = undefined,
+    generation: std.atomic.Value(u64) = .init(0),
+    pending: std.atomic.Value(usize) = .init(0),
+    broken: bool = false,
+
+    fn worker(self: *RootPool, index: usize) void {
+        var seen: u64 = 0;
+        while (true) {
+            while (self.generation.load(.acquire) == seen) std.Thread.yield() catch {};
+            seen = self.generation.load(.acquire);
+            self.batch[1 + index].run();
+            _ = self.pending.fetchSub(1, .acq_rel);
+        }
+    }
+
+    /// Runs branches 1..3 on the workers while the caller runs branch 0, then waits for all four.
+    fn dispatch(self: *RootPool, batch: *[4]RootRun) void {
+        self.batch = batch;
+        self.pending.store(3, .release);
+        _ = self.generation.fetchAdd(1, .release);
+        batch[0].run();
+        while (self.pending.load(.acquire) != 0) std.Thread.yield() catch {};
+    }
+};
+
+var root_pool: RootPool = .{};
+var root_pool_ready: bool = false;
+
+/// Starts the workers on first use (from the calling thread, before a batch). A spawn failure marks
+/// the pool broken, and `rootMoveParallel` then runs every branch on the caller: slower, never wrong.
+fn ensureRootPool() *RootPool {
+    if (!root_pool_ready) {
+        root_pool_ready = true;
+        for (0..3) |index| {
+            _ = std.Thread.spawn(.{}, RootPool.worker, .{ &root_pool, index }) catch {
+                root_pool.broken = true;
+                return &root_pool;
+            };
+        }
+    }
+    return &root_pool;
+}
+
+/// `rootMove` with the four branches split over the pool. The selection below is the serial loop's,
+/// in the same direction order and with the same early stop, so ties and budget exhaustion resolve
+/// exactly as they do on one thread.
+fn rootMoveParallel(state: GameState, vfn: Value, nodes: ?*NodeCache, depth: Depth, sym_leaf: bool, rerank: ?Rerank, risk_weight: f64, stats: *Stats) RootBest {
+    var runs: [4]RootRun = undefined;
+    inline for (dir_order, 0..) |d, k| {
+        runs[k] = .{ .state = state, .vfn = vfn, .nodes = nodes, .depth = depth, .sym_leaf = sym_leaf, .risk_weight = risk_weight, .dir = d };
+    }
+    const pool = ensureRootPool();
+    if (pool.broken) {
+        for (runs[0..]) |*run| run.run();
+    } else {
+        pool.dispatch(&runs);
+    }
+
+    var total: Stats = .{};
+    var best: RootBest = .{};
+    var second: RootBest = .{};
+    for (runs[0..]) |*run| {
+        total.leaves += run.stats.leaves;
+        total.hits += run.stats.hits;
+        total.node_probes += run.stats.node_probes;
+        total.node_hits += run.stats.node_hits;
+        total.chance_nodes += run.stats.chance_nodes;
+        total.branches += run.stats.branches;
+        total.value_nodes += run.stats.value_nodes;
+        const v = run.score orelse continue;
+        if (best.dir == null or v > best.value) {
+            second = best;
+            best = .{ .dir = run.dir, .value = v };
+        } else if (second.dir == null or v > second.value) {
+            second = .{ .dir = run.dir, .value = v };
+        }
+        if (run.out_of_budget) break;
+    }
+    stats.* = total;
+    best.second_dir = second.dir;
+    best.second_value = second.value;
+    if (rerank) |r| {
+        if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
+            const best_other = rerankScore(r, state, best.dir.?);
+            const second_other = rerankScore(r, state, second.dir.?);
+            if (second.value + r.weight * second_other > best.value + r.weight * best_other) return second;
+        }
+    }
+    return best;
 }
 
 /// `depth.ply` own moves deep: my move -> spawn -> ... -> afterstate value + score_delta/reward_scale.
@@ -1333,6 +1822,13 @@ fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
 /// `ply` 4 is `deep4` or `phase_h4`, the former everywhere at that cut and the latter
 /// only where the board is nearly full.
 fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, sym_leaf: bool, rerank: ?Rerank, risk_weight: f64) ?Direction {
+    // The per-direction root caches are keyed on board, depth and sym_leaf only, so a risk-weighted
+    // search (a different value for the same key) keeps the shared cache and the serial loop. A
+    // caller that already runs one search per core (a batch of games) turns the root pool off with
+    // `GAME2048_ROOT_THREADS=1`, otherwise four threads per game oversubscribe the box.
+    if (comptime root_threads > 1) {
+        if (risk_weight == 0 and rootPoolWanted()) return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+    }
     var search = newSearch(vfn, cache, nodes, depth, sym_leaf, risk_weight);
     defer stats.* = search.stats;
     return rootMove(&search, state, dir_order, rerank).dir;
@@ -1345,8 +1841,9 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .vfn = vfn,
         .cache = cache,
         .nodes = nodes,
-        .cutoff = depth.cutoff,
-        .mass_cutoff = depth.mass_cutoff,
+        // A probability cut would drop the 4-tile stratum and bias the intended estimator.
+        .cutoff = if (depth.stratified_cells > 0) 0 else depth.cutoff,
+        .mass_cutoff = if (depth.stratified_cells > 0) 0 else depth.mass_cutoff,
         .ply = depth.ply,
         .omit_leaf_reward = depth.omit_leaf_reward,
         .recover_cut_branches = depth.recover_cut_branches,
@@ -1354,8 +1851,11 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .sample = depth.sample,
         .sample_seed = depth.sample_seed,
         .sample_min_depth = depth.sample_min_depth,
+        .stratified_cells = depth.stratified_cells,
         // a phase row may carry its own weight; the caller's option is the one every other row uses
         .risk_weight = if (depth.risk_weight != 0) depth.risk_weight else risk_weight,
+        .corner_weight = depth.corner_weight,
+        .tail_weight = depth.tail_weight,
     };
 }
 
@@ -1393,7 +1893,7 @@ fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, n
     var best_ply: u8 = 0;
     var ply: u8 = @max(start.ply, 2);
     while (ply <= max_id_ply) : (ply += 1) {
-        var search = newSearch(vfn, cache, nodes, .{ .ply = ply, .cutoff = start.cutoff, .mass_cutoff = start.mass_cutoff, .omit_leaf_reward = start.omit_leaf_reward, .recover_cut_branches = start.recover_cut_branches, .sample = start.sample, .sample_seed = start.sample_seed, .sample_min_depth = start.sample_min_depth }, sym_leaf, risk_weight);
+        var search = newSearch(vfn, cache, nodes, .{ .ply = ply, .cutoff = start.cutoff, .mass_cutoff = start.mass_cutoff, .omit_leaf_reward = start.omit_leaf_reward, .recover_cut_branches = start.recover_cut_branches, .sample = start.sample, .sample_seed = start.sample_seed, .sample_min_depth = start.sample_min_depth, .stratified_cells = start.stratified_cells }, sym_leaf, risk_weight);
         // what this iteration may still spend: the budget minus every iteration before it
         search.nodes_left = budget -| @as(usize, @intCast(spent));
         const root = rootMove(&search, state, order, rerank);
@@ -1438,7 +1938,7 @@ fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, n
 fn firstLegalMove(state: GameState) ?Direction {
     for (dir_order) |d| {
         var next = state;
-        if (next.slide(d).changed) return d;
+        if (next.slideTrusted(d).changed) return d;
     }
     return null;
 }
@@ -1489,12 +1989,12 @@ fn pickTeacherValue(vfn: Value, state: GameState, mode: Mode, cache: *ValueCache
     var best_value: f64 = -std.math.inf(f64);
     for ([_]Direction{ .up, .left, .down, .right }) |d| {
         var next = state;
-        const moved = next.slide(d);
+        const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
         const pick: Pick = .{
             .dir = d,
             .after = next.board,
-            .reward = @as(f64, @floatFromInt(moved.score_delta)) / reward_scale,
+            .reward = rewardOf(moved.score_delta, state.board, next.board),
             .value = search.chance(next, depth.ply, 1),
         };
         const value = pick.reward + pick.value;
@@ -1545,13 +2045,45 @@ pub const Mode = enum {
     /// the branching factor collapses, so the extra ply is cheap there and it is the ply that decides
     /// 4096 -> 8192.
     phase_h4,
+    /// `phase_h4` plus one more ply in the same zone: 5-ply once 2 or fewer empty cells are left, so
+    /// the search sees the move after the spawn that follows the one it is judging (#137).
+    phase_h5,
+    /// `phase_h4` with no spawn cut in that zone: 4-ply at full width once 2 or fewer empty cells are
+    /// left. The tree is small there, so the cut may be dropping the 4-tile branch that ends the game
+    /// rather than the leaves it was meant to save (#137).
+    phase_h4f,
+    /// `phase_h4` with a tighter endgame cut (3e-3 instead of 1e-2), i.e. pruning less than `phase_h4`
+    /// and more than `phase_h4f`: the same probe in the other direction (#137).
+    phase_h4c3,
+    /// `phase_h4` with a looser endgame cut (3e-2), i.e. pruning more than `phase_h4` (#137).
+    phase_h4c30,
+    /// `phase_h4` starting one step earlier: 4-ply once 3 or fewer empty cells are left, so the ply
+    /// that plans the final packing also covers the position where the board first becomes tight
+    /// (#142).
+    phase_h4w,
+    /// `phase_h4` plus a fifth ply only where the game actually ends: 5-ply once 1 or fewer empty
+    /// cells are left (#144). The h5 screen (+4.3k over h4 at 5.3x the leaves) spends most of that
+    /// cost on the 2-empty band, where h4's own ply already decides the move.
+    phase_h5n,
+    /// `phase_h5n` with the fifth ply only on a full board: 4-ply at 1 and 2 empties, 5-ply at 0
+    /// (#144). The 1-empty band is where `h5n` spends most of its extra leaves, so this asks whether
+    /// the last ply is worth anything away from the position that literally ends the game.
+    phase_h5z,
+    /// `phase_h4` that also covers the 3-4 empty band while two or more tiles of 1024 are on the
+    /// board: the tail's decisions are worth a ply before the board is nearly full, but only while a
+    /// ladder of big tiles makes one bad slide fatal (#381).
+    phase_h4b,
 };
 
 /// One row of a phase schedule: a board with at least `min_empty` empty cells searches `ply`
 /// own moves deep, dropping spawn branches under path probability `cutoff` (`full_width_cutoff` keeps
 /// every branch) and dropping the lowest-probability branches up to `mass_cutoff` of a chance node's
 /// mass.
-pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1 };
+///
+/// `big_min` asks for a ladder: the row applies only when the board holds at least that many tiles of
+/// 1024 or more, so a schedule can raise the ply on a tight board that still has big tiles on it
+/// while leaving the same empty-cell count alone earlier in the game (#381).
+pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0 };
 
 /// A row cutoff that keeps every spawn branch: no branch probability ever reaches 1.
 const full_width_cutoff: f64 = 1;
@@ -1598,6 +2130,42 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
     };
+    const phase_h5 = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
+    };
+    const phase_h4f = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = full_width_cutoff },
+    };
+    const phase_h4c3 = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 3e-3 },
+    };
+    const phase_h5z = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 1, .ply = 4, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
+    };
+    const phase_h4b = [_]Phase{
+        .{ .min_empty = 5, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 3, .ply = 4, .cutoff = deep3_cutoff, .big_min = 2 },
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
+    const phase_h5n = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 2, .ply = 4, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
+    };
+    const phase_h4w = [_]Phase{
+        .{ .min_empty = 4, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
+    const phase_h4c30 = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2 },
+    };
 };
 
 /// Rows `mode` searches with, in the order they are matched; empty for the 1-ply modes.
@@ -1613,6 +2181,14 @@ fn schedule(mode: Mode) []const Phase {
         .phase_h2 => &phase_schedules.phase_h2,
         .phase_h3 => &phase_schedules.phase_h3,
         .phase_h4 => &phase_schedules.phase_h4,
+        .phase_h5 => &phase_schedules.phase_h5,
+        .phase_h4f => &phase_schedules.phase_h4f,
+        .phase_h4c3 => &phase_schedules.phase_h4c3,
+        .phase_h4c30 => &phase_schedules.phase_h4c30,
+        .phase_h4w => &phase_schedules.phase_h4w,
+        .phase_h5n => &phase_schedules.phase_h5n,
+        .phase_h5z => &phase_schedules.phase_h5z,
+        .phase_h4b => &phase_schedules.phase_h4b,
     };
 }
 
@@ -1633,8 +2209,10 @@ fn phaseDepth(mode: Mode, board: Board) Depth {
     const rows = schedule(mode);
     std.debug.assert(rows.len != 0);
     const empties = countEmpty(board);
+    var big: ?u8 = null;
     for (rows) |row| {
-        if (empties >= row.min_empty) return .{
+        if (row.big_min != 0 and big == null) big = bigTiles(board);
+        if (empties >= row.min_empty and (row.big_min == 0 or big.? >= row.big_min)) return .{
             .ply = row.ply,
             .cutoff = searchCutoff(row.cutoff),
             .mass_cutoff = searchMassCutoff(row.mass_cutoff),
@@ -1660,7 +2238,9 @@ pub fn scoreRootMove(net: *const Net, state: GameState, mode: Mode, dir: Directi
 
 /// `scoreRootMove` for any `Value`, so the f32 build scores root branches with the f32 net (#348).
 pub fn scoreRootMoveValue(vfn: Value, state: GameState, mode: Mode, dir: Direction, cache: *ValueCache) ?f64 {
-    if (mode != .deep and mode != .deep3) return null;
+    // Every scheduled mode has a fixed horizon for the board in front of it, so its root branches
+    // are comparable one at a time. The 1-ply modes have no schedule and no root score (#135).
+    if (schedule(mode).len == 0) return null;
     const depth = searchDepth(mode, state.board, false);
     const nodes: ?*NodeCache = if (depth.ply >= 3) blk: {
         const table = sharedNodeCache();
@@ -1710,9 +2290,12 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         else => {
             depth = searchDepth(mode, state.board, opts.omit_leaf_reward);
             if (opts.cutoff) |cutoff| depth.cutoff = cutoff;
+            if (opts.corner_weight != 0) depth.corner_weight = opts.corner_weight;
+            if (opts.tail_weight != 0) depth.tail_weight = opts.tail_weight;
             if (opts.sample) |sample| depth.sample = sample;
             depth.sample_seed = opts.sample_seed;
             depth.sample_min_depth = opts.sample_min_depth;
+            depth.stratified_cells = opts.stratified_cells;
             searching = true;
         },
     }
@@ -1729,7 +2312,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4 => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -1738,7 +2321,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4 => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
     };
 }
 
@@ -1752,6 +2335,10 @@ pub const PlayResult = struct {
     /// `Options.node_tt = false`).
     node_probes: u64 = 0,
     node_hits: u64 = 0,
+    /// Interior value and chance nodes expanded, and the spawn branches they enumerated.
+    value_nodes: u64 = 0,
+    chance_nodes: u64 = 0,
+    branches: u64 = 0,
     /// The board the game ended on (the tape replay test compares it). Zero for callers that
     /// build a `PlayResult` without playing (the expectimax row of `nn_main`).
     board: Board = std.mem.zeroes(Board),
@@ -1801,12 +2388,15 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
         stats.hits += move_stats.hits;
+        stats.value_nodes += move_stats.value_nodes;
+        stats.chance_nodes += move_stats.chance_nodes;
+        stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
         _ = state.move(dir, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// One spawn of a game: a board-independent random pick and which of the two values the tile had.
@@ -1966,13 +2556,16 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
         stats.hits += move_stats.hits;
+        stats.value_nodes += move_stats.value_nodes;
+        stats.chance_nodes += move_stats.chance_nodes;
+        stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
-        const result = state.slide(dir);
+        const result = state.slideTrusted(dir);
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// Paired comparison of two policies on the same spawn tape: `diffs[i]` is `score_b - score_a`
@@ -2072,6 +2665,16 @@ pub const Diag = struct {
 
 /// Thin alias so the existing `nn.countEmpty` callers (training diagnostics, replay buckets) keep
 /// compiling; the scan itself is the core board predicate.
+/// Tiles of 1024 or more on the board: one row of the ladder that `phase_h4b` wants to see before it
+/// spends an extra ply on a tight board (#381).
+pub fn bigTiles(board: Board) u8 {
+    var n: u8 = 0;
+    for (board) |row| for (row) |v| {
+        if (v >= 1024) n += 1;
+    };
+    return n;
+}
+
 pub fn countEmpty(board: Board) usize {
     return core.countEmpty(board);
 }
@@ -2252,6 +2855,8 @@ pub const Options = struct {
     sample: ?usize = null,
     /// Seed of that sampler, so the same board and seed sample the same spawns.
     sample_seed: u64 = default_sample_seed,
+    /// Number of uniformly sampled empty cells, with both spawn tiles (0 disables stratification).
+    stratified_cells: usize = 0,
     /// Shallowest chance node to sample (`1` = every spawn layer). At `2` the spawn layer above the
     /// leaves keeps every branch, which keeps the last move's death risk exact.
     sample_min_depth: u8 = 1,
@@ -2274,6 +2879,12 @@ pub const Options = struct {
     /// `0` (the default) is the plain expectation, bit for bit as before; `1` is the CVaR alone. A
     /// phase row with a nonzero `Phase.risk_weight` overrides it for that row.
     risk_weight: f64 = 0,
+    /// Score value subtracted from every leaf whose highest tile is not in a corner (#379). `0` (the
+    /// default) leaves the search bit for bit as before.
+    corner_weight: f64 = 0,
+    /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
+    /// are equal or one double of the other (#152). `0` leaves the search bit for bit as before.
+    tail_weight: f64 = 0,
     /// Candidate `dist`: teacher pairs from `computeTeachers`. Every self-play step also takes one
     /// regression step on a uniformly drawn pair, so 1/2 of the updates are distillation.
     distill: ?*Teachers = null,
@@ -2678,7 +3289,7 @@ fn gradOf(net: *const Net, cache: *const Cache) Net {
     var g = std.mem.zeroes(Net);
     var da1: [h1_size]f64 = @splat(0);
     for (0..h2_size) |j| {
-        const dz2: f64 = if (cache.z2[j] > 0) net.w3[j] else 0;
+        const dz2: f64 = actGrad(cache.z2[j], net.w3[j]);
         g.w3[j] = cache.a2[j];
         g.b2[j] = dz2;
         for (0..h1_size) |i| {
@@ -2688,7 +3299,7 @@ fn gradOf(net: *const Net, cache: *const Cache) Net {
     }
     g.b3 = 1;
     for (0..h1_size) |i| {
-        const dz1 = if (cache.z1[i] > 0) da1[i] else 0;
+        const dz1 = actGrad(cache.z1[i], da1[i]);
         g.b1[i] = dz1;
         for (cache.rows) |row| g.w1[row][i] += dz1;
     }
@@ -3800,7 +4411,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
         }
     }
     var a1: [h1_size]f32 = undefined;
-    for (0..h1_size) |i| a1[i] = @max(z1[i], 0);
+    for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
     var out: f32 = net.b3;
     for (0..h2_size) |j| {
@@ -3810,7 +4421,146 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
         } else {
             for (0..h1_size) |i| z += net.w2[j][i] * a1[i];
         }
-        out += net.w3[j] * @max(z, 0);
+        out += net.w3[j] * act32(z);
+    }
+    return out;
+}
+
+/// The f32 twin of `dotLeaf`: four independent f32x4 accumulators, merged at the end. One
+/// accumulator serializes 128 FMAs into one chain, which costs far more than the arithmetic.
+fn dotLeafF32(a: []const f32, b: []const f32) f32 {
+    const V = @Vector(4, f32);
+    var acc0: V = @splat(0);
+    var acc1: V = @splat(0);
+    var acc2: V = @splat(0);
+    var acc3: V = @splat(0);
+    var acc4: V = @splat(0);
+    var acc5: V = @splat(0);
+    var acc6: V = @splat(0);
+    var acc7: V = @splat(0);
+    // `h1_size` is a comptime 128, so the row is one fully unrolled pass of 32 lanes: no loop
+    // bound to test, no induction variable, and eight independent accumulator chains.
+    comptime std.debug.assert(h1_size % 32 == 0);
+    inline for (0..h1_size / 32) |chunk| {
+        const base = chunk * 32;
+        acc0 += @as(V, a[base..][0..4].*) * @as(V, b[base..][0..4].*);
+        acc1 += @as(V, a[base + 4 ..][0..4].*) * @as(V, b[base + 4 ..][0..4].*);
+        acc2 += @as(V, a[base + 8 ..][0..4].*) * @as(V, b[base + 8 ..][0..4].*);
+        acc3 += @as(V, a[base + 12 ..][0..4].*) * @as(V, b[base + 12 ..][0..4].*);
+        acc4 += @as(V, a[base + 16 ..][0..4].*) * @as(V, b[base + 16 ..][0..4].*);
+        acc5 += @as(V, a[base + 20 ..][0..4].*) * @as(V, b[base + 20 ..][0..4].*);
+        acc6 += @as(V, a[base + 24 ..][0..4].*) * @as(V, b[base + 24 ..][0..4].*);
+        acc7 += @as(V, a[base + 28 ..][0..4].*) * @as(V, b[base + 28 ..][0..4].*);
+    }
+    var i: usize = h1_size;
+    var acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
+    while (i + 4 <= a.len) : (i += 4) {
+        acc += @as(V, a[i..][0..4].*) * @as(V, b[i..][0..4].*);
+    }
+    var sum: f32 = @reduce(.Add, acc);
+    while (i < a.len) : (i += 1) sum += a[i] * b[i];
+    return sum;
+}
+
+/// The f32 leaf's second layer: four outputs at a time, so one loaded `a1` chunk feeds four dot
+/// products instead of one. Two accumulators per output keep every chain short; the measured
+/// win comes from halving the loads, the multiply count is unchanged.
+fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
+    @setFloatMode(.optimized);
+    const V = @Vector(4, f32);
+    comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 4 == 0);
+    var out: f32 = net.b3;
+    inline for (0..h2_size / 4) |group| {
+        const j = group * 4;
+        var acc_a: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
+        var acc_b: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
+        var i: usize = 0;
+        while (i + 8 <= h1_size) : (i += 8) {
+            const a_first = @as(V, a1[i..][0..4].*);
+            const a_second = @as(V, a1[i + 4 ..][0..4].*);
+            inline for (0..4) |k| {
+                acc_a[k] = @mulAdd(V, a_first, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
+                acc_b[k] = @mulAdd(V, a_second, @as(V, net.w2[j + k][i + 4 ..][0..4].*), acc_b[k]);
+            }
+        }
+        while (i + 4 <= h1_size) : (i += 4) {
+            const a_next = @as(V, a1[i..][0..4].*);
+            inline for (0..4) |k| {
+                acc_a[k] = @mulAdd(V, a_next, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
+            }
+        }
+        inline for (0..4) |k| {
+            out += net.w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
+        }
+    }
+    return out;
+}
+
+/// The f32 leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator,
+/// exactly the shape of `layer1Leaf`.
+fn layer1LeafF32(net: *const Net32, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f32) void {
+    layer1LeafF32Into(net, rows, z1, false);
+}
+
+/// `layer1LeafF32` with the activation folded into the store (`relu`): the leaf then writes `a1`
+/// straight from the accumulators instead of writing `z1` and reading it back for the ReLU, which
+/// is one pass over the 128 hidden values inside the hottest loop in the program. Off when the net
+/// takes global features, because those are added to `z1` before the activation.
+fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize, out: *[h1_size]f32, comptime relu: bool) void {
+    @setFloatMode(.optimized);
+    const V = @Vector(4, f32);
+    const rows_per_lane = core.BoardCellCount / 4;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        inline for (0..rows_per_lane) |k| {
+            inline for (0..4) |lane| {
+                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..4].*);
+            }
+        }
+        const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        out[c..][0..4].* = if (comptime relu) @max(z, @as(V, @splat(0))) else z;
+    }
+}
+
+/// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
+/// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
+pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
+    return forwardLeafF32Impl(net, board, cache, true);
+}
+
+/// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
+/// one output per `dotLeafF32` call. Only the microbenchmark asks for the second shape: it times
+/// both in one process, so the two layouts are compared under the same clock.
+pub fn forwardLeafF32Rows(net: *const Net32, board: Board, cache: *Cache) f64 {
+    return forwardLeafF32Impl(net, board, cache, false);
+}
+
+fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime batched: bool) f64 {
+    for (0..core.BoardCellCount) |cell| {
+        const value = board[cell / core.BoardSize][cell % core.BoardSize];
+        cache.rows[cell] = cell * levels + levelOf(value);
+    }
+    var a1: [h1_size]f32 = undefined;
+    if (comptime feature_count == 0) {
+        layer1LeafF32Into(net, &cache.rows, &a1, true);
+    } else {
+        var z1: [h1_size]f32 = undefined;
+        layer1LeafF32(net, &cache.rows, &z1);
+        cache.feat = features(board);
+        for (cache.feat, 0..) |f, k| {
+            if (f == 0) continue;
+            const fk: f32 = @floatCast(f);
+            for (0..h1_size) |i| z1[i] += net.wf[k][i] * fk;
+        }
+        for (0..h1_size) |i| a1[i] = act32(z1[i]);
+    }
+
+    if (comptime batched) return layer2LeafF32(net, &a1);
+    var out: f32 = net.b3;
+    for (0..h2_size) |j| {
+        const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
+        out += net.w3[j] * act32(z);
     }
     return out;
 }
@@ -3881,6 +4631,13 @@ test "parallel nn games match the serial loop over 8 seeds" {
     for (out, 0..) |res, i| try std.testing.expectEqual(playSeed(&net, i), res);
 }
 
+/// Scalar and vector values agree to rounding, not bit-for-bit: the second layer's dot keeps four
+/// independent lane sums and adds them at the end for the ~3.8x faster leaf. Values are unit-scale,
+/// so 1e-9 is far above the reassociation error (~1e-16) and far below a policy-relevant change.
+fn expectClose(expected: f64, actual: f64) !void {
+    try std.testing.expectApproxEqAbs(expected, actual, 1e-9);
+}
+
 test "SIMD input accumulation preserves scalar order and handles odd lengths (#317)" {
     var scalar = [_]f64{ 1.0, -2.0, 1e-12, 4.0, -5.0 };
     var vector = scalar;
@@ -3909,14 +4666,14 @@ test "SIMD input forward matches scalar activations on varied boards (#317)" {
         };
         var scalar: Cache = .{};
         var vector: Cache = .{};
-        const a = forwardImpl(&net, board, &scalar, false);
-        const b = forwardImpl(&net, board, &vector, true);
-        try std.testing.expectEqual(a, b);
+        const a = forwardImpl(&net, board, &scalar, .scalar, .scalar);
+        const b = forwardImpl(&net, board, &vector, .simd, .simd);
+        try expectClose(a, b);
         try std.testing.expectEqualSlices(usize, &scalar.rows, &vector.rows);
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
         try std.testing.expectEqualSlices(f64, &scalar.a1, &vector.a1);
-        try std.testing.expectEqualSlices(f64, &scalar.z2, &vector.z2);
-        try std.testing.expectEqualSlices(f64, &scalar.a2, &vector.a2);
+        for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);
+        for (scalar.a2, vector.a2) |x, y| try expectClose(x, y);
     }
 }
 
@@ -3932,9 +4689,10 @@ test "SIMD input forward matches scalar with shipped weights (#317)" {
         };
         var scalar: Cache = .{};
         var vector: Cache = .{};
-        try std.testing.expectEqual(forwardImpl(&net, board, &scalar, false), forwardImpl(&net, board, &vector, true));
+        try expectClose(forwardImpl(&net, board, &scalar, .scalar, .scalar), forwardImpl(&net, board, &vector, .simd, .simd));
+        // the first layer is lane-independent and stays bit-identical; only the dot reassociates
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
-        try std.testing.expectEqualSlices(f64, &scalar.z2, &vector.z2);
+        for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);
     }
 }
 
@@ -4206,7 +4964,7 @@ test "independent root scores match the serial search including illegal moves (#
     };
     for (boards) |board| {
         const state = GameState{ .board = board };
-        for ([_]Mode{ .deep, .deep3 }) |mode| {
+        for ([_]Mode{ .deep, .deep3, .phase_h4 }) |mode| {
             var cache: ValueCache = .{};
             const depth = searchDepth(mode, board, false);
             var search = newSearch(.{ .single = &net }, &cache, null, depth, false, 0);
@@ -4275,7 +5033,7 @@ test "node cache collision is a miss, never another board's value (#263)" {
 test "node cache slot is 48 bytes and the table size follows the capacity (#263)" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(NodeCache.Entry));
     try std.testing.expectEqual(@as(usize, NodeCache.capacity) * 48, @sizeOf(NodeCache));
-    const expected = if (builtin.target.cpu.arch.isWasm()) 512 else 4096;
+    const expected = if (builtin.target.cpu.arch.isWasm()) 512 else 16384;
     try std.testing.expectEqual(@as(usize, expected), NodeCache.capacity);
 }
 
@@ -4521,7 +5279,7 @@ test "mass cutoff is off at 0 and full width at 1 (#182)" {
     const net = Net.init(prng.random());
     const vfn: Value = .{ .single = &net };
     // (a) the phase rows carry no mass cut, so `.deep` / `.deep3` search what they searched before
-    for ([_]Mode{ .deep, .deep3, .deep4, .deep3_recover, .phase_h1, .phase_h2, .phase_h3, .phase_h4 }) |mode| {
+    for ([_]Mode{ .deep, .deep3, .deep4, .deep3_recover, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30 }) |mode| {
         try std.testing.expectEqual(@as(f64, 0), phaseDepth(mode, mid_board.board).mass_cutoff);
     }
     var plain_cache: ValueCache = .{};
@@ -4587,14 +5345,14 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3 };
+const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);
     const net = Net.init(prng.random());
     const vfn: Value = .{ .single = &net };
     // every existing phase row carries no risk weight, so the phase table is unchanged
-    for ([_]Mode{ .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4 }) |mode| {
+    for ([_]Mode{ .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30 }) |mode| {
         try std.testing.expectEqual(@as(f64, 0), phaseDepth(mode, mid_board.board).risk_weight);
     }
     var plain_cache: ValueCache = .{};
@@ -4774,6 +5532,32 @@ test "phase h4 depth 4 only in the last two empty cells (#171)" {
     try std.testing.expect(h4_stats.leaves > deep3_stats.leaves);
 }
 
+test "phase_h4b buys the extra ply only on a tight board with a ladder (#381)" {
+    if (!width.slow_tests) return error.SkipZigTest;
+    // A roomy board keeps `phase_h4`'s schedule whatever the ladder is.
+    for (5..17) |empties| {
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4b, boardWithEmpties(empties)).ply);
+    }
+    // 3-4 empty cells: one more ply only once two tiles of 1024 or more are on the board, and the
+    // ladder alone decides it — `phase_h4` stays at 3-ply on the same board.
+    for ([_]usize{ 3, 4 }) |empties| {
+        const small = boardWithEmpties(empties);
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4b, small).ply);
+        var one = small;
+        one[3][3] = 1024;
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4b, one).ply);
+        var two = small;
+        two[3][3] = 1024;
+        two[3][2] = 2048;
+        try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_h4b, two).ply);
+        try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4, two).ply);
+    }
+    // The last two empty cells are `phase_h4`'s own zone, ladder or not.
+    for (0..3) |empties| {
+        try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_h4b, boardWithEmpties(empties)).ply);
+    }
+}
+
 test "deep4 searches one row at 4-ply and the deep3 cutoff (#267)" {
     if (!width.slow_tests) return error.SkipZigTest;
     // every empty-cell count uses the same row: the extra ply is the only difference from `deep3`
@@ -4803,7 +5587,7 @@ test "spawn sampler is deterministic, bounded and full-width safe (#320)" {
         branches[count] = .{ .r = r, .c = c, .tile = spawn.value, .p = spawn.p };
         count += 1;
     };
-    const hash = ValueCache.keyOf(mid_board.board);
+    const hash = ValueCache.keyOfPolicy(mid_board.board);
 
     // `keep` at the branch count, and above it, is the full-width search
     for ([_]usize{ count, count + 1, count + 10 }) |keep| {
@@ -4951,7 +5735,7 @@ test "value cache keeps one entry per board and search depth (#157)" {
     var cache: ValueCache = .{};
     var stats: Stats = .{};
     var scratch: Cache = .{};
-    const plain = forward(&net, sample_board, &scratch);
+    const plain = forwardLeaf(&net, sample_board, &scratch);
     // the leaf itself is depth-free, so both depths give the same number ...
     try std.testing.expectEqual(plain, cache.getValueAtDepth(vfn, sample_board, ply2, &stats));
     try std.testing.expectEqual(plain, cache.getValueAtDepth(vfn, sample_board, ply3, &stats));
@@ -5036,6 +5820,21 @@ test "search leaf reward can be omitted without changing intermediate or termina
 
     // At depth 1, the move's afterstate is the leaf: retain the old r + V(A), or use only V(A).
     try std.testing.expectApproxEqAbs(4 / reward_scale, plain.value(full, 1, 1), 1e-12);
+    // #148: the shaped reward is the score delta plus the potential step, and the potential is the
+    // empty-cell fraction, so a merge that frees a cell adds `shaping / cells`.
+    {
+        var before: Board = @splat(@splat(0));
+        before[0][0] = 1;
+        before[0][1] = 1;
+        var after = before;
+        after[0][0] = 2;
+        after[0][1] = 0;
+        // before: 14 empties, afterstate `after`: 15 empties, and the move leads to a spawn, so the
+        // potential step is (15 - 1) / 16 - 14 / 16 = 0: a merge that frees one cell and then spawns
+        // back into it is potential-neutral.
+        try std.testing.expectApproxEqAbs(4 / reward_scale, rewardOf(4, before, after), 1e-12);
+        try std.testing.expectApproxEqAbs(4 / reward_scale, rewardOf(4, before, before), 1e-12);
+    }
     try std.testing.expectApproxEqAbs(@as(f64, 0), omit.value(full, 1, 1), 1e-12);
 
     // The top-level root uses the same convention rather than bypassing `Search.value`'s flag.
@@ -5275,7 +6074,7 @@ test "value cache returns the forward value and counts leaf evaluations" {
     var cache: ValueCache = .{};
     var stats: Stats = .{};
     var scratch: Cache = .{};
-    const plain = forward(&net, sample_board, &scratch);
+    const plain = forwardLeaf(&net, sample_board, &scratch);
     try std.testing.expectEqual(plain, cache.get(&net, sample_board, &stats));
     try std.testing.expectEqual(@as(u64, 1), stats.leaves);
     try std.testing.expectEqual(@as(u64, 0), stats.hits);
@@ -5317,13 +6116,17 @@ test "reused value cache returns the same moves as a fresh cache (#88)" {
 test "value cache slot collision drops the entry, never returns a wrong value (#88)" {
     var prng = std.Random.DefaultPrng.init(8);
     const net = Net.init(prng.random());
-    // deterministic pair of distinct boards (valid power-of-two tiles) sharing one cache slot
-    var boards: [512]Board = undefined;
+    // deterministic pair of distinct boards (valid power-of-two tiles) sharing one cache slot; the
+    // exponents are spread over all sixteen cells so the board pool covers the slot space, which
+    // keeps the test independent of which key function the cache happens to use
+    var boards: [1024]Board = undefined;
     for (&boards, 0..) |*board, i| {
         board.* = @splat(@splat(0));
-        board.*[0][0] = std.math.shl(core.Tile, 1, 1 + i % 15);
-        board.*[0][1] = std.math.shl(core.Tile, 1, 1 + (i / 15) % 15);
-        board.*[3][3] = std.math.shl(core.Tile, 1, 1 + (i / 225) % 15);
+        const bits: u64 = @as(u64, @intCast(i)) *% 0x9e3779b97f4a7c15;
+        for (0..4) |r| for (0..4) |c| {
+            const exponent: u6 = @truncate((bits >> @intCast((r * 4 + c) * 3)) & 0x7);
+            board.*[r][c] = std.math.shl(core.Tile, 1, 1 + exponent);
+        };
     }
     var pair: ?[2]Board = null;
     search: for (0..boards.len) |i| {
@@ -5342,8 +6145,8 @@ test "value cache slot collision drops the entry, never returns a wrong value (#
     var cache: ValueCache = .{};
     var stats: Stats = .{};
     var scratch: Cache = .{};
-    const va = forward(&net, a_board, &scratch);
-    const vb = forward(&net, b_board, &scratch);
+    const va = forwardLeaf(&net, a_board, &scratch);
+    const vb = forwardLeaf(&net, b_board, &scratch);
     try std.testing.expectEqual(va, cache.get(&net, a_board, &stats));
     try std.testing.expectEqual(@as(u64, 1), stats.leaves);
     // the colliding slot must be treated as a miss: a fresh evaluation, never board a's value
@@ -5572,6 +6375,31 @@ test "forwardF32 agrees with forward on every board of a game (#348)" {
                 // differ by rounding only.
                 worst = @max(worst, @abs(forwardF32Impl(&net32, state.board, false) - got));
             }
+            const dir = bestMoveValue(.{ .single = &net }, state, .greedy) orelse break;
+            _ = state.move(dir, rng);
+            boards += 1;
+        }
+    }
+    try std.testing.expect(boards > 100);
+    try std.testing.expect(worst < 1e-3);
+}
+
+test "forwardLeafF32 agrees with forwardF32 on every board of a game" {
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    var prng = std.Random.DefaultPrng.init(9000);
+    const rng = prng.random();
+    var cache: Cache = .{};
+    var worst: f64 = 0;
+    var boards: usize = 0;
+    for (0..2) |_| {
+        var state = core.GameState.gameStart(rng);
+        while (!state.isGameOver()) {
+            const want = forwardF32(&net32, state.board);
+            const got = forwardLeafF32(&net32, state.board, &cache);
+            // The leaf reassociates (four accumulators, chunked first layer), so it matches to
+            // f32 rounding rather than bit-for-bit: 1e-3 stays 1e-4 of a typical value.
+            worst = @max(worst, @abs(got - want));
             const dir = bestMoveValue(.{ .single = &net }, state, .greedy) orelse break;
             _ = state.move(dir, rng);
             boards += 1;
@@ -7013,7 +7841,7 @@ test "sym_leaf=false keeps the single-forward leaf and its own cache entry (#178
     var prng = std.Random.DefaultPrng.init(178);
     const net = Net.init(prng.random());
     var scratch: Cache = .{};
-    const plain = forward(&net, sample_board, &scratch);
+    const plain = forwardLeaf(&net, sample_board, &scratch);
     var cache: ValueCache = .{};
     // the default search is the pre-#178 one: one forward pass, the same value as before
     var search: Search = .{ .vfn = .{ .single = &net }, .cache = &cache, .ply = 2 };
@@ -8354,6 +9182,48 @@ test "expected spawn target equals the sampled target when the tile cannot matte
     var trace = std.mem.zeroes(Net);
     const expected = tdUpdate(&trainable, &cache, p, next, spawned, 0, rng.random(), .{ .expected_spawn = true }, &trace);
     try std.testing.expectApproxEqAbs(@as(f64, 0.004) + next.reward + next.value, expected, 1e-12);
+}
+
+test "stratified spawn samples complete cells and preserves fixed child means (#353)" {
+    var branches: [8]ChanceBranch = undefined;
+    for (0..4) |i| {
+        branches[2 * i] = .{ .r = 0, .c = i, .tile = 2, .p = 0.9 };
+        branches[2 * i + 1] = .{ .r = 0, .c = i, .tile = 4, .p = 0.1 };
+    }
+    var sum: f64 = 0;
+    for (0..4096) |seed| {
+        var mask: [max_chance_branches]bool = @splat(false);
+        stratifiedMask(&branches, 1, @intCast(seed), 123, 2, &mask);
+        var count: usize = 0;
+        for (0..4) |i| {
+            try std.testing.expectEqual(mask[2 * i], mask[2 * i + 1]);
+            if (!mask[2 * i]) {
+                count += 1;
+                const value: f64 = @floatFromInt(i);
+                sum += 0.9 * value + 0.1 * (value + 10);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), count);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), sum / 4096, 0.04);
+    var all: [max_chance_branches]bool = @splat(false);
+    stratifiedMask(&branches, 4, 1, 123, 2, &all);
+    for (all[0..8]) |dropped| try std.testing.expect(!dropped);
+}
+
+test "stratified spawn agrees with full width and is deterministic with a node cache (#353)" {
+    const weights = try parse(@embedFile("nn_weights.bin"));
+    const vfn: Value = .{ .single = &weights };
+    var cache: ValueCache = .{};
+    var plain = newSearch(vfn, &cache, null, .{ .ply = 2 }, false, 0);
+    var all = newSearch(vfn, &cache, null, .{ .ply = 2, .stratified_cells = 16 }, false, 0);
+    try std.testing.expectEqual(plain.chance(mid_board, 1, 1), all.chance(mid_board, 1, 1));
+    var nodes: NodeCache = .{};
+    var first = newSearch(vfn, &cache, &nodes, .{ .ply = 2, .stratified_cells = 1 }, false, 0);
+    const value = first.chance(mid_board, 2, 1);
+    var second = newSearch(vfn, &cache, null, .{ .ply = 2, .stratified_cells = 1 }, false, 0);
+    try std.testing.expectEqual(value, second.chance(mid_board, 2, 1));
+    try std.testing.expect(std.math.isFinite(value));
 }
 
 test "expected spawn is opt-in and refuses variants it would silently ignore (#321)" {

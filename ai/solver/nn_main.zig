@@ -63,6 +63,8 @@ const usage =
     \\              oi / oi16 (#107: multiply the initial weights by 4 / 16 = optimistic initialization,
     \\                       then train exactly like base; only the init differs, so `par` works)
     \\              resume  (#66: load weights_path and train train_games more games from those weights, plain per-move path)
+    \\              resumep2 (#130: `resume` with `p2`'s 2-ply self-play, so a fine tune trains on the
+    \\                       distribution the served policy actually visits instead of the 1-ply argmax)
     \\              popart  (#289: plain TD(0) with adaptive target normalization; raw weights plus <weights_path>.popart stats sidecar)
     \\              popartresume (#289: resume PopArt weights and stats sidecar; no parallel training)
     \\              expspawn (#321: TD(0) whose target averages over every spawn outcome of the pending
@@ -220,6 +222,7 @@ const Variant = enum {
     oi,
     oi16,
     @"resume",
+    resumep2,
     mstd,
     dump,
     ft2,
@@ -325,6 +328,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .oi, .build = &buildPlain },
     .{ .variant = .oi16, .build = &buildPlain },
     .{ .variant = .@"resume", .build = &buildPlain, .load_weights = true },
+    .{ .variant = .resumep2, .build = &buildP2, .load_weights = true },
     .{ .variant = .mstd, .build = &buildPlain },
     .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch },
@@ -780,8 +784,11 @@ fn parSupported(opts: nn.Options, is_mstd: bool) bool {
     // is 30,000 points behind the same serial run at every batch_scale tried, so the batched path
     // is refused rather than silently offered.
     // `-Dfeat` builds stay out too: a feature net trained under `par` lands far below the same
-    // serial run (feat 1, 100k games, sqrt rule: 27,433 under `par` vs 81,959 serial), so the batched
-    // path would silently produce a broken net.
+    // serial run (#129 re-measured it with one protocol: feat 6, 20k games, sqrt rule = 35,311.7 under
+    // `par` vs 63,663.9 serial, and feat 0 on the same rows is 38,831.6 par / 65,941.3 serial), so the
+    // batched path would silently produce a broken net. The features themselves showed nothing at 20k
+    // (feat 0 65,941.3 / feat 1 66,462.5 / feat 6 63,663.9 serial, 60 games each), so the whole axis is
+    // closed for now and the serial path (5.2x slower) is not worth a 300k run.
     return opts.priority == null and !is_mstd and opts.teacher == null and opts.distill == null and
         nn.feature_count == 0 and
         (opts.target == .td1 or opts.target == .search2) and
@@ -910,6 +917,39 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 4-ply spawn sample 6 + node TT (#320)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .sample = 6 } } } },
     .{ .name = "nn 4-ply spawn sample 2, full last spawn layer (#320)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .sample = 2, .sample_min_depth = 2 } } } },
     .{ .name = "nn 4-ply spawn sample 3, full last spawn layer (#320)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .sample = 3, .sample_min_depth = 2 } } } },
+    // Uniform cells with both tiles, no probability cut, so 2:4 mass stays 0.9:0.1.
+    .{ .name = "nn 4-ply stratified 1 cell (#353)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .stratified_cells = 1 } } } },
+    .{ .name = "nn 4-ply stratified 2 cells (#353)", .spec = .{ .nn = .{ .mode = .deep4, .opts = .{ .stratified_cells = 2 } } } },
+    .{ .name = "nn phase h5, 5-ply at 2 empties (#137)", .spec = .{ .nn = .{ .mode = .phase_h5 } } },
+    .{ .name = "nn phase h4 full width at 2 empties (#137)", .spec = .{ .nn = .{ .mode = .phase_h4f } } },
+    .{ .name = "nn phase h4 endgame cut 3e-3 (#137)", .spec = .{ .nn = .{ .mode = .phase_h4c3 } } },
+    .{ .name = "nn phase h4 endgame cut 3e-2 (#137)", .spec = .{ .nn = .{ .mode = .phase_h4c30 } } },
+    .{ .name = "nn phase h4 + corner weight 1 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 1 } } } },
+    .{ .name = "nn phase h4 + corner weight 3 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 3 } } } },
+    .{ .name = "nn 2-ply + corner weight 0.03 (#379)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .corner_weight = 0.03 } } } },
+    .{ .name = "nn 2-ply + corner weight 0.1 (#379)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .corner_weight = 0.1 } } } },
+    .{ .name = "nn 2-ply + corner weight 0.3 (#379)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .corner_weight = 0.3 } } } },
+    .{ .name = "nn phase h4 + corner weight 0.03 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 0.03 } } } },
+    .{ .name = "nn phase h4 + corner weight 0.1 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 0.1 } } } },
+    .{ .name = "nn phase h4 + corner weight 0.3 (#379)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .corner_weight = 0.3 } } } },
+    .{ .name = "nn phase h4 wide, 4-ply from 3 empties (#142)", .spec = .{ .nn = .{ .mode = .phase_h4w } } },
+    .{ .name = "nn phase h5 narrow, 5-ply at 1 empty (#144)", .spec = .{ .nn = .{ .mode = .phase_h5n } } },
+    .{ .name = "nn phase h5 zero, 5-ply only on a full board (#144)", .spec = .{ .nn = .{ .mode = .phase_h5z } } },
+    .{ .name = "nn phase h4 + ladder 0.02 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 0.02 } } } },
+    .{ .name = "nn phase h4 + ladder 0.05 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 0.05 } } } },
+    // The hinge probe (#152) found root decisions in a saturated board that the 4-ply value cannot
+    // separate but that are worth +50k: rerank the top two moves by the snake heuristic there.
+    .{ .name = "nn phase h4 + snake rerank 0.2 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.2, .score = &snakeScore } } } } },
+    .{ .name = "nn phase h4 + snake rerank 0.5 (#152)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.5, .score = &snakeScore } } } } },
+    // #154: the tail penalties above were priced in value units, where 1.0 is 1,000 points, so 0.02
+    // was ~20 points against a tail worth 30,000. Price one ladder pair at 10,000 points instead:
+    // the hinge survey (8 spawn streams per direction) put a broken ladder 34,000 points behind.
+    .{ .name = "nn phase h4 + ladder 1 (#154)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 1 } } } },
+    .{ .name = "nn phase h4 + ladder 3 (#154)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .tail_weight = 3 } } } },
+    // #381 plan A: the trigger that buys h4's ply is "2 or fewer empty cells", but the hinge probe
+    // found the same near-ties at 3-4 empties while a ladder was on the board, so pay the ply there
+    // too — and only there, since on a roomy board a ladder still has room to recover.
+    .{ .name = "nn phase h4 big, 4-ply at 3-4 empties with a ladder (#381)", .spec = .{ .nn = .{ .mode = .phase_h4b } } },
 };
 
 const Eval = struct {
@@ -1043,6 +1083,18 @@ pub fn main(init: std.process.Init) !void {
     if (args.len <= 1) {
         std.debug.print("{s}", .{usage});
         return;
+    }
+    // `GAME2048_ROOT_THREADS=1` turns the per-move root pool off. Nothing read this before #159, so
+    // every game in a suite ran four threads while `.auto/suite.sh` ran eight games at once: the box
+    // spent its time in the scheduler and two 240-game suites finished no block in six hours.
+    if (init.environ_map.get("GAME2048_ROOT_THREADS")) |threads| {
+        nn.root_pool_enabled = !std.mem.eql(u8, threads, "1");
+    }
+    // The eval itself maps its games over worker threads, so a suite running several seed blocks at
+    // once has to divide the cores: `GAME2048_THREADS=2` with four blocks is the shape that keeps the
+    // box at eight busy threads instead of thirty-two (#159).
+    if (init.environ_map.get("GAME2048_THREADS")) |threads| {
+        parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
     }
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
@@ -1396,14 +1448,26 @@ pub fn main(init: std.process.Init) !void {
     }
     const results = results_buf[0..result_count];
     const games = eval_games * seed_ranges;
-    // `mstd` evaluates through the staged value, everything else through the single net
-    const eval_value: nn.Value = if (is_mstd) .{ .staged = staged } else .{ .single = &net };
+    // One search per core already: splitting each move over four threads as well only oversubscribes
+    // the box (#92), so the root pool is for the single-game path.
+    nn.root_pool_enabled = games <= 1;
+    // `mstd` evaluates through the staged value, everything else through the single net — unless
+    // the build asks for f32 weights, in which case the eval runs exactly what `solver.nnValue`
+    // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
+    var net32: nn.Net32 = undefined;
+    const eval_value: nn.Value = if (is_mstd)
+        .{ .staged = staged }
+    else if (comptime nn.f32_weights) blk: {
+        net32 = nn.toF32(&net);
+        break :blk .{ .f32 = &net32 };
+    } else .{ .single = &net };
 
     // Paired comparison: play one game with A (`deep`), then replay the same spawns with B
     // (`deep3`), so both see identical tiles. The per-game difference has much less noise than two
     // independent runs. Opt-in with variant `pair` (train_games 0, eval as usual).
     // A second net, so `pairw` can put a candidate file against the reference on the same spawns.
     var net_b: nn.Net = undefined;
+    var net32_b: nn.Net32 = undefined;
     const pair_b_value: nn.Value = if (is_pairw) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
@@ -1411,6 +1475,10 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
         try nn.load(&net_b, init.io, init.gpa, args[11]);
+        if (comptime nn.f32_weights) {
+            net32_b = nn.toF32(&net_b);
+            break :blk .{ .f32 = &net32_b };
+        }
         break :blk .{ .single = &net_b };
     } else eval_value;
     var pair_spec_a: ?NnEvalRow = null;
@@ -1616,11 +1684,30 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 27), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 51), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
     try std.testing.expectEqualStrings("nn 4-ply spawn sample 2, full last spawn layer (#320)", all_rows[25].name);
+    try std.testing.expectEqualStrings("nn phase h5, 5-ply at 2 empties (#137)", all_rows[29].name);
+    try std.testing.expectEqualStrings("nn phase h4 full width at 2 empties (#137)", all_rows[30].name);
+    try std.testing.expectEqualStrings("nn phase h4 endgame cut 3e-3 (#137)", all_rows[31].name);
+    try std.testing.expectEqualStrings("nn phase h4 endgame cut 3e-2 (#137)", all_rows[32].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 1 (#379)", all_rows[33].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 3 (#379)", all_rows[34].name);
+    try std.testing.expectEqualStrings("nn 2-ply + corner weight 0.03 (#379)", all_rows[35].name);
+    try std.testing.expectEqualStrings("nn 2-ply + corner weight 0.1 (#379)", all_rows[36].name);
+    try std.testing.expectEqualStrings("nn 2-ply + corner weight 0.3 (#379)", all_rows[37].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 0.03 (#379)", all_rows[38].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 0.1 (#379)", all_rows[39].name);
+    try std.testing.expectEqualStrings("nn phase h4 + corner weight 0.3 (#379)", all_rows[40].name);
+    try std.testing.expectEqualStrings("nn phase h4 wide, 4-ply from 3 empties (#142)", all_rows[41].name);
+    try std.testing.expectEqualStrings("nn phase h5 narrow, 5-ply at 1 empty (#144)", all_rows[42].name);
+    try std.testing.expectEqualStrings("nn phase h5 zero, 5-ply only on a full board (#144)", all_rows[43].name);
+    try std.testing.expectEqualStrings("nn phase h4 + ladder 0.02 (#152)", all_rows[44].name);
+    try std.testing.expectEqualStrings("nn phase h4 + ladder 0.05 (#152)", all_rows[45].name);
+    try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.2 (#152)", all_rows[46].name);
+    try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.5 (#152)", all_rows[47].name);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
@@ -1639,6 +1726,14 @@ test "spawn-sample rows 21..26 only change the sample (#320)" {
         try std.testing.expectEqual(nn.Mode.deep4, row.mode);
         try std.testing.expectEqual(@as(?usize, sample), row.opts.sample);
         try std.testing.expectEqual(@as(u8, 2), row.opts.sample_min_depth);
+    }
+}
+
+test "stratified rows select complete spawn cells (#353)" {
+    for ([_]usize{ 1, 2 }, 0..) |cells, i| {
+        const row = all_rows[27 + i].spec.nn;
+        try std.testing.expectEqual(nn.Mode.deep4, row.mode);
+        try std.testing.expectEqual(cells, row.opts.stratified_cells);
     }
 }
 
@@ -1935,7 +2030,7 @@ test "usage text lists the rtgt variant (#273)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "rtgt    (#273") != null);
 }
 
-test "par is refused for the global-feature build (#226)" {
+test "par is refused for the global-feature build (#226, re-measured in #129)" {
     // the default build has no features, so the guard is a no-op there; a `-Dfeat` build must refuse
     try std.testing.expectEqual(nn.feature_count != 0, !parSupported(.{}, false));
 }
@@ -2113,13 +2208,13 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",   "backward",     "replay",   "tnet", "priority", "midgame",   "midmix", "sym",
-        "symlam", "symbatch",     "rsym",     "rtgt", "explore",  "explore20", "open8",  "open16",
-        "nstep",  "death",        "t2",       "p2",   "tp2",      "d2",        "d3",     "dumpp2",
-        "tch",    "tchadd",       "dist",     "dson", "oi",       "oi16",      "resume", "mstd",
-        "dump",   "ft2",          "restart",  "adam", "tailw",    "clamp",     "shape",  "clip",
-        "pairw",  "pairleaf",     "pairrow",  "leaf", "pair",     "par",       "lam",    "rlam",
-        "popart", "popartresume", "expspawn",
+        "base",   "backward",     "replay",   "tnet",     "priority", "midgame",   "midmix", "sym",
+        "symlam", "symbatch",     "rsym",     "rtgt",     "explore",  "explore20", "open8",  "open16",
+        "nstep",  "death",        "t2",       "p2",       "tp2",      "d2",        "d3",     "dumpp2",
+        "tch",    "tchadd",       "dist",     "dson",     "oi",       "oi16",      "resume", "mstd",
+        "dump",   "ft2",          "restart",  "adam",     "tailw",    "clamp",     "shape",  "clip",
+        "pairw",  "pairleaf",     "pairrow",  "leaf",     "pair",     "par",       "lam",    "rlam",
+        "popart", "popartresume", "expspawn", "resumep2",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2134,7 +2229,7 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumep2", "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
@@ -2210,6 +2305,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "oi", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "oi16", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "resume", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
+        .{ .name = "resumep2", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "mstd", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "dump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "ft2", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
@@ -2357,6 +2453,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "oi", .opts = .{} },
         .{ .name = "oi16", .opts = .{} },
         .{ .name = "resume", .opts = .{} },
+        .{ .name = "resumep2", .opts = .{ .selfplay = .deep2 } },
         .{ .name = "mstd", .opts = .{} },
         .{ .name = "dump", .opts = .{ .dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "ft2", .opts = .{ .deep_mix = true, .dump = &fixture.dump, .deep_every = 1 } },

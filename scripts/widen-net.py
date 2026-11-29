@@ -53,6 +53,12 @@ def main() -> int:
         default=0,
         help="global feature rows of the destination build (zig build nn -Dfeat); the source must have none",
     )
+    ap.add_argument(
+        "--dup",
+        action="store_true",
+        help="fill the extra units by duplicating existing ones with a zero readout weight: still "
+        "value-preserving, but the new units can train (a zero-padded unit is dead under plain ReLU)",
+    )
     a = ap.parse_args()
 
     raw = Path(a.src).read_bytes()
@@ -89,14 +95,22 @@ def main() -> int:
     i += 1
     assert i == len(values)
 
+    # `--dup` fills the extra units by copying existing ones instead of zeroing them. The value is
+    # still identical (a copy starts with a zero readout weight, so it contributes nothing), but the
+    # new units are *alive*: plain ReLU has gradient 0 at z = 0, so a zero-padded unit can never train
+    # (its incoming weight stays 0 forever) and widening would just be a re-polish.
     out = []
+    n1 = h1n - h1o
+    n2 = h2n - h2o
     for row in w1:
-        out += row + [0.0] * (h1n - h1o)
-    out += b1 + [0.0] * (h1n - h1o)
+        out += row + ([row[j % h1o] for j in range(h1o, h1n)] if a.dup else [0.0] * n1)
+    out += b1 + ([b1[j % h1o] for j in range(h1o, h1n)] if a.dup else [0.0] * n1)
+    # every hidden-layer-2 unit, old or new, reads only the original h1 units, so the duplicated h1
+    # columns never change a pre-activation; the new h1 units train through their own zero readout.
     for j in range(h2n):
-        out += (w2[j] + [0.0] * (h1n - h1o)) if j < h2o else [0.0] * h1n
-    out += b2 + [0.0] * (h2n - h2o)
-    out += w3 + [0.0] * (h2n - h2o)
+        out += (w2[j] if j < h2o else w2[j % h2o]) + [0.0] * n1
+    out += b2 + ([b2[j % h2o] for j in range(h2o, h2n)] if a.dup else [0.0] * n2)
+    out += w3 + [0.0] * n2
     out += [b3]
     # (#226) the global-feature rows sit at the very end and start at zero: a zero row contributes
     # nothing, so the padded file computes the same value as the original.

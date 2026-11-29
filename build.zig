@@ -25,9 +25,19 @@ pub fn build(b: *std.Build) void {
     // 256-input net and file format, 1..6 adds that many of `nn.featureNames` to the input layer.
     const feat_count = b.option(u32, "feat", "global board features 0..6 (default 0)") orelse 0;
     const nn_simd = b.option(bool, "nn-simd", "experiment with SIMD first-layer accumulation (#317)") orelse false;
+    // Leaky-ReLU slope for the value MLP. 0 (default) is the plain ReLU the shipped net was trained
+    // with, so the default build and the weight files are unchanged; a positive slope keeps the
+    // 32-wide second layer from dying, which is one candidate explanation for its capacity ceiling.
+    const nn_leaky = b.option(f64, "leaky", "leaky-ReLU slope for the value net (default 0 = ReLU)") orelse 0;
     // Evaluate the net from f32 weights instead of f64 (#348). The search is unchanged: only the
-    // leaf arithmetic and the bytes it reads differ.
-    const nn_f32 = b.option(bool, "nn-f32", "evaluate the net from f32 weights (#348)") orelse false;
+    // leaf arithmetic and the bytes it reads differ. On by default because the f32 leaf is 1.4x
+    // faster per move at the same score, and the browser module already shipped f32; `-Dnn-f32=false`
+    // restores the f64 reference (and the exact numbers in docs/solver-history.md).
+    const nn_f32 = b.option(bool, "nn-f32", "evaluate the net from f32 weights (#348)") orelse true;
+    // Reward shaping (#148): potential-based shaping on the empty-cell count, gamma = 1. 0 (default)
+    // is the shipped reward, so the default build and every measured number stay unchanged.
+    const nn_shaping = b.option(f64, "shaping", "reward shaping weight on the empty-cell potential (default 0)") orelse 0;
+    const nn_step_bonus = b.option(f64, "step", "flat bonus per move, in reward_scale units (default 0)") orelse 0;
     // The full-game / training regression tests are the slow part of `zig build test`. The
     // pre-push gate passes -Dslow-tests=false to skip them; CI keeps the default (true) and runs
     // everything. A skipped test returns error.SkipZigTest, so the fast tier still compiles the
@@ -39,7 +49,10 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(u32, "h2", h2_width);
     width_opts.addOption(u32, "feat", feat_count);
     width_opts.addOption(bool, "simd", nn_simd);
+    width_opts.addOption(f64, "leaky", nn_leaky);
     width_opts.addOption(bool, "f32_weights", nn_f32);
+    width_opts.addOption(f64, "shaping", nn_shaping);
+    width_opts.addOption(f64, "step", nn_step_bonus);
     width_opts.addOption(bool, "slow_tests", slow_tests);
 
     // The browser module always ships the f32 leaf with f32x4 lanes (#348): on V8 that is 1.4x fewer
@@ -50,7 +63,10 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(u32, "h2", h2_width);
     wasm_width_opts.addOption(u32, "feat", feat_count);
     wasm_width_opts.addOption(bool, "simd", true);
+    wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", true);
+    wasm_width_opts.addOption(f64, "shaping", nn_shaping);
+    wasm_width_opts.addOption(f64, "step", nn_step_bonus);
     wasm_width_opts.addOption(bool, "slow_tests", slow_tests);
 
     const parallel_mod = b.addModule("parallel", .{
@@ -85,6 +101,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stats", .module = stats_mod },
             .{ .name = "blob", .module = blob_mod },
             .{ .name = "nn_width", .module = width_opts.createModule() },
+        },
+    });
+
+    // The learned-representation net (#131): its own module so the shipped MLP, the f32/quantized
+    // leaves and the wasm build keep compiling unchanged.
+    const conv_mod = b.addModule("conv", .{
+        .root_source_file = b.path("ai/solver/conv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
         },
     });
 
@@ -359,6 +386,45 @@ pub fn build(b: *std.Build) void {
     const nn_step = b.step("nn", "Train the value MLP (TD(0) self-play) and evaluate it against expectimax depth 2");
     nn_step.dependOn(&nn_cmd.step);
 
+    const conv_exe = b.addExecutable(.{
+        .name = "conv",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/conv_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "conv", .module = conv_mod },
+            },
+        }),
+    });
+    const conv_cmd = b.addRunArtifact(conv_exe);
+    conv_cmd.addPassthruArgs();
+
+    const conv_tests = b.addTest(.{ .filters = test_filters, .root_module = conv_mod });
+    const run_conv_tests = b.addRunArtifact(conv_tests);
+
+    const conv_step = b.step("conv", "Train the learned-representation (conv) value net by TD(0) self-play");
+    conv_step.dependOn(&conv_cmd.step);
+
+    const diag_exe = b.addExecutable(.{
+        .name = "diag-play",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/diag_play.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+            },
+        }),
+    });
+    const diag_cmd = b.addRunArtifact(diag_exe);
+    diag_cmd.addPassthruArgs();
+
+    const diag_step = b.step("diag-play", "Play games with the shipped policy and print one CSV row per move (#152)");
+    diag_step.dependOn(&diag_cmd.step);
+
     const forward_bench = b.addExecutable(.{
         .name = "bench-forward",
         .root_module = b.createModule(.{
@@ -577,16 +643,22 @@ pub fn build(b: *std.Build) void {
 
     const install_wasm = b.addInstallFileWithDir(wasm_exe.getEmittedBin(), .{ .custom = "web" }, "game2048.wasm");
     const install_static_html = b.addInstallFileWithDir(b.path("src/web/index.static.html"), .{ .custom = "web" }, "index.html");
+    // The measured scores of every ranked policy: the static page draws the same numbers the server
+    // page does, instead of a second copy of them per policy in the module (`python3 -m http.server`
+    // serves it, `scripts/deploy-pages.sh` publishes it).
+    const install_ranking = b.addInstallFileWithDir(b.path("src/web/ranking.json"), .{ .custom = "web" }, "ranking.json");
 
     const wasm_step = b.step("wasm", "Build the WebAssembly module and static site into zig-out/web");
     wasm_step.dependOn(&install_wasm.step);
     wasm_step.dependOn(&install_static_html.step);
+    wasm_step.dependOn(&install_ranking.step);
     wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/search-workers.mjs"), .{ .custom = "web" }, "search-workers.mjs").step);
     wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/solver-worker.mjs"), .{ .custom = "web" }, "solver-worker.mjs").step);
 
     // Per-target test steps: `zig build test` compiles all 16 targets in Debug (5-10 min), which is
     // too slow to verify one module and makes an agent look hung. These build one target only.
     b.step("test-nn", "Run the nn unit tests only").dependOn(&run_nn_tests.step);
+    b.step("test-conv", "Run the conv net unit tests only").dependOn(&run_conv_tests.step);
     b.step("test-stats", "Run the eval aggregation unit tests only").dependOn(&run_stats_tests.step);
     b.step("test-nn-main", "Run the nn CLI unit tests only").dependOn(&run_nn_main_tests.step);
     b.step("test-core", "Run the core unit tests only").dependOn(&run_core_tests.step);
@@ -603,6 +675,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_solver_tests.step);
     test_step.dependOn(&run_bench_tests.step);
     test_step.dependOn(&run_nn_tests.step);
+    test_step.dependOn(&run_conv_tests.step);
     test_step.dependOn(&run_stats_tests.step);
     test_step.dependOn(&run_blob_tests.step);
     test_step.dependOn(&run_nn_main_tests.step);
