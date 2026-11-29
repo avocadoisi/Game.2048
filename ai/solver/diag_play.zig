@@ -12,7 +12,8 @@ const usage =
     \\
     \\Modes:
     \\  play    (default) one CSV row per move of a full game with the shipped policy:
-    \\          game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass
+    \\          game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,
+    \\          snake_breaks,lane_mass,usable_empties
     \\          `v_after` is the net's one-ply value of the state after the chosen move and its spawn,
     \\          `delta_v` its change since the previous move, `corner` the largest tile in a corner.
     \\          `drop_threshold` > 0 also prints the 4x4 board before every move whose `delta_v` is
@@ -83,6 +84,79 @@ fn maxHasPair(board: Board) bool {
         }
     }
     return seen > 1;
+}
+
+/// Level (log2) of a cell, with 0 for an empty one: 0 is the floor of the ladder, not a gap.
+fn levelOf(cell: core.Tile) u32 {
+    return if (cell == 0) 0 else @ctz(cell);
+}
+
+/// The boustrophedon order the boards are supposed to follow: row 0 left to right, row 1 right to
+/// left, and so on, so the ladder snakes down the board (abcd/hgfe/ijkl/ponm in the issue's picture).
+fn snakeCell(i: usize) [2]usize {
+    const r = i / core.BoardSize;
+    const c = if (r % 2 == 0) i % core.BoardSize else core.BoardSize - 1 - (i % core.BoardSize);
+    return .{ r, c };
+}
+
+/// Steps that climb the ladder the wrong way along the snake (#386). A perfect snake reads as a
+/// non-increasing level sequence, so every ascent — including an empty cell followed by a tile — is a
+/// break. 0 means the board is exactly the shape the policy is supposed to build.
+fn snakeBreaks(board: Board) u32 {
+    var breaks: u32 = 0;
+    var prev = levelOf(board[snakeCell(0)[0]][snakeCell(0)[1]]);
+    for (1..core.BoardSize * core.BoardSize) |i| {
+        const cell = snakeCell(i);
+        const here = levelOf(board[cell[0]][cell[1]]);
+        if (here > prev) breaks += 1;
+        prev = here;
+    }
+    return breaks;
+}
+
+/// Share (percent) of the level mass that sits in the two columns next to the largest tile's edge.
+/// The observed "2-column block" (abcx/defx/gxxx/xxxx) puts almost everything there, so a high value
+/// is the shape the issue is about; a full snake spreads the mass across all four columns.
+fn laneMass(board: Board) u32 {
+    var top: core.Tile = 0;
+    var top_col: usize = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] > top) {
+                top = board[r][c];
+                top_col = c;
+            }
+        }
+    }
+    const first: usize = if (top_col < 2) 0 else 2;
+    var total: u32 = 0;
+    var lane: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            const lvl = levelOf(board[r][c]);
+            total += lvl;
+            if (c == first or c == first + 1) lane += lvl;
+        }
+    }
+    return if (total == 0) 0 else (lane * 100) / total;
+}
+
+/// Empty cells that touch a tile of 32 or more: the room a tail can still use. Empty cells sealed
+/// off behind the big tiles are the waste the "block" shape creates.
+fn usableEmpties(board: Board) u32 {
+    var n: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] != 0) continue;
+            var usable = false;
+            if (r > 0 and board[r - 1][c] >= 32) usable = true;
+            if (r + 1 < core.BoardSize and board[r + 1][c] >= 32) usable = true;
+            if (c > 0 and board[r][c - 1] >= 32) usable = true;
+            if (c + 1 < core.BoardSize and board[r][c + 1] >= 32) usable = true;
+            if (usable) n += 1;
+        }
+    }
+    return n;
 }
 
 /// Sum of levels: the total tile mass, a monotone measure of how much has been built.
@@ -292,7 +366,7 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
     const net = try nn.parse(bytes);
     const vfn: nn.Value = .{ .single = &net };
-    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass\n", .{});
+    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties\n", .{});
 
     var g: u32 = 0;
     while (g < games) : (g += 1) {
@@ -312,11 +386,11 @@ pub fn main(init: std.process.Init) !void {
             const v_after = nn.valueAt(vfn, next.board, &cache);
             var root_cache: nn.ValueCache = .{};
             const root = nn.scoreRootMoveValue(vfn, state, mode, chosen, &root_cache) orelse std.math.nan(f64);
-            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d}\n", .{
-                g,                      move,                   state.score,           emptiesOf(state.board),
-                maxTileOf(state.board), maxCorner(state.board), dirName(chosen),       v_after,
-                v_after - previous,     root,                   bigCount(state.board), @intFromBool(maxHasPair(state.board)),
-                massOf(state.board),
+            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d}\n", .{
+                g,                      move,                     state.score,           emptiesOf(state.board),
+                maxTileOf(state.board), maxCorner(state.board),   dirName(chosen),       v_after,
+                v_after - previous,     root,                     bigCount(state.board), @intFromBool(maxHasPair(state.board)),
+                massOf(state.board),    snakeBreaks(state.board), laneMass(state.board), usableEmpties(state.board),
             });
             if (drop_threshold > 0 and v_after - previous < -drop_threshold) {
                 std.debug.print("# drop game {d} move {d}: dv {d:.2} score {d} before:\n", .{ g, move, v_after - previous, state.score });
