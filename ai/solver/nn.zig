@@ -767,6 +767,11 @@ pub const Depth = struct {
     /// net's own units (score deltas over `reward_scale`, so `1` = 1000 points of one-move score).
     /// `0` leaves every pre-#379 tree exactly as it was.
     corner_weight: f64 = 0,
+    /// When the root's best and second move are this close (#383), score just those two one ply deeper
+    /// and keep the larger. In the net's own units, so `1` = 1000 points: the hinge survey measured a
+    /// 5,700-16,600 point per-sample spread at the tail, which is why `#188`'s 0.05 margin fired on
+    /// every move. `0` (the default) keeps the plain argmax and every pre-#383 tree.
+    pad_margin: f64 = 0,
     /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
     /// are equal or one double of the other (#152). A saturated board lives on its ladder: the dumps
     /// of the shipped policy show the big tiles sitting next to strangers while the value says
@@ -1310,6 +1315,9 @@ const Search = struct {
     corner_weight: f64 = 0,
     /// Per adjacent equal-or-double pair added to a leaf of a saturated board (#152); part of the key.
     tail_weight: f64 = 0,
+    /// Deepen only the best two root moves when they are within this value gap (#383). Not part of any
+    /// cache key: it changes which depths the root asks for, never what a leaf is worth.
+    pad_margin: f64 = 0,
     /// Own-move plies this whole search runs at; with `cutoff` it keys every leaf lookup.
     ply: u8 = 0,
     /// : omit the reward of a move whose following chance node resolves directly to a leaf.
@@ -1638,6 +1646,32 @@ fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rer
     }
     best.second_dir = second.dir;
     best.second_value = second.value;
+    // Tie-margin deepening (#383): the tail's value differences sit inside the spawn noise, so when the
+    // top two are within `pad_margin` the 1-ply-shallower ordering may be arbitrary. Score just those
+    // two one ply deeper and keep the larger — two branches, not the whole slate, which is what makes
+    // this cheaper than raising the phase's own ply.
+    if (search.pad_margin != 0 and best.dir != null and second.dir != null and search.ply > 0 and
+        search.ply < max_id_ply and best.value - second.value <= search.pad_margin)
+    {
+        var deeper = search.*;
+        deeper.stats = .{};
+        deeper.pad_margin = 0; // never recurse
+        // A full extra ply for both candidates measured 6.3x h4's leaves (#383), so the second opinion
+        // is the same ply with the spawn cut removed instead: the two candidates that matter are
+        // priced with every 4-spawn visible, and nothing else pays.
+        deeper.cutoff = 0;
+        deeper.mass_cutoff = 0;
+        const deeper_best = rootMoveScore(&deeper, state, best.dir.?) orelse null;
+        const deeper_second = rootMoveScore(&deeper, state, second.dir.?) orelse null;
+        search.stats.leaves += deeper.stats.leaves;
+        search.stats.chance_nodes += deeper.stats.chance_nodes;
+        search.stats.branches += deeper.stats.branches;
+        search.stats.value_nodes += deeper.stats.value_nodes;
+        if (deeper_best != null and deeper_second != null and deeper_second.? > deeper_best.?) {
+            best.dir = second.dir;
+            best.value = deeper_second.?;
+        }
+    }
     // : only a near tie is worth a second opinion, and only a nonzero weight can change the pick.
     if (rerank) |r| {
         if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
@@ -1827,7 +1861,9 @@ fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nod
     // caller that already runs one search per core (a batch of games) turns the root pool off with
     // `GAME2048_ROOT_THREADS=1`, otherwise four threads per game oversubscribe the box.
     if (comptime root_threads > 1) {
-        if (risk_weight == 0 and rootPoolWanted()) return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+        // The pool runs one direction per worker, so it cannot see the runner-up's value and the
+        // tie-margin deepening has nothing to compare: pad_margin asks for the serial loop (#383).
+        if (risk_weight == 0 and depth.pad_margin == 0 and rootPoolWanted()) return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
     }
     var search = newSearch(vfn, cache, nodes, depth, sym_leaf, risk_weight);
     defer stats.* = search.stats;
@@ -1856,6 +1892,7 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .risk_weight = if (depth.risk_weight != 0) depth.risk_weight else risk_weight,
         .corner_weight = depth.corner_weight,
         .tail_weight = depth.tail_weight,
+        .pad_margin = depth.pad_margin,
     };
 }
 
@@ -2292,6 +2329,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
             if (opts.cutoff) |cutoff| depth.cutoff = cutoff;
             if (opts.corner_weight != 0) depth.corner_weight = opts.corner_weight;
             if (opts.tail_weight != 0) depth.tail_weight = opts.tail_weight;
+            if (opts.pad_margin != 0) depth.pad_margin = opts.pad_margin;
             if (opts.sample) |sample| depth.sample = sample;
             depth.sample_seed = opts.sample_seed;
             depth.sample_min_depth = opts.sample_min_depth;
@@ -2885,6 +2923,9 @@ pub const Options = struct {
     /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
     /// are equal or one double of the other (#152). `0` leaves the search bit for bit as before.
     tail_weight: f64 = 0,
+    /// Score the best two root moves one ply deeper when they are within this value gap (#383), in the
+    /// net's own units (1 = 1000 points). `0` (the default) keeps the plain argmax.
+    pad_margin: f64 = 0,
     /// Candidate `dist`: teacher pairs from `computeTeachers`. Every self-play step also takes one
     /// regression step on a uniformly drawn pair, so 1/2 of the updates are distillation.
     distill: ?*Teachers = null,
