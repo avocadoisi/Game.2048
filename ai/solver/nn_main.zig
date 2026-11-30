@@ -69,6 +69,8 @@ const usage =
     \\              popartresume (#289: resume PopArt weights and stats sidecar; no parallel training)
     \\              expspawn1 / expspawn2 (#360: the same target averaged over only 1 / 2 spawn cells,
     \\                       chosen deterministically from the afterstate hash; 2K branches instead of 2E)
+    \\              resumexp1 (#360: `resume` with `expspawn1`'s target, so a fine tune trains on the
+    \\                       expected spawn instead of the drawn one; loads `weights_path` first)
     \\              expspawn (#321: TD(0) whose target averages over every spawn outcome of the pending
     \\                       afterstate (each empty cell x 2:0.9 / 4:0.1) instead of the one tile the game
     \\                       drew; the same greedy 1-ply reply, no spawn drawn, `par` compatible)
@@ -247,6 +249,7 @@ const Variant = enum {
     expspawn,
     expspawn1,
     expspawn2,
+    resumexp1,
     /// Not in `variant_specs`: the placeholder for a name no entry matched. It carries every default
     /// fact and no builder, so `main` prints the usage where the old chain's final `else` did - the
     /// same place, and after the same parses, as before the table existed (the old code parsed later
@@ -355,6 +358,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .expspawn, .build = &buildExpectedSpawn },
     .{ .variant = .expspawn1, .build = &buildExpectedSpawn1 },
     .{ .variant = .expspawn2, .build = &buildExpectedSpawn2 },
+    .{ .variant = .resumexp1, .build = &buildResumeExpectedSpawn1, .load_weights = true },
 };
 
 // One builder per options family: the arms of the options if-chain moved out of `main`, each
@@ -578,6 +582,12 @@ fn buildExpectedSpawn1(_: *const BuildCtx) anyerror!nn.Options {
 
 fn buildExpectedSpawn2(_: *const BuildCtx) anyerror!nn.Options {
     return .{ .expected_spawn = true, .expected_spawn_cells = 2 };
+}
+
+/// `resumexp1` (#360): `expspawn1`'s target on the `resume` path. Loading is a spec property, not an
+/// option, so the plain-TD(1) guard `validateOptions` enforces still holds.
+fn buildResumeExpectedSpawn1(_: *const BuildCtx) anyerror!nn.Options {
+    return .{ .expected_spawn = true, .expected_spawn_cells = 1 };
 }
 
 /// `popartresume`: the same options as `popart`. The difference is the spec row's
@@ -2247,13 +2257,13 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",   "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix", "sym",
-        "symlam", "symbatch",     "rsym",     "rtgt",      "explore",   "explore20", "open8",  "open16",
-        "nstep",  "death",        "t2",       "p2",        "tp2",       "d2",        "d3",     "dumpp2",
-        "tch",    "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume", "mstd",
-        "dump",   "ft2",          "restart",  "adam",      "tailw",     "clamp",     "shape",  "clip",
-        "pairw",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",    "rlam",
-        "popart", "popartresume", "expspawn", "expspawn1", "expspawn2", "resumep2",
+        "base",   "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix",   "sym",
+        "symlam", "symbatch",     "rsym",     "rtgt",      "explore",   "explore20", "open8",    "open16",
+        "nstep",  "death",        "t2",       "p2",        "tp2",       "d2",        "d3",       "dumpp2",
+        "tch",    "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume",   "mstd",
+        "dump",   "ft2",          "restart",  "adam",      "tailw",     "clamp",     "shape",    "clip",
+        "pairw",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",
+        "popart", "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2268,7 +2278,7 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumep2", "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
@@ -2367,6 +2377,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "expspawn", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "expspawn1", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "expspawn2", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
+        .{ .name = "resumexp1", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
     };
     try std.testing.expectEqual(variant_specs.len, expected.len);
     for (expected) |e| {
@@ -2517,6 +2528,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "expspawn", .opts = .{ .expected_spawn = true } },
         .{ .name = "expspawn1", .opts = .{ .expected_spawn = true, .expected_spawn_cells = 1 } },
         .{ .name = "expspawn2", .opts = .{ .expected_spawn = true, .expected_spawn_cells = 2 } },
+        .{ .name = "resumexp1", .opts = .{ .expected_spawn = true, .expected_spawn_cells = 1 } },
     };
     try std.testing.expectEqual(variant_specs.len, expected.len);
     for (expected) |e| {
