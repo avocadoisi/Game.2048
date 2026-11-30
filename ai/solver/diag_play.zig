@@ -13,7 +13,7 @@ const usage =
     \\Modes:
     \\  play    (default) one CSV row per move of a full game with the shipped policy:
     \\          game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,
-    \\          snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap
+    \\          snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap,arm_len,arm_near_empty,far_empty
     \\          `v_after` is the net's one-ply value of the state after the chosen move and its spawn,
     \\          `delta_v` its change since the previous move, `corner` the largest tile in a corner.
     \\          `drop_threshold` > 0 also prints the 4x4 board before every move whose `delta_v` is
@@ -214,6 +214,81 @@ fn tailGap(board: Board) u32 {
     const a = first orelse return 0;
     const b = second orelse return 0;
     return @intCast(if (a > b) a - b else b - a);
+}
+
+/// The arm (#387): the cells holding the two largest levels, chained from the largest tile through
+/// 4-neighbours. That is the ladder the policy actually builds (an edge column), and the cells
+/// outside it are the scratch area a spawn has to be parked in.
+fn armOf(board: Board) [core.BoardCellCount]bool {
+    var mark: [core.BoardCellCount]bool = @splat(false);
+    const max = maxTileOf(board);
+    if (max < 8) return mark;
+    const floor_level = levelOf(max) - 1;
+    var seed: ?usize = null;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] == max) seed = r * core.BoardSize + c;
+        }
+    }
+    var stack: [core.BoardCellCount]usize = undefined;
+    var n: usize = 0;
+    if (seed) |s| {
+        mark[s] = true;
+        stack[0] = s;
+        n = 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        const cell = stack[n];
+        const r = cell / core.BoardSize;
+        const c = cell % core.BoardSize;
+        const step = [_][2]isize{ .{ 1, 0 }, .{ -1, 0 }, .{ 0, 1 }, .{ 0, -1 } };
+        for (step) |d| {
+            const nr = @as(isize, @intCast(r)) + d[0];
+            const nc = @as(isize, @intCast(c)) + d[1];
+            if (nr < 0 or nc < 0 or nr >= core.BoardSize or nc >= core.BoardSize) continue;
+            const rr: usize = @intCast(nr);
+            const cc: usize = @intCast(nc);
+            if (mark[rr * core.BoardSize + cc]) continue;
+            if (board[rr][cc] == 0 or levelOf(board[rr][cc]) < floor_level) continue;
+            mark[rr * core.BoardSize + cc] = true;
+            stack[n] = rr * core.BoardSize + cc;
+            n += 1;
+        }
+    }
+    return mark;
+}
+
+/// Arm length, empty cells touching it, and empty cells that touch no arm cell at all (#387): the
+/// last number is the part of the board a spawn reaches only after the arm has moved.
+fn armStats(board: Board) struct { len: u32, near: u32, far: u32 } {
+    const mark = armOf(board);
+    var len: u32 = 0;
+    var near: u32 = 0;
+    var far: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (mark[r * core.BoardSize + c]) len += 1;
+        }
+    }
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] != 0) continue;
+            var touches = false;
+            var dr: isize = -1;
+            while (dr <= 1) : (dr += 1) {
+                var dc: isize = -1;
+                while (dc <= 1) : (dc += 1) {
+                    const nr = @as(isize, @intCast(r)) + dr;
+                    const nc = @as(isize, @intCast(c)) + dc;
+                    if (nr < 0 or nc < 0 or nr >= core.BoardSize or nc >= core.BoardSize) continue;
+                    if (mark[@as(usize, @intCast(nr)) * core.BoardSize + @as(usize, @intCast(nc))]) touches = true;
+                }
+            }
+            if (touches) near += 1 else far += 1;
+        }
+    }
+    return .{ .len = len, .near = near, .far = far };
 }
 
 /// Sum of levels: the total tile mass, a monotone measure of how much has been built.
@@ -423,7 +498,7 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
     const net = try nn.parse(bytes);
     const vfn: nn.Value = .{ .single = &net };
-    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap\n", .{});
+    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap,arm_len,arm_near_empty,far_empty\n", .{});
 
     var g: u32 = 0;
     while (g < games) : (g += 1) {
@@ -443,12 +518,14 @@ pub fn main(init: std.process.Init) !void {
             const v_after = nn.valueAt(vfn, next.board, &cache);
             var root_cache: nn.ValueCache = .{};
             const root = nn.scoreRootMoveValue(vfn, state, mode, chosen, &root_cache) orelse std.math.nan(f64);
-            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
+            const arm_ = armStats(state.board);
+            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
                 g,                      move,                     state.score,           emptiesOf(state.board),
                 maxTileOf(state.board), maxCorner(state.board),   dirName(chosen),       v_after,
                 v_after - previous,     root,                     bigCount(state.board), @intFromBool(maxHasPair(state.board)),
                 massOf(state.board),    snakeBreaks(state.board), laneMass(state.board), usableEmpties(state.board),
-                lineSpan(state.board),  holes(state.board),       tailGap(state.board),
+                lineSpan(state.board),  holes(state.board),       tailGap(state.board),  arm_.len,
+                arm_.near,              arm_.far,
             });
             if (drop_threshold > 0 and v_after - previous < -drop_threshold) {
                 std.debug.print("# drop game {d} move {d}: dv {d:.2} score {d} before:\n", .{ g, move, v_after - previous, state.score });
