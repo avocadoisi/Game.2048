@@ -13,7 +13,7 @@ const usage =
     \\Modes:
     \\  play    (default) one CSV row per move of a full game with the shipped policy:
     \\          game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,
-    \\          snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap,arm_len,arm_near_empty,far_empty,corridor
+    \\          snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap,arm_len,arm_near_empty,far_empty,corridor,partner_n,partner_d
     \\          `v_after` is the net's one-ply value of the state after the chosen move and its spawn,
     \\          `delta_v` its change since the previous move, `corner` the largest tile in a corner.
     \\          `drop_threshold` > 0 also prints the 4x4 board before every move whose `delta_v` is
@@ -333,6 +333,32 @@ fn corridorOf(board: Board) u32 {
     return count;
 }
 
+/// #389: how far the next arm segment is. `n` = tiles of max/2 on the board, `d` = Manhattan
+/// distance from the closest one to the arm (99 when there is none).
+fn partnerStats(board: Board) [2]u32 {
+    const max = maxTileOf(board);
+    if (max < 4) return .{ 0, 99 };
+    const target = max / 2;
+    var n: u32 = 0;
+    var best: u32 = 99;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] != target) continue;
+            n += 1;
+            for (0..core.BoardSize) |ar| {
+                for (0..core.BoardSize) |ac| {
+                    if (board[ar][ac] != max) continue;
+                    const dr = if (r > ar) r - ar else ar - r;
+                    const dc = if (c > ac) c - ac else ac - c;
+                    const d: u32 = @intCast(dr + dc);
+                    if (d < best) best = d;
+                }
+            }
+        }
+    }
+    return .{ n, best };
+}
+
 fn printBoard(board: Board) void {
     for (board) |row| {
         var line: [80]u8 = undefined;
@@ -595,7 +621,7 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
     const net = try nn.parse(bytes);
     const vfn: nn.Value = .{ .single = &net };
-    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap,arm_len,arm_near_empty,far_empty,corridor\n", .{});
+    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap,arm_len,arm_near_empty,far_empty,corridor,partner_n,partner_d\n", .{});
 
     var g: u32 = 0;
     while (g < games) : (g += 1) {
@@ -617,13 +643,15 @@ pub fn main(init: std.process.Init) !void {
             const root = nn.scoreRootMoveValue(vfn, state, mode, chosen, &root_cache) orelse std.math.nan(f64);
             const arm_ = armStats(state.board);
             const corridor = corridorOf(state.board);
-            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
+            const partner = partnerStats(state.board);
+            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
                 g,                      move,                     state.score,           emptiesOf(state.board),
                 maxTileOf(state.board), maxCorner(state.board),   dirName(chosen),       v_after,
                 v_after - previous,     root,                     bigCount(state.board), @intFromBool(maxHasPair(state.board)),
                 massOf(state.board),    snakeBreaks(state.board), laneMass(state.board), usableEmpties(state.board),
                 lineSpan(state.board),  holes(state.board),       tailGap(state.board),  arm_.len,
-                arm_.near,              arm_.far,                 corridor,
+                arm_.near,              arm_.far,                 corridor,              partner[0],
+                partner[1],
             });
             if (drop_threshold > 0 and v_after - previous < -drop_threshold) {
                 std.debug.print("# drop game {d} move {d}: dv {d:.2} score {d} before:\n", .{ g, move, v_after - previous, state.score });
