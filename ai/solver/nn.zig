@@ -772,6 +772,12 @@ pub const Depth = struct {
     /// 5,700-16,600 point per-sample spread at the tail, which is why `#188`'s 0.05 margin fired on
     /// every move. `0` (the default) keeps the plain argmax and every pre-#383 tree.
     pad_margin: f64 = 0,
+    /// Average every leaf with the net's value of the transposed board (#359). V(s) = V(s^T) is an
+    /// exact symmetry, and the transpose (k = 7 in `symmetryMap`) is the only non-trivial transform
+    /// that keeps the largest tile in its corner, so unlike the 8-way average (#178) it cannot mix
+    /// two policies' values. Costs one extra forward pass per leaf; `false` (the default) is the
+    /// single pass, bit for bit as before.
+    transpose_leaf: bool = false,
     /// Added to every leaf of a board with at most two empty cells, per adjacent pair of tiles that
     /// are equal or one double of the other (#152). A saturated board lives on its ladder: the dumps
     /// of the shipped policy show the big tiles sitting next to strangers while the value says
@@ -866,8 +872,11 @@ pub const ValueCache = struct {
         // mix, which keeps every pre-#379 key (and the recorded golden values) as is.
         if (depth.corner_weight != 0) h = (h ^ @as(u64, @bitCast(depth.corner_weight))) *% 0x100000001b3;
         // Same for the tail term: a zero weight keeps every pre-#152 key (and golden value) as is.
-        if (depth.tail_weight == 0) return h;
-        return (h ^ @as(u64, @bitCast(depth.tail_weight))) *% 0x100000001b3;
+        if (depth.tail_weight != 0) h = (h ^ @as(u64, @bitCast(depth.tail_weight))) *% 0x100000001b3;
+        // A transpose-averaged leaf is a different value (#359); the flag mixes a constant so every
+        // pre-#359 key stays as is.
+        if (!depth.transpose_leaf) return h;
+        return (h ^ 0x9e3779b97f4a7c15) *% 0x100000001b3;
     }
 
     /// `keyOfDepth` mixed with the leaf flag. The false case keeps the old key bit for bit, so a
@@ -898,19 +907,19 @@ pub const ValueCache = struct {
     /// it gets its own key instead of sharing the entry of the single-forward one.
     pub inline fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
         const key = keyOfDepthSym(board, depth, sym_leaf);
-        if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, depth.corner_weight, depth.tail_weight, stats);
+        if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, depth.transpose_leaf, depth.corner_weight, depth.tail_weight, stats);
         const slot: usize = @intCast(key & (capacity - 1));
         if (self.entries[slot].key == key) {
             stats.hits += 1;
             return self.entries[slot].value;
         }
-        return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.corner_weight, depth.tail_weight, stats);
+        return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.transpose_leaf, depth.corner_weight, depth.tail_weight, stats);
     }
 
     /// The miss half of `getValueAtDepthSym`, kept out of line so the hot probe inlines into the
     /// search without dragging the forward pass along with it.
-    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
-        const value_ = leafValueSym(vfn, board, sym_leaf, corner_weight, tail_weight, stats);
+    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, transpose_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+        const value_ = leafValueSym(vfn, board, sym_leaf, transpose_leaf, corner_weight, tail_weight, stats);
         self.entries[slot] = .{ .key = key, .value = value_ };
         return value_;
     }
@@ -919,17 +928,25 @@ pub const ValueCache = struct {
 /// The leaf: `sym_leaf = false` is the single forward pass as before; `true` averages the value
 /// over the 8 dihedral transforms (`symmetryMap`), so one leaf costs `symmetry_count` forward passes
 /// instead of one.
-fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+fn leafValueSym(vfn: Value, board: Board, sym_leaf: bool, transpose_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
     // `= .{}` zeroes the whole 2.3 KiB `Cache` on every leaf -- ~900 times per move -- although each
     // field is written before it is read (`forwardImpl` fills rows, z1, a1 and out). `undefined` is
     // therefore just as safe and costs nothing.
     var cache: Cache = undefined;
     stats.leaves += 1;
     const value = blk: {
-        if (!sym_leaf) break :blk leafValueFast(vfn, board, &cache);
-        var total: f64 = 0;
-        for (0..symmetry_count) |k| total += leafValueFast(vfn, transformBoard(k, board), &cache);
-        break :blk total / @as(f64, @floatFromInt(symmetry_count));
+        if (sym_leaf) {
+            var total: f64 = 0;
+            for (0..symmetry_count) |k| total += leafValueFast(vfn, transformBoard(k, board), &cache);
+            break :blk total / @as(f64, @floatFromInt(symmetry_count));
+        }
+        // #359: the transpose only — the one transform that keeps the corner tile in place, so the
+        // average cannot blend the value of a policy that builds toward another corner (#2034).
+        if (transpose_leaf) {
+            const a = leafValueFast(vfn, board, &cache);
+            break :blk (a + leafValueFast(vfn, transformBoard(7, board), &cache)) / 2;
+        }
+        break :blk leafValueFast(vfn, board, &cache);
     };
     // Both terms are diagonal-invariant, so they are applied after the averaging (#379, #152).
     var total = value;
@@ -1326,6 +1343,8 @@ const Search = struct {
     recover_cut_branches: bool = false,
     /// : average every leaf over the 8 dihedral transforms instead of one forward pass.
     sym_leaf: bool = false,
+    /// : average every leaf with the transposed board's value (#359).
+    transpose_leaf: bool = false,
     /// : at most this many spawn branches per chance node (0 keeps every branch). The draw is a
     /// pure function of the node's board, its depth and `sample_seed`, so the search still never
     /// touches the game's spawn RNG.
@@ -1354,6 +1373,7 @@ const Search = struct {
             .mass_cutoff = self.mass_cutoff,
             .corner_weight = self.corner_weight,
             .tail_weight = self.tail_weight,
+            .transpose_leaf = self.transpose_leaf,
         }, self.sym_leaf, &self.stats);
     }
 
@@ -1884,6 +1904,7 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .omit_leaf_reward = depth.omit_leaf_reward,
         .recover_cut_branches = depth.recover_cut_branches,
         .sym_leaf = sym_leaf,
+        .transpose_leaf = depth.transpose_leaf,
         .sample = depth.sample,
         .sample_seed = depth.sample_seed,
         .sample_min_depth = depth.sample_min_depth,
@@ -2330,6 +2351,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
             if (opts.corner_weight != 0) depth.corner_weight = opts.corner_weight;
             if (opts.tail_weight != 0) depth.tail_weight = opts.tail_weight;
             if (opts.pad_margin != 0) depth.pad_margin = opts.pad_margin;
+            depth.transpose_leaf = opts.transpose_leaf;
             if (opts.sample) |sample| depth.sample = sample;
             depth.sample_seed = opts.sample_seed;
             depth.sample_min_depth = opts.sample_min_depth;
@@ -2926,6 +2948,9 @@ pub const Options = struct {
     /// Score the best two root moves one ply deeper when they are within this value gap (#383), in the
     /// net's own units (1 = 1000 points). `0` (the default) keeps the plain argmax.
     pad_margin: f64 = 0,
+    /// Average every leaf with the value of the transposed board (#359): V(s) = V(s^T) is an exact
+    /// symmetry, so the average halves the leaf noise for one extra forward pass.
+    transpose_leaf: bool = false,
     /// Candidate `dist`: teacher pairs from `computeTeachers`. Every self-play step also takes one
     /// regression step on a uniformly drawn pair, so 1/2 of the updates are distillation.
     distill: ?*Teachers = null,
