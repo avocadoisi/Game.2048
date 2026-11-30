@@ -2775,6 +2775,10 @@ pub const Options = struct {
     /// the spawns, and the moves every seed plays, stay those of the sampled run. Plain per-move TD(0)
     /// with the `greedy1` policy only, see `expectedSpawnIsPlainTd1`.
     expected_spawn: bool = false,
+    /// With `expected_spawn`, average over only this many spawn cells instead of every empty cell
+    /// (#360): K cells are chosen deterministically from a hash of the afterstate, so no rng is drawn
+    /// and the spawn tape is unchanged. 0 = every empty cell (the #321 behaviour, bit-identical).
+    expected_spawn_cells: u8 = 0,
     /// Candidate A: no per-move update during the game; afterwards train every stored afterstate from last to first.
     backward: bool = false,
     /// After the game, re-train the last `replay_k` afterstates once more (0 = off), oldest first.
@@ -2975,7 +2979,7 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1 };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
 /// bound on one game, not an update, so it is carried over.
@@ -2987,12 +2991,13 @@ fn popartIsPlainTd1(opts: Options) bool {
 /// variant that changes the update, the target or the policy would be silently ignored. `move_cap` and
 /// the game time limit bound one game instead of changing an update, so they are carried over.
 fn expectedSpawnIsPlainTd1(opts: Options) bool {
-    return std.meta.eql(opts, Options{ .expected_spawn = opts.expected_spawn, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns });
+    return std.meta.eql(opts, Options{ .expected_spawn = opts.expected_spawn, .expected_spawn_cells = opts.expected_spawn_cells, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns });
 }
 
 pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
+    if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
     if (opts.shape_c == 0) return;
     if (opts.nstep > 0 or opts.backward or opts.replay_k != 0 or opts.priority != null or
         opts.target_net != null or opts.death or opts.teacher != null or
@@ -3656,22 +3661,48 @@ fn symState(state: GameState, k: ?usize) GameState {
 /// spawn outcome the game could produce there, i.e. `V` of the greedy 1-ply reply to each. Cells are
 /// uniform and the tile is 0.9/0.1, so the weights sum to 1 and a board with no empty cell has no spawn
 /// left to average (0, the value of a finished game). Read-only: no spawn is drawn and no weight moves.
-fn expectedSpawnValue(net: *const Net, after: Board) f64 {
+fn expectedSpawnValue(net: *const Net, after: Board, cells_k: u8) f64 {
     const empties = core.countEmpty(after);
     if (empties == 0) return 0;
     const vfn: Value = .{ .single = net };
-    var total: f64 = 0;
+    var cells: [core.BoardCellCount]u8 = undefined;
+    var n: usize = 0;
     for (0..core.BoardSize) |r| {
         for (0..core.BoardSize) |c| {
             if (after[r][c] != 0) continue;
-            for ([_]struct { value: core.Tile, p: f64 }{ .{ .value = 2, .p = 0.9 }, .{ .value = 4, .p = 0.1 } }) |spawn| {
-                var child: GameState = .{ .board = after };
-                child.board[r][c] = spawn.value;
-                total += spawn.p * bestAfterValue(vfn, child);
-            }
+            cells[n] = @intCast(r * core.BoardSize + c);
+            n += 1;
         }
     }
-    return total / @as(f64, @floatFromInt(empties));
+    const take = if (cells_k == 0 or n <= cells_k) n else blk: {
+        var h: u64 = 0x9e3779b97f4a7c15;
+        for (after) |row| {
+            for (row) |v| {
+                h ^= v;
+                h *%= 0x100000001b3;
+            }
+        }
+        var i: usize = 0;
+        while (i < cells_k) : (i += 1) {
+            h = h *% 6364136223846793005 +% 1442695040888963407;
+            const j = i + @as(usize, @intCast((h >> 33) % (n - i)));
+            const t = cells[i];
+            cells[i] = cells[j];
+            cells[j] = t;
+        }
+        break :blk @as(usize, cells_k);
+    };
+    var total: f64 = 0;
+    for (cells[0..take]) |cell| {
+        const r = @as(usize, cell) / core.BoardSize;
+        const c = @as(usize, cell) % core.BoardSize;
+        for ([_]struct { value: core.Tile, p: f64 }{ .{ .value = 2, .p = 0.9 }, .{ .value = 4, .p = 0.1 } }) |spawn| {
+            var child: GameState = .{ .board = after };
+            child.board[r][c] = spawn.value;
+            total += spawn.p * bestAfterValue(vfn, child);
+        }
+    }
+    return total / @as(f64, @floatFromInt(take));
 }
 
 /// One non-terminal per-move TD update: draw the update's symmetry once, build the target
@@ -3681,7 +3712,7 @@ fn expectedSpawnValue(net: *const Net, after: Board) f64 {
 fn tdUpdate(net: *Net, cache: *Cache, p: Pick, next: Pick, spawned: GameState, lr: f64, rng: std.Random, opts: Options, trace: *Net) f64 {
     const sym = updateSym(rng, opts);
     const reward = shapedReward(p, next, opts);
-    const bootstrap = if (opts.expected_spawn) expectedSpawnValue(net, p.after) else tdBootstrap(net, next, spawned, opts, sym.next);
+    const bootstrap = if (opts.expected_spawn) expectedSpawnValue(net, p.after, opts.expected_spawn_cells) else tdBootstrap(net, next, spawned, opts, sym.next);
     const target = clampTarget(reward + bootstrap, opts);
     trainStep(net, cache, symBoard(p.after, sym.after), target, tailWeight(opts, spawned.board, lr), opts, trace);
     return target;
@@ -3695,7 +3726,7 @@ fn tdUpdate(net: *Net, cache: *Cache, p: Pick, next: Pick, spawned: GameState, l
 fn tdTerminalUpdate(net: *Net, cache: *Cache, p: Pick, spawned: GameState, lr: f64, rng: std.Random, opts: Options, trace: *Net) f64 {
     const sym = updateSym(rng, opts);
     const reward = shapedTerminalReward(p, opts);
-    const target = if (opts.expected_spawn) reward + expectedSpawnValue(net, p.after) else reward;
+    const target = if (opts.expected_spawn) reward + expectedSpawnValue(net, p.after, opts.expected_spawn_cells) else reward;
     trainStep(net, cache, symBoard(p.after, sym.after), target, tailWeight(opts, spawned.board, lr), opts, trace);
     return target;
 }
