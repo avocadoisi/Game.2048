@@ -13,7 +13,7 @@ const usage =
     \\Modes:
     \\  play    (default) one CSV row per move of a full game with the shipped policy:
     \\          game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,
-    \\          snake_breaks,lane_mass,usable_empties
+    \\          snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap
     \\          `v_after` is the net's one-ply value of the state after the chosen move and its spawn,
     \\          `delta_v` its change since the previous move, `corner` the largest tile in a corner.
     \\          `drop_threshold` > 0 also prints the 4x4 board before every move whose `delta_v` is
@@ -157,6 +157,63 @@ fn usableEmpties(board: Board) u32 {
         }
     }
     return n;
+}
+
+/// Where a cell sits on the boustrophedon path: the total order a perfect snake would be built along.
+/// These three columns (#387) are geometry relative to that path — the policy does NOT follow it (its
+/// big tiles stack in one edge column), so treat them as a description, not as "usable area".
+fn pathIndex(r: usize, c: usize) usize {
+    return r * core.BoardSize + (if (r % 2 == 0) c else core.BoardSize - 1 - c);
+}
+
+/// The furthest cell on the path that still holds a tile: the usable region cannot extend past it
+/// without breaking the monotone order. A finished snake reads 15, the observed two-column block 6-8.
+fn lineSpan(board: Board) u32 {
+    var span: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] != 0) span = @max(span, @as(u32, @intCast(pathIndex(r, c))));
+        }
+    }
+    return span;
+}
+
+/// Empty cells in front of the last tile on the path: slots the ladder skipped, so a spawn landing
+/// there is cut off from the tail (#387).
+fn holes(board: Board) u32 {
+    const span = lineSpan(board);
+    var n: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] == 0 and pathIndex(r, c) < span) n += 1;
+        }
+    }
+    return n;
+}
+
+/// Path distance between the two tiles that must merge next (the largest level). 0 when the largest
+/// tile has no partner: every extra cell between them is a cell the pair has to travel (#387).
+fn tailGap(board: Board) u32 {
+    const top = maxTileOf(board);
+    if (top == 0) return 0;
+    var first: ?usize = null;
+    var second: ?usize = null;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] != top) continue;
+            const i = pathIndex(r, c);
+            if (first == null) {
+                first = i;
+            } else if (second == null) {
+                second = i;
+            } else {
+                second = @min(second.?, i);
+            }
+        }
+    }
+    const a = first orelse return 0;
+    const b = second orelse return 0;
+    return @intCast(if (a > b) a - b else b - a);
 }
 
 /// Sum of levels: the total tile mass, a monotone measure of how much has been built.
@@ -366,7 +423,7 @@ pub fn main(init: std.process.Init) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
     const net = try nn.parse(bytes);
     const vfn: nn.Value = .{ .single = &net };
-    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties\n", .{});
+    std.debug.print("game,move,score,empties,max,corner,dir,v_after,delta_v,best_root,nbig,pairmax,mass,snake_breaks,lane_mass,usable_empties,line_span,holes,tail_gap\n", .{});
 
     var g: u32 = 0;
     while (g < games) : (g += 1) {
@@ -386,11 +443,12 @@ pub fn main(init: std.process.Init) !void {
             const v_after = nn.valueAt(vfn, next.board, &cache);
             var root_cache: nn.ValueCache = .{};
             const root = nn.scoreRootMoveValue(vfn, state, mode, chosen, &root_cache) orelse std.math.nan(f64);
-            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d}\n", .{
+            std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d:.4},{d:.4},{d:.4},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
                 g,                      move,                     state.score,           emptiesOf(state.board),
                 maxTileOf(state.board), maxCorner(state.board),   dirName(chosen),       v_after,
                 v_after - previous,     root,                     bigCount(state.board), @intFromBool(maxHasPair(state.board)),
                 massOf(state.board),    snakeBreaks(state.board), laneMass(state.board), usableEmpties(state.board),
+                lineSpan(state.board),  holes(state.board),       tailGap(state.board),
             });
             if (drop_threshold > 0 and v_after - previous < -drop_threshold) {
                 std.debug.print("# drop game {d} move {d}: dv {d:.2} score {d} before:\n", .{ g, move, v_after - previous, state.score });
