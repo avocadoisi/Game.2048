@@ -9158,7 +9158,7 @@ test "expected spawn prices both tiles of the greedy 1-ply reply (#321)" {
         .{ 8, 64, 128, 256 },
         .{ 16, 128, 256, 512 },
     };
-    try std.testing.expectApproxEqAbs(@as(f64, 0.9 * (0.004 + 1) + 0.1 * (0.008 + 1)), expectedSpawnValue(&net, after), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.9 * (0.004 + 1) + 0.1 * (0.008 + 1)), expectedSpawnValue(&net, after, 0), 1e-12);
 
     // The pending reward is added once, on top of the expectation, and the sampled continuation is
     // ignored: `next` is a board no move of `after` reaches.
@@ -9183,7 +9183,7 @@ test "expected spawn prices the alive spawns a terminal move still had (#321)" {
         .{ 8, 16, 32, 64 },
         .{ 128, 256, 4, 0 },
     };
-    try std.testing.expectApproxEqAbs(@as(f64, 0.9 * 0 + 0.1 * (0.008 + 1)), expectedSpawnValue(&net, after), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.9 * 0 + 0.1 * (0.008 + 1)), expectedSpawnValue(&net, after, 0), 1e-12);
 
     var cache: Cache = .{};
     var trace = std.mem.zeroes(Net);
@@ -9253,7 +9253,54 @@ test "expected spawn averages every spawn outcome with weights that sum to one (
         }
     }
     try std.testing.expect(empties == 2);
-    try std.testing.expectApproxEqRel(total / empties, expectedSpawnValue(&net, board), 1e-12);
+    try std.testing.expectApproxEqRel(total / empties, expectedSpawnValue(&net, board, 0), 1e-12);
+}
+
+test "K spawn cells pick one deterministic cell and scale by K (#360)" {
+    const net = emptyCountNet();
+    var board: [core.BoardCellCount]core.Tile = @splat(0);
+    board[0] = 8;
+    board[1] = 8;
+    board[2] = 4;
+    board[3] = 2;
+    board[4] = 2;
+    board[5] = 4;
+    board[6] = 8;
+    board[7] = 16;
+    board[8] = 16;
+    board[9] = 32;
+    board[10] = 64;
+    board[11] = 128;
+    board[12] = 256;
+    board[13] = 512;
+    var grid: Board = undefined;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| grid[r][c] = board[r * core.BoardSize + c];
+    }
+    // Two empty cells: K=1 must equal one of the two per-cell averages, K=0 their mean.
+    var cell_values: [2]f64 = undefined;
+    var n: usize = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (grid[r][c] != 0) continue;
+            var child = GameState{ .board = grid };
+            child.board[r][c] = 2;
+            var v = 0.9 * greedyReplyValue(&net, child);
+            child.board[r][c] = 4;
+            v += 0.1 * greedyReplyValue(&net, child);
+            cell_values[n] = v;
+            n += 1;
+        }
+    }
+    try std.testing.expect(n == 2);
+    const one = expectedSpawnValue(&net, grid, 1);
+    try std.testing.expectApproxEqAbs(one, expectedSpawnValue(&net, grid, 1), 0);
+    try std.testing.expect(
+        std.math.approxEqAbs(f64, one, cell_values[0], 1e-12) or
+            std.math.approxEqAbs(f64, one, cell_values[1], 1e-12),
+    );
+    const both = expectedSpawnValue(&net, grid, 2);
+    try std.testing.expectApproxEqAbs((cell_values[0] + cell_values[1]) / 2, both, 1e-12);
 }
 
 test "expected spawn target equals the sampled target when the tile cannot matter (#321)" {
@@ -9266,7 +9313,7 @@ test "expected spawn target equals the sampled target when the tile cannot matte
         .{ 0, 8, 16, 32 },
         .{ 128, 256, 512, 1024 },
     };
-    try std.testing.expectApproxEqAbs(@as(f64, 0.016 + 1), expectedSpawnValue(&net, after), 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.016 + 1), expectedSpawnValue(&net, after, 0), 1e-12);
 
     // The sampled path: the game draws the tile, plays the best reply, and bootstraps reward + V.
     var spawned = GameState{ .board = after };
