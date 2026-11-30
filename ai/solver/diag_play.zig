@@ -18,6 +18,7 @@ const usage =
     \\          `delta_v` its change since the previous move, `corner` the largest tile in a corner.
     \\          `drop_threshold` > 0 also prints the 4x4 board before every move whose `delta_v` is
     \\          below -threshold (#152).
+    \\  decide  per-sampled-move signals vs whether a deeper search picks the same move (#384)
     \\  whatif  play one game to `from_move`, then force each legal direction there and let the policy
     \\          finish: the undo experiment, run offline without touching the game's random stream.
     \\
@@ -338,6 +339,71 @@ fn playTo(net: *const nn.Net, rng: std.Random, moves: u32) GameState {
     return state;
 }
 
+/// #384: does any cheap search signal tell a decided position from an undecided one? The label is
+/// "the 2-ply choice is the 3-ply choice" on the same board; the candidates are the top-two gap, the
+/// spread of the four root values, the empties count and how many directions merge at all.
+fn decide(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 2;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 9000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 10;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("game,move,empties,best2,best3,same,gap2,sd2,merges\n", .{});
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            if (move % every == 0) {
+                const deep3 = nn.bestMoveValue(vfn, state, nn.Mode.deep3) orelse chosen;
+                var vals = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
+                var merges: u32 = 0;
+                for ([_]Direction{ .up, .left, .down, .right }, 0..) |d, i| {
+                    var probe = state;
+                    if (!probe.slideTrusted(d).changed) continue;
+                    merges += 1;
+                    var cache: nn.ValueCache = .{};
+                    vals[i] = nn.scoreRootMoveValue(vfn, state, nn.Mode.deep, d, &cache) orelse std.math.nan(f64);
+                }
+                var best_v: f64 = -std.math.inf(f64);
+                var second_v: f64 = -std.math.inf(f64);
+                var sum: f64 = 0;
+                var n: u32 = 0;
+                for (vals) |v| {
+                    if (std.math.isNan(v)) continue;
+                    if (v > best_v) {
+                        second_v = best_v;
+                        best_v = v;
+                    } else if (v > second_v) second_v = v;
+                    sum += v;
+                    n += 1;
+                }
+                const mean = if (n == 0) 0 else sum / @as(f64, @floatFromInt(n));
+                var var_: f64 = 0;
+                for (vals) |v| {
+                    if (!std.math.isNan(v)) var_ += (v - mean) * (v - mean);
+                }
+                const sd = if (n < 2) 0 else @sqrt(var_ / @as(f64, @floatFromInt(n)));
+                const gap = if (n < 2) 0 else best_v - second_v;
+                std.debug.print("{d},{d},{d},{s},{s},{d},{d:.4},{d:.4},{d}\n", .{
+                    g, move, emptiesOf(state.board), dirName(chosen), dirName(deep3), @intFromBool(chosen == deep3), gap, sd, merges,
+                });
+            }
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+    }
+}
+
 /// The undo experiment, run offline: play to `from_move`, then force each legal direction there and
 /// let the policy finish. If every branch ends at the same score the loss was accumulated shuffling;
 /// if one branch survives much longer, that move was the hinge (#152).
@@ -488,6 +554,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "whatif")) return whatIf(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "hinge")) return hinge(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "decide")) return decide(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;
