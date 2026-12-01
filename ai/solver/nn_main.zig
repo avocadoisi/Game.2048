@@ -2269,13 +2269,13 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",   "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix",   "sym",
-        "symlam", "symbatch",     "rsym",     "rtgt",      "explore",   "explore20", "open8",    "open16",
-        "nstep",  "death",        "t2",       "p2",        "tp2",       "d2",        "d3",       "dumpp2",
-        "tch",    "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume",   "mstd",
-        "dump",   "ft2",          "restart",  "adam",      "tailw",     "clamp",     "shape",    "clip",
-        "pairw",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",
-        "popart", "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",
+        "base",   "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix",    "sym",
+        "symlam", "symbatch",     "rsym",     "rtgt",      "td1t",      "explore",   "explore20", "open8",
+        "nstep",  "death",        "t2",       "p2",        "tp2",       "d2",        "d3",        "dumpp2",
+        "tch",    "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume",    "mstd",
+        "dump",   "ft2",          "restart",  "adam",      "tailw",     "clamp",     "shape",     "clip",
+        "pairw",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",       "rlam",
+        "popart", "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
