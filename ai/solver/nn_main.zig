@@ -102,6 +102,7 @@ const usage =
     \\  pairw         (#210) paired comparison of two weight files: A = weights_path with `deep`,
     \\                B = the path after the `-` par slot with `deep`, same spawn tape per game
     \\  pairleaf      (#260) A = current, B = omit the last reward before a leaf; same spawn tape,
+    \\  pairesn       (#361) A = one net, B = the mean of A's net and the extra path; same spawn tape,
     \\                optional search mode `deep` (default) or `deep3` at arg 12
     \\  pairrow       (#267) paired comparison of two eval rows: A = the row index at the dump slot
     \\                (arg 11), B = the index at arg 12, same net and spawn tape; prints per-side
@@ -241,6 +242,7 @@ const Variant = enum {
     clip,
     pairw,
     pairleaf,
+    pairesn,
     pairrow,
     leaf,
     pair,
@@ -351,6 +353,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .clip, .build = &buildClip, .rows = false, .max_args = .clip },
     .{ .variant = .pairw, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairleaf, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
+    .{ .variant = .pairesn, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow },
     .{ .variant = .leaf, .build = &buildLeaf },
     .{ .variant = .pair, .build = &buildPlain, .rows = false },
@@ -1192,6 +1195,7 @@ pub fn main(init: std.process.Init) !void {
     // the same policy, so a candidate net is judged against the shipped one on identical spawns.
     const is_pairw = spec.variant == .pairw;
     const is_pairleaf = spec.variant == .pairleaf;
+    const is_pairesn = spec.variant == .pairesn;
     const is_pairrow = spec.variant == .pairrow;
     const is_leaf = spec.variant == .leaf;
     const leaf_mode: nn.Mode = if (is_pairleaf) parsePairLeafMode(if (args.len > 11) args[11] else null) orelse {
@@ -1529,7 +1533,8 @@ pub fn main(init: std.process.Init) !void {
     // A second net, so `pairw` can put a candidate file against the reference on the same spawns.
     var net_b: nn.Net = undefined;
     var net32_b: nn.Net32 = undefined;
-    const pair_b_value: nn.Value = if (is_pairw) blk: {
+    var pair_ens: nn.Pair = undefined;
+    const pair_b_value: nn.Value = if (is_pairw or is_pairesn) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
             std.debug.print("pairw needs the second weights path after the `-` par slot\n{s}", .{usage});
@@ -1539,6 +1544,10 @@ pub fn main(init: std.process.Init) !void {
         if (comptime nn.f32_weights) {
             net32_b = nn.toF32(&net_b);
             break :blk .{ .f32 = &net32_b };
+        }
+        if (is_pairesn) {
+            pair_ens = .{ .a = if (eval_value == .single) eval_value.single else &net, .b = &net_b };
+            break :blk .{ .pair = &pair_ens };
         }
         break :blk .{ .single = &net_b };
     } else eval_value;
@@ -1580,7 +1589,7 @@ pub fn main(init: std.process.Init) !void {
             },
         };
     }
-    if (is_pair or is_pairw or is_pairleaf or is_pairrow) {
+    if (is_pair or is_pairw or is_pairleaf or is_pairrow or is_pairesn) {
         const pair_games = eval_games * seed_ranges;
         const spawns = try init.gpa.alloc(nn.Spawn, 20_000);
         defer init.gpa.free(spawns);
@@ -1614,7 +1623,7 @@ pub fn main(init: std.process.Init) !void {
             const b_start = std.Io.Clock.awake.now(init.io);
             const b = if (is_pairrow)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_b.?.mode, &replay, pair_opts_b)
-            else if (is_pairw)
+            else if (is_pairw or is_pairesn)
                 nn.playTapedValueOpts(pair_b_value, pair_rng.random(), .deep, &replay, pair_opts_b)
             else if (is_pairleaf)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), leaf_mode, &replay, pair_opts_b)
@@ -2269,13 +2278,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",   "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix",    "sym",
-        "symlam", "symbatch",     "rsym",     "rtgt",      "td1t",      "explore",   "explore20", "open8",
-        "nstep",  "death",        "t2",       "p2",        "tp2",       "d2",        "d3",        "dumpp2",
-        "tch",    "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume",    "mstd",
-        "dump",   "ft2",          "restart",  "adam",      "tailw",     "clamp",     "shape",     "clip",
-        "pairw",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",       "rlam",
-        "popart", "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
+        "base",   "backward", "replay",       "tnet",     "priority",  "midgame",   "midmix",    "sym",
+        "symlam", "symbatch", "rsym",         "rtgt",     "td1t",      "explore",   "explore20", "open8",
+        "nstep",  "death",    "t2",           "p2",       "tp2",       "d2",        "d3",        "dumpp2",
+        "tch",    "tchadd",   "dist",         "dson",     "oi",        "oi16",      "resume",    "mstd",
+        "dump",   "ft2",      "restart",      "adam",     "tailw",     "clamp",     "shape",     "clip",
+        "pairw",  "pairesn",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",
+        "rlam",   "popart",   "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",
+        "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2318,7 +2328,7 @@ test "variant table resume and dump sets match the old hand lists (#314)" {
 
 test "variant table rows flag matches the old row_spec exclusion (#314)" {
     const no_rows = [_][]const u8{
-        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "pair", "pairleaf", "pairrow",
+        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "pair", "pairleaf", "pairrow", "pairesn",
     };
     var no_rows_count: usize = 0;
     for (variant_specs) |spec| {
@@ -2379,6 +2389,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "clip", .no_rows = 15, .no_rows_par = 15, .rows = null },
         .{ .name = "pairw", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairleaf", .no_rows = 12, .no_rows_par = 13, .rows = null },
+        .{ .name = "pairesn", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairrow", .no_rows = 13, .no_rows_par = 13, .rows = null },
         .{ .name = "leaf", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "pair", .no_rows = 11, .no_rows_par = 13, .rows = null },
@@ -2531,6 +2542,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "clip", .opts = .{ .grad_clip = default_clip_cap } },
         .{ .name = "pairw", .opts = .{} },
         .{ .name = "pairleaf", .opts = .{} },
+        .{ .name = "pairesn", .opts = .{} },
         .{ .name = "pairrow", .opts = .{} },
         .{ .name = "leaf", .opts = .{ .omit_leaf_reward = true } },
         .{ .name = "pair", .opts = .{} },

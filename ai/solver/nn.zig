@@ -557,7 +557,14 @@ pub fn stageOfEmpties(empties: usize) usize {
 /// (#348) is the same net stored and evaluated as f32: half the bytes to read per leaf and an
 /// f32x4 first layer under `-Dnn-simd`. Nothing selects either on its own; the f64 net stays the
 /// default.
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32 };
+/// Two nets averaged at a leaf (#361). Each forward runs its own net, so the leaf costs twice as
+/// much as `.single`; the buffers are thread-local, so the value stays a pure function of the board.
+pub const Pair = struct { a: *const Net, b: *const Net };
+
+pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair };
+
+threadlocal var pair_cache_a: Cache = undefined;
+threadlocal var pair_cache_b: Cache = undefined;
 
 /// `forward` for a `Value`; `cache` belongs to the net being evaluated and is unused for staged,
 /// quantized and f32 values.
@@ -567,6 +574,7 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
         .staged => |staged| staged.forward(board),
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
+        .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
     };
 }
 
@@ -1017,6 +1025,7 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
     return switch (vfn) {
         .single => |net| forwardLeaf(net, board, cache),
         .f32 => |net| forwardLeafF32(net, board, cache),
+        .pair => |p| 0.5 * (forwardLeaf(p.a, board, &pair_cache_a) + forwardLeaf(p.b, board, &pair_cache_b)),
         else => valueAt(vfn, board, cache),
     };
 }
