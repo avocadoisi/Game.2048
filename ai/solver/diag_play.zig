@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("core");
 const nn = @import("nn");
+const ntuple = @import("ntuple");
 
 const Board = core.Board;
 const Direction = core.Direction;
@@ -20,6 +21,7 @@ const usage =
     \\          below -threshold (#152).
     \\  decide  per-sampled-move signals vs whether a deeper search picks the same move (#384)
     \\  spawn4  per-sampled-move "a 4 instead of a 2" gap at the root, for the #382 trigger
+    \\  ntu     per-sampled-move disagreement between the NN and an n-tuple table (#355)
     \\  whatif  play one game to `from_move`, then force each legal direction there and let the policy
     \\          finish: the undo experiment, run offline without touching the game's random stream.
     \\
@@ -396,6 +398,86 @@ fn playTo(net: *const nn.Net, rng: std.Random, moves: u32) GameState {
     return state;
 }
 
+/// #355: does the n-tuple representation disagree with the NN on the same positions, and how often is
+/// the n-tuple's choice inside the NN's top two? The table is the quantized wide one the browser
+/// plays (1-ply, summed readout); a `deep` n-tuple is stronger (105,315 vs 68,383) but the premise
+/// only needs the disagreement rate of a *different* representation.
+fn ntuMode(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 3;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 5000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 100;
+    const table = if (args.len > 6) args[6] else "ai/solver/ntuple_wide_q16.bin";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    const q = try ntuple.loadQuantized(init.io, gpa, table);
+    std.debug.print("game,move,empties,nn_best,nn_second,ntu,same,in_top2,v3_best,v3_ntu\n", .{});
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            if (move % every == 0) {
+                var vals = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
+                for ([_]Direction{ .up, .left, .down, .right }, 0..) |d, i| {
+                    var probe = state;
+                    if (!probe.slideTrusted(d).changed) continue;
+                    var cache: nn.ValueCache = .{};
+                    vals[i] = nn.scoreRootMoveValue(vfn, state, nn.Mode.deep, d, &cache) orelse std.math.nan(f64);
+                }
+                var best_i: usize = 4;
+                var second_i: usize = 4;
+                var best_v: f64 = -std.math.inf(f64);
+                var second_v: f64 = -std.math.inf(f64);
+                for (vals, 0..) |v, i| {
+                    if (std.math.isNan(v)) continue;
+                    if (v > best_v) {
+                        second_v = best_v;
+                        second_i = best_i;
+                        best_v = v;
+                        best_i = i;
+                    } else if (v > second_v) {
+                        second_v = v;
+                        second_i = i;
+                    }
+                }
+                const dirs = [_]Direction{ .up, .left, .down, .right };
+                const ntu_dir = ntuple.bestMoveQuantized(&q, state) orelse dirs[best_i];
+                const ntu_i = @backingInt(ntu_dir);
+                var empties: u32 = 0;
+                for (0..core.BoardSize) |r| {
+                    for (0..core.BoardSize) |c| if (state.board[r][c] == 0) {
+                        empties += 1;
+                    };
+                }
+                // The referee: the 3-ply value of both candidates, so "who is right" has a number even
+                // though deep3 is itself only +4k over deep.
+                var v3 = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
+                for ([_]Direction{ .up, .left, .down, .right }, 0..) |d, i| {
+                    var probe = state;
+                    if (!probe.slideTrusted(d).changed) continue;
+                    var cache: nn.ValueCache = .{};
+                    v3[i] = nn.scoreRootMoveValue(vfn, state, nn.Mode.deep3, d, &cache) orelse std.math.nan(f64);
+                }
+                std.debug.print("{d},{d},{d},{s},{s},{s},{d},{d},{d:.2},{d:.2}\n", .{
+                    g,                 move,                          empties,                                            @tagName(dirs[best_i]), if (second_i == 4) "-" else @tagName(dirs[second_i]),
+                    @tagName(ntu_dir), @intFromBool(ntu_i == best_i), @intFromBool(ntu_i == best_i or ntu_i == second_i), v3[best_i],             v3[ntu_i],
+                });
+            }
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+    }
+}
+
 /// #382: how much does a 4 instead of a 2 cost at the root, and would a trigger ever fire?
 /// For every root direction we price the afterstate's leaf value with a 4 and with a 2 in the same
 /// empty cell and average over the cells, so `gap` is the worst direction's mean loss from the 4.
@@ -695,6 +777,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "hinge")) return hinge(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "decide")) return decide(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "spawn4")) return spawn4(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "ntu")) return ntuMode(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;

@@ -416,6 +416,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "core", .module = core_mod },
                 .{ .name = "nn", .module = nn_mod },
+                .{ .name = "ntuple", .module = ntuple_mod },
             },
         }),
     });
