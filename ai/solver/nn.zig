@@ -2820,6 +2820,11 @@ pub const Options = struct {
     /// afterstate and the target's next board, so the update is that of the rotated transition. A
     /// terminal target is the reward alone and is not rotated. Draws one rng value per update.
     rtgt: bool = false,
+    /// Half the per-move TD updates train the transposed board instead of the board itself (#362).
+    /// The transpose is the one non-trivial transform that keeps the largest tile in its corner, so
+    /// this doubles the data without mixing two policies' values, unlike `rsym` (8-way) or `#178`.
+    /// Draws one rng value per update, so the spawn stream differs from `base` after the first move.
+    transpose_updates: bool = false,
     /// Potential-based reward shaping with `Phi(board) = shape_c * countEmpty(board) / 15` and
     /// gamma = 1: the target becomes `reward + Phi(next.after) - Phi(p.after) + V(next.after)`
     /// (`reward - Phi(p.after)` when terminal). `0` returns the raw reward through a branch, not
@@ -3007,7 +3012,7 @@ pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.nstep > 0 or opts.backward or opts.replay_k != 0 or opts.priority != null or
         opts.target_net != null or opts.death or opts.teacher != null or
         opts.distill != null or opts.distill_only or opts.deep_mix or opts.dump_record or opts.restart or
-        opts.rsym or opts.rtgt or opts.lambda > 0 or
+        opts.rsym or opts.rtgt or opts.transpose_updates or opts.lambda > 0 or
         opts.target != .td1 or opts.selfplay != .greedy1)
         return error.ShapeRequiresPlainTd1;
 }
@@ -3633,6 +3638,9 @@ fn restartState(rng: std.Random, buffer: *Dump) GameState {
     return state;
 }
 
+/// The dihedral index of the transpose (`symmetryMap` k = 7); see `transpose_updates` (#362).
+pub const transpose_sym: usize = 7;
+
 /// The dihedral transform drawn for one per-move TD update. `rtgt` draws once and gives the same
 /// `k` to the input afterstate and to the target's next board, so the update is the TD update of the
 /// rotated transition. `rsym` keeps the target canonical and rotates only the input.
@@ -3649,6 +3657,9 @@ fn updateSym(rng: std.Random, opts: Options) UpdateSym {
     if (opts.rtgt) {
         const k = rng.uintLessThan(usize, symmetry_count);
         return .{ .after = k, .next = k };
+    }
+    if (opts.transpose_updates and rng.boolean()) {
+        return .{ .after = transpose_sym, .next = transpose_sym };
     }
     if (opts.rsym) return .{ .after = rng.uintLessThan(usize, symmetry_count) };
     return .{};

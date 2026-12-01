@@ -29,6 +29,8 @@ const usage =
     \\                       the afterstate; same cost as base, unlike sym's 8 updates)
     \\              rtgt    (#273: rsym plus the target's next board rotated by the same transform, so
     \\                       the update is the TD update of a rotated transition; same cost as base)
+    \\              td1t    (#362: half the per-move updates train the transposed board; the transpose
+    \\                       keeps the largest tile in its corner, unlike rsym's 8-way draw)
     \\              symlam  (#72: sym plus TD(lambda) eligibility traces with lambda = 0.7)
     \\              lam     (#300: `replay_k` from scratch, with the replay sweep itself run as TD(lambda) over one
     \\                              accumulating trace; index 13 = lambda, default 0.7, `0` = the TD(0) control)
@@ -207,6 +209,7 @@ const Variant = enum {
     symbatch,
     rsym,
     rtgt,
+    td1t,
     explore,
     explore20,
     open8,
@@ -315,6 +318,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .symlam, .build = &buildSymLambda },
     .{ .variant = .symbatch, .build = &buildSymBatch },
     .{ .variant = .rsym, .build = &buildRsym },
+    .{ .variant = .td1t, .build = &buildTd1t },
     .{ .variant = .rtgt, .build = &buildRtgt },
     .{ .variant = .explore, .build = &buildExplore },
     .{ .variant = .explore20, .build = &buildExplore20 },
@@ -435,6 +439,11 @@ fn buildRsym(_: *const BuildCtx) anyerror!nn.Options {
 /// `rtgt`: `rsym` with the TD target's next board rotated by the same transform.
 fn buildRtgt(_: *const BuildCtx) anyerror!nn.Options {
     return .{ .rtgt = true };
+}
+
+/// `td1t`: half the per-move updates train the transposed afterstate (#362).
+fn buildTd1t(_: *const BuildCtx) anyerror!nn.Options {
+    return .{ .transpose_updates = true };
 }
 
 /// `explore`: 5% of the self-play moves are uniformly random instead of greedy.
