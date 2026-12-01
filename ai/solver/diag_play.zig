@@ -19,6 +19,7 @@ const usage =
     \\          `drop_threshold` > 0 also prints the 4x4 board before every move whose `delta_v` is
     \\          below -threshold (#152).
     \\  decide  per-sampled-move signals vs whether a deeper search picks the same move (#384)
+    \\  spawn4  per-sampled-move "a 4 instead of a 2" gap at the root, for the #382 trigger
     \\  whatif  play one game to `from_move`, then force each legal direction there and let the policy
     \\          finish: the undo experiment, run offline without touching the game's random stream.
     \\
@@ -395,6 +396,88 @@ fn playTo(net: *const nn.Net, rng: std.Random, moves: u32) GameState {
     return state;
 }
 
+/// #382: how much does a 4 instead of a 2 cost at the root, and would a trigger ever fire?
+/// For every root direction we price the afterstate's leaf value with a 4 and with a 2 in the same
+/// empty cell and average over the cells, so `gap` is the worst direction's mean loss from the 4.
+/// Values are in units of 1,000 points (the same scale as the trigger thresholds 1..3).
+fn spawn4(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 4;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 5000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 100;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("game,move,empties,gap,argmax_flip\n", .{});
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            if (move % every == 0) {
+                var v2 = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
+                var v4 = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
+                for ([_]Direction{ .up, .left, .down, .right }, 0..) |d, i| {
+                    var after = state;
+                    if (!after.slideTrusted(d).changed) continue;
+                    var sum2: f64 = 0;
+                    var sum4: f64 = 0;
+                    var cells: u32 = 0;
+                    for (0..core.BoardSize) |r| {
+                        for (0..core.BoardSize) |c| {
+                            if (after.board[r][c] != 0) continue;
+                            var child = after;
+                            child.board[r][c] = 2;
+                            var cache2: nn.Cache = .{};
+                            sum2 += nn.valueAt(vfn, child.board, &cache2);
+                            child.board[r][c] = 4;
+                            var cache4: nn.Cache = .{};
+                            sum4 += nn.valueAt(vfn, child.board, &cache4);
+                            cells += 1;
+                        }
+                    }
+                    if (cells == 0) continue;
+                    v2[i] = sum2 / @as(f64, @floatFromInt(cells));
+                    v4[i] = sum4 / @as(f64, @floatFromInt(cells));
+                }
+                var best2: f64 = -std.math.inf(f64);
+                var best4: f64 = -std.math.inf(f64);
+                var gap: f64 = 0;
+                var dir2: usize = 4;
+                var dir4: usize = 4;
+                for (0..4) |i| {
+                    if (std.math.isNan(v2[i])) continue;
+                    if (v2[i] > best2) {
+                        best2 = v2[i];
+                        dir2 = i;
+                    }
+                    if (v4[i] > best4) {
+                        best4 = v4[i];
+                        dir4 = i;
+                    }
+                    gap = @max(gap, v2[i] - v4[i]);
+                }
+                var empties: u32 = 0;
+                for (0..core.BoardSize) |r| {
+                    for (0..core.BoardSize) |c| if (state.board[r][c] == 0) {
+                        empties += 1;
+                    };
+                }
+                std.debug.print("{d},{d},{d},{d:.6},{d}\n", .{ g, move, empties, gap, @intFromBool(dir2 != dir4) });
+            }
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+    }
+}
+
 /// #384: does any cheap search signal tell a decided position from an undecided one? The label is
 /// "the 2-ply choice is the 3-ply choice" on the same board; the candidates are the top-two gap, the
 /// spread of the four root values, the empties count and how many directions merge at all.
@@ -611,6 +694,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "whatif")) return whatIf(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "hinge")) return hinge(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "decide")) return decide(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "spawn4")) return spawn4(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;
