@@ -1500,8 +1500,9 @@ pub fn main(init: std.process.Init) !void {
     const results = results_buf[0..result_count];
     const games = eval_games * seed_ranges;
     // One search per core already: splitting each move over four threads as well only oversubscribes
-    // the box (#92), so the root pool is for the single-game path.
-    nn.root_pool_enabled = games <= 1;
+    // the box (#92), so the root pool is for the single-game path. An explicit
+    // `GAME2048_ROOT_THREADS=1` still wins, so a measurement can turn the pool off for one game.
+    if (games > 1) nn.root_pool_enabled = false;
     // `mstd` evaluates through the staged value, everything else through the single net — unless
     // the build asks for f32 weights, in which case the eval runs exactly what `solver.nnValue`
     // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
