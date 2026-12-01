@@ -23,6 +23,10 @@ const usage =
     \\  spawn4  per-sampled-move "a 4 instead of a 2" gap at the root, for the #382 trigger
     \\  ntu     per-sampled-move disagreement between the NN and an n-tuple table (#355)
     \\  roll    per-sampled-move finite rollout value vs the 3-ply referee (#354)
+    \\  corner  counterfactual corner probe (#379): at sampled moves, swap the unique largest tile
+    \\          with every other cell and print the net's value delta per destination
+    \\          (c = corner, e = edge, i = interior), so "does V already price the corner?" is
+    \\          answered on the same board instead of across boards.
     \\  whatif  play one game to `from_move`, then force each legal direction there and let the policy
     \\          finish: the undo experiment, run offline without touching the game's random stream.
     \\
@@ -861,6 +865,86 @@ fn hinge(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u
     }
 }
 
+fn cornerMode(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 2;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 9000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 25;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("game,move,score,empties,max,src_corner,kind,cell,swapped,delta\n", .{});
+    var cache: nn.Cache = .{};
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            if (move % every == 0 and maxTileOf(state.board) >= 512) probeCorner(g, move, &state, vfn, &cache);
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+        std.debug.print("# game {d} over: score={d} moves={d}\n", .{ g, state.score, move });
+    }
+}
+
+const CellKind = enum { c, e, i };
+
+fn cellKind(cell: usize) CellKind {
+    const r = cell / core.BoardSize;
+    const c = cell % core.BoardSize;
+    const edge_r = r == 0 or r == core.BoardSize - 1;
+    const edge_c = c == 0 or c == core.BoardSize - 1;
+    if (edge_r and edge_c) return .c;
+    if (edge_r or edge_c) return .e;
+    return .i;
+}
+
+/// #379: across boards the net looks like it prices the corner (+11k at 8192 with <=4 empties), but
+/// boards that hold the corner differ in everything else. This pays the counterfactual instead: take
+/// the unique largest tile and swap it with every other cell, so each destination is scored on the
+/// same board with the same tile multiset. Only the largest tile's position changes.
+fn probeCorner(g: u32, move: u32, state: *const GameState, vfn: nn.Value, cache: *nn.Cache) void {
+    const board = state.board;
+    const mx = maxTileOf(board);
+    var src: usize = core.BoardCellCount;
+    var count: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] == mx) {
+                src = r * core.BoardSize + c;
+                count += 1;
+            }
+        }
+    }
+    // a duplicated largest tile has no unique "the corner tile", so the swap would be ambiguous
+    if (count != 1) return;
+    const src_corner = cellKind(src) == .c;
+    const v0 = nn.valueAt(vfn, board, cache);
+    for (0..core.BoardCellCount) |dest| {
+        if (dest == src) continue;
+        var probe = board;
+        const sr = src / core.BoardSize;
+        const sc = src % core.BoardSize;
+        const dr = dest / core.BoardSize;
+        const dc = dest % core.BoardSize;
+        probe[sr][sc] = board[dr][dc];
+        probe[dr][dc] = board[sr][sc];
+        const v = nn.valueAt(vfn, probe, cache);
+        std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d},{d},{d:.4}\n", .{
+            g,                        move, state.score,   emptiesOf(board), mx, @intFromBool(src_corner),
+            @tagName(cellKind(dest)), dest, board[dr][dc], v - v0,
+        });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(gpa);
@@ -876,6 +960,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "spawn4")) return spawn4(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "ntu")) return ntuMode(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "roll")) return rollMode(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "corner")) return cornerMode(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;
