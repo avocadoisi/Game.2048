@@ -2093,6 +2093,8 @@ pub const Mode = enum {
     /// 2-ply with the cumulative-mass cut of instead of the fixed probability cut: the same tree as
     /// `deep`, minus the lowest-probability spawn branches up to `mass2_ply_cutoff` of each node's mass.
     deep_mass,
+    /// `deep3` plus the `deep_mass` chance cut: the 1e-2 spawn cut and the 5% mass cut together.
+    deep3_mass,
     /// 2-ply while the board has 8+ empty cells, then 3-ply with the 1e-2 cut.
     phase_h1,
     /// Same start, 3-ply from 5..7 empty cells, and the 1e-4 cut once 4 or fewer are left.
@@ -2167,6 +2169,8 @@ const phase_schedules = struct {
     const deep3_recover = [_]Phase{.{ .min_empty = 0, .ply = 3, .cutoff = deep3_cutoff }};
     /// : one row, the `deep` tree with the cumulative-mass cut
     const deep_mass = [_]Phase{.{ .min_empty = 0, .ply = 2, .cutoff = full_width_cutoff, .mass_cutoff = mass2_ply_cutoff }};
+    /// `deep3`'s 1e-2 cut plus the same 5% mass cut at every chance node.
+    const deep3_mass = [_]Phase{.{ .min_empty = 0, .ply = 3, .cutoff = deep3_cutoff, .mass_cutoff = mass2_ply_cutoff }};
     const phase_h1 = [_]Phase{
         .{ .min_empty = 8, .ply = 2, .cutoff = full_width_cutoff },
         .{ .min_empty = 0, .ply = 3, .cutoff = deep3_cutoff },
@@ -2235,6 +2239,7 @@ fn schedule(mode: Mode) []const Phase {
         .deep4 => &phase_schedules.deep4,
         .deep3_recover => &phase_schedules.deep3_recover,
         .deep_mass => &phase_schedules.deep_mass,
+        .deep3_mass => &phase_schedules.deep3_mass,
         .phase_h1 => &phase_schedules.phase_h1,
         .phase_h2 => &phase_schedules.phase_h2,
         .phase_h3 => &phase_schedules.phase_h3,
@@ -2372,7 +2377,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2381,7 +2386,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
     };
 }
 
@@ -5449,7 +5454,7 @@ test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     const net = Net.init(prng.random());
     const vfn: Value = .{ .single = &net };
     // every existing phase row carries no risk weight, so the phase table is unchanged
-    for ([_]Mode{ .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30 }) |mode| {
+    for ([_]Mode{ .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30 }) |mode| {
         try std.testing.expectEqual(@as(f64, 0), phaseDepth(mode, mid_board.board).risk_weight);
     }
     var plain_cache: ValueCache = .{};

@@ -986,6 +986,8 @@ const all_rows = [_]EvalRow{
     // leaf; the 8-way average (#178) is the row above for comparison.
     .{ .name = "nn 2-ply + transpose leaf (#359)", .spec = .{ .nn = .{ .mode = .deep, .opts = .{ .transpose_leaf = true }, .leaf_override = true } } },
     .{ .name = "nn 3-ply + transpose leaf (#359)", .spec = .{ .nn = .{ .mode = .deep3, .opts = .{ .node_tt = false, .transpose_leaf = true }, .leaf_override = true } } },
+    // : `deep3` with the 5% mass cut at every chance node, on top of the 1e-2 spawn cut (#373).
+    .{ .name = "nn 3-ply + mass cutoff 0.05 (#373)", .spec = .{ .nn = .{ .mode = .deep3_mass } } },
 };
 
 const Eval = struct {
@@ -1733,7 +1735,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 56), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 57), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
