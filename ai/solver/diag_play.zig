@@ -22,6 +22,7 @@ const usage =
     \\  decide  per-sampled-move signals vs whether a deeper search picks the same move (#384)
     \\  spawn4  per-sampled-move "a 4 instead of a 2" gap at the root, for the #382 trigger
     \\  ntu     per-sampled-move disagreement between the NN and an n-tuple table (#355)
+    \\  roll    per-sampled-move finite rollout value vs the 3-ply referee (#354)
     \\  whatif  play one game to `from_move`, then force each legal direction there and let the policy
     \\          finish: the undo experiment, run offline without touching the game's random stream.
     \\
@@ -396,6 +397,102 @@ fn playTo(net: *const nn.Net, rng: std.Random, moves: u32) GameState {
         _ = state.spawnRandomTile(rng);
     }
     return state;
+}
+
+/// #354: a finite rollout from each root move, compared with the 3-ply referee. The rollout plays
+/// the NN's 2-ply policy for `horizon` moves with its own spawn stream (one seed per rollout index,
+/// shared by every direction so the draws are common up to where the boards diverge), sums the score
+/// and adds the final afterstate's value. Values are in units of 1,000 points.
+fn rolloutValue(vfn: nn.Value, state: GameState, dir: Direction, seed: u64, horizon: u32) f64 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var s = state;
+    var total: f64 = 0;
+    if (!s.slideTrusted(dir).changed) return -std.math.inf(f64);
+    total += @floatFromInt(s.score);
+    var h: u32 = 0;
+    while (h < horizon) : (h += 1) {
+        const mv = nn.bestMoveValue(vfn, s, nn.Mode.deep) orelse break;
+        if (!s.slideTrusted(mv).changed) break;
+        total += @floatFromInt(s.score);
+        _ = s.spawnRandomTile(rng);
+    }
+    var cache: nn.Cache = .{};
+    return total / 1000.0 + nn.valueAt(vfn, s.board, &cache);
+}
+
+fn rollMode(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 2;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 5000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 200;
+    const horizon: u32 = if (args.len > 6) try std.fmt.parseInt(u32, args[6], 10) else 40;
+    const samples: u32 = if (args.len > 7) try std.fmt.parseInt(u32, args[7], 10) else 4;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("game,move,empties,roll_best,v3_best,v3_roll,diff\n", .{});
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            if (move % every == 0) {
+                var rollv = [_]f64{ -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+                for ([_]Direction{ .up, .left, .down, .right }, 0..) |d, i| {
+                    var probe = state;
+                    if (!probe.slideTrusted(d).changed) continue;
+                    var acc: f64 = 0;
+                    var r: u32 = 0;
+                    while (r < samples) : (r += 1) {
+                        acc += rolloutValue(vfn, state, d, 0x9e3779b97f4a7c15 ^ (@as(u64, move) << 8) ^ r, horizon);
+                    }
+                    rollv[i] = acc / @as(f64, @floatFromInt(samples));
+                }
+                var v3 = [_]f64{ std.math.nan(f64), std.math.nan(f64), std.math.nan(f64), std.math.nan(f64) };
+                var best3: f64 = -std.math.inf(f64);
+                var best3_i: usize = 4;
+                for ([_]Direction{ .up, .left, .down, .right }, 0..) |d, i| {
+                    var probe = state;
+                    if (!probe.slideTrusted(d).changed) continue;
+                    var cache: nn.ValueCache = .{};
+                    v3[i] = nn.scoreRootMoveValue(vfn, state, nn.Mode.deep3, d, &cache) orelse std.math.nan(f64);
+                    if (v3[i] > best3) {
+                        best3 = v3[i];
+                        best3_i = i;
+                    }
+                }
+                var roll_i: usize = 4;
+                var best_roll: f64 = -std.math.inf(f64);
+                for (rollv, 0..) |v, i| {
+                    if (v > best_roll) {
+                        best_roll = v;
+                        roll_i = i;
+                    }
+                }
+                const dirs = [_]Direction{ .up, .left, .down, .right };
+                var empties: u32 = 0;
+                for (0..core.BoardSize) |r| {
+                    for (0..core.BoardSize) |c| if (state.board[r][c] == 0) {
+                        empties += 1;
+                    };
+                }
+                std.debug.print("{d},{d},{d},{s},{s},{d:.2},{d:.2},{d:.2}\n", .{
+                    g,                                                  move,        empties,    if (roll_i == 4) "-" else @tagName(dirs[roll_i]),
+                    if (best3_i == 4) "-" else @tagName(dirs[best3_i]), v3[best3_i], v3[roll_i], if (roll_i == 4) 0 else v3[roll_i] - v3[best3_i],
+                });
+            }
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+    }
 }
 
 /// #355: does the n-tuple representation disagree with the NN on the same positions, and how often is
@@ -778,6 +875,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "decide")) return decide(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "spawn4")) return spawn4(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "ntu")) return ntuMode(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "roll")) return rollMode(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;
