@@ -1534,6 +1534,7 @@ pub fn main(init: std.process.Init) !void {
     var net_b: nn.Net = undefined;
     var net32_b: nn.Net32 = undefined;
     var pair_ens: nn.Pair = undefined;
+    var pair_ens32: nn.Pair32 = undefined;
     const pair_b_value: nn.Value = if (is_pairw or is_pairesn) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
@@ -1543,6 +1544,10 @@ pub fn main(init: std.process.Init) !void {
         try nn.load(&net_b, init.io, init.gpa, args[11]);
         if (comptime nn.f32_weights) {
             net32_b = nn.toF32(&net_b);
+            if (is_pairesn) {
+                pair_ens32 = .{ .a = if (eval_value == .f32) eval_value.f32 else &net32_b, .b = &net32_b };
+                break :blk .{ .pair32 = &pair_ens32 };
+            }
             break :blk .{ .f32 = &net32_b };
         }
         if (is_pairesn) {

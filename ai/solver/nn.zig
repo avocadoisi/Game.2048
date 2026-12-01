@@ -561,7 +561,11 @@ pub fn stageOfEmpties(empties: usize) usize {
 /// much as `.single`; the buffers are thread-local, so the value stays a pure function of the board.
 pub const Pair = struct { a: *const Net, b: *const Net };
 
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair };
+/// The same pair for the f32 weight path (the shipped default, `-Dnn-f32`), so the ensemble does not
+/// force a load into f64.
+pub const Pair32 = struct { a: *const Net32, b: *const Net32 };
+
+pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
 
 threadlocal var pair_cache_a: Cache = undefined;
 threadlocal var pair_cache_b: Cache = undefined;
@@ -575,6 +579,7 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
+        .pair32 => |p| 0.5 * (forwardF32(p.a, board) + forwardF32(p.b, board)),
     };
 }
 
@@ -1026,6 +1031,7 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
         .single => |net| forwardLeaf(net, board, cache),
         .f32 => |net| forwardLeafF32(net, board, cache),
         .pair => |p| 0.5 * (forwardLeaf(p.a, board, &pair_cache_a) + forwardLeaf(p.b, board, &pair_cache_b)),
+        .pair32 => |p| 0.5 * (forwardLeafF32(p.a, board, &pair_cache_a) + forwardLeafF32(p.b, board, &pair_cache_b)),
         else => valueAt(vfn, board, cache),
     };
 }
