@@ -251,8 +251,10 @@ fn dotSimd(a: []const f64, b: []const f64) f64 {
 
 /// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
 pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
-    const mode: ForwardMode = if (width.simd) .simd else .scalar;
-    return forwardImpl(net, board, cache, mode, mode);
+    return if (width.simd)
+        forwardImpl(net, board, cache, .leaf, .simd)
+    else
+        forwardImpl(net, board, cache, .scalar, .scalar);
 }
 
 /// How the first layer's row add and the second layer's dot are computed.
