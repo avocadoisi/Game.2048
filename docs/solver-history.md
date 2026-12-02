@@ -3943,21 +3943,29 @@ reach16384 1/40) だった。2 holdout を合わせると平均 score は 146,56
 reach4096 は 80/80→79/80、reach8192 は 70/80→74/80 となり、4k candidate の score 非劣化は
 selection holdout だけの効果ではない。
 
-追加の 3k / 40% は 5,799,004 moves / 112.6 s まで縮んだが、別 holdout 10200..10239 で score
-140,498.8 vs 151,227.6（ratio 0.929055）、reach8192 32/40 vs 37/40 のため gate を落ちた。
-quality cliff は 3k と 4k の間にあり、screen / full / budget の 3 段階で 4k / 40% が現時点の最短
-で安全な recipe である。
+さらに 3,500 games を 2 つの独立 holdout で確認した。10500..10539 では control
+141,280.9±3,342.3 (reach4096 40/40, reach8192 34/40) に対し候補 145,472.1±6,887.6
+(40/40, 34/40)、10600..10639 では control 145,799.7±6,688.4 (38/40, 35/40) に対し候補
+148,599.2±4,984.8 (40/40, 36/40) だった。80 games 平均は score 143,540.3→147,035.7
+（+2.43%）、reach4096 78/80→80/80、reach8192 69/80→70/80 である。学習は 6,491,001 moves /
+125.9 s で、5k / 25% control から moves **−39.88%**、wall **−39.65%**。
+
+budget 下限を探す 3,250 games は score ratio 0.996123 でも reach8192 を 36/40→33/40 と 3 game
+落とした。3,375 games は score ratio 0.938377 まで低下した。3,000 games も score 0.929055、
+reach8192 37/40→32/40 で失敗したため、同じ trajectory をさらに短縮する route は閉じる。fresh
+holdout を変えて 3,250 / 3,375 を探し直すことは benchmark mining になるので行わない。
 
 再現:
 
 ```sh
-cp ai/solver/nn_weights.bin /tmp/riskmix40-4k.bin
-zig build nn -Doptimize=ReleaseFast -- 4000 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-4k.bin 1 - /tmp/risk.dmp 40
+cp ai/solver/nn_weights.bin /tmp/riskmix40-3500.bin
+zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3500.bin 1 - /tmp/risk.dmp 40
 ```
 
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
-balanced checkpoint starts と 4,000-game budget で、学習後 model の score / reach を落とさずに
-学習 moves と wall を約 27% 削減できた。3,000 games 以下は score guardrail を外すため採用しない。
+balanced checkpoint starts と 3,500-game budget で、実学習済み model の score / reach を 2 つの
+独立 holdout で維持しながら、学習 moves と wall を約 40% 削減できた。3,375 games 以下は
+同じ recipe では quality guardrail を外すため採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 
