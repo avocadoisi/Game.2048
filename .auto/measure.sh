@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# The primary metric of the browser-UX campaign: the shipped policy's per-move wall
-# clock inside the bundled wasm module (zig-out/web/game2048.wasm), measured on node's
-# V8 over a committed board list so the work is identical before and after a change.
-# Emits METRIC wasm_ms_per_move (lower is better); the budget is ~100 ms for autoplay.
+# Training-efficiency campaign: fixed 5,000-game recipe with 25% balanced risk starts.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-zig build wasm -Doptimize=ReleaseFast
-exec node .auto/wasm-bench.mjs "${ALGO:-2}" "${REPEATS:-3}"
+
+dump=/tmp/game2048-risk-v1.dmp
+control=/tmp/game2048-riskmix25.bin
+if [[ ! -f "$dump" ]]; then
+  cp ai/solver/nn_weights.bin /tmp/game2048-risk-source.bin
+  zig build nn -Doptimize=ReleaseFast -- 1000 0 9000 0 1 riskdump 30 /tmp/game2048-risk-source.bin 1 - "$dump"
+fi
+cp ai/solver/nn_weights.bin "$control"
+log=/tmp/game2048-training.log
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix25 30 "$control" 1 - "$dump" 2>&1 | tee "$log"
+line=$(grep 'trained 5000 games,' "$log" | tail -1)
+moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 5000 games, ([0-9]+) moves.*/\1/')
+seconds=$(printf '%s\n' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
+printf 'METRIC training_moves=%s\n' "$moves"
+printf 'METRIC training_seconds=%s\n' "$seconds"
