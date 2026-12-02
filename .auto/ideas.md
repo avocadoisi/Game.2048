@@ -14,12 +14,20 @@ Campaign objective: raise the *average score* of the shipped policy. Shipped = `
   uses per-run log dirs because an `rm -rf` deleted 5 h of logs).
 - h4 per-block sd is 11,057 (deep3 4,707): +3k from 4-ply would need 54 blocks at t=2.
 
-## The single remaining lead (days of work, unmeasured)
-**Leaf survival / final-score predictor trained from playouts** (docs/solver-history.md:198-209). 10 hand
-features are closed (ridge rho 0.168, z=1.9, #157), so it must consume the raw board: 2-stage tail
-predictor trained on final score, then an integrator for the remaining n-tile potential. Label cost is one
-playout to game over ≈ 8 s (1 h = ~3,600 vectorised pairs), so 20k labels ≈ 5-6 h of machine time.
-Use as a tail rerank or a leaf term, never as a replacement for V.
+## No score lever is left open — the rerank lead is closed too
+**Tail rerank / survival predictor: closed by measurement (#380, 2026-12-02).** The endgame probe
+(`skill` mode, 36 positions on seeds 9000-9005, 6 shared spawn tapes per position, <=4 empties, max 8192)
+puts a hard ceiling on any direction ranker: pick == measured best 7/36 (chance 0.28), unbiased split-half
+oracle gain -757 +- 1,750, and V's own rank agrees with the measured rank at only +0.094. The 11,231
+spread across directions is tape noise, not signal (per-position sample se 6,656; in 3 of 6 tapes all four
+directions converged to the same final score). A learned tail predictor cannot beat an oracle that is
+worth 0, so do not spend the 5-6 h of label generation. Details: docs/solver-history.md
+"終盤の上界".
+
+Unrelated observation, deliberately not chased: `v_after` at move 0 is ~66.8 for every game while those
+games finish at 132k-177k, so the net's absolute scale is ~2.2x small (reward_scale is 1000 at
+nn.zig:33). TD(0) forces V(s)=E[r+V(s')], so this is value lag behind a moving behavior policy, and it
+costs nothing in search: the reward terms are 10-100 points against 1-4k V differences.
 
 ## Closed by measurement — do not retry without a changed assumption
 - Depth: h4 is the peak. h5z -1,167 vs h4, h5n +693 (9 blk) at 2.5x cost, h5 (5-ply <=2) only won on the
