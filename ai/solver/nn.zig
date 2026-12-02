@@ -3202,8 +3202,6 @@ pub const Dump = struct {
     dropped: u64 = 0,
     /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
     risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
-    /// Entry indexes grouped by risk class for O(1) lookup after choosing a class and rank.
-    risk_indices: [risk_bucket_count][risk_bucket_cap]usize = undefined,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
 
@@ -3224,7 +3222,6 @@ pub const Dump = struct {
             self.dropped += 1;
             return;
         }
-        self.risk_indices[bucket][self.risk_counts[bucket]] = self.len;
         self.append(board);
         self.risk_counts[bucket] += 1;
     }
@@ -3259,9 +3256,17 @@ pub const Dump = struct {
         }
         std.debug.assert(n > 0);
         const bucket = occupied[rng.uintLessThan(usize, n)];
-        const rank = rng.uintLessThan(usize, self.risk_counts[bucket]);
-        _ = self.draws.fetchAdd(1, .monotonic);
-        return self.boardAt(self.risk_indices[bucket][rank]);
+        var rank = rng.uintLessThan(usize, self.risk_counts[bucket]);
+        for (0..self.len) |i| {
+            const board = self.boardAt(i);
+            if (riskBucket(board) != bucket) continue;
+            if (rank == 0) {
+                _ = self.draws.fetchAdd(1, .monotonic);
+                return board;
+            }
+            rank -= 1;
+        }
+        unreachable;
     }
 
     fn encodeInto(self: *const Dump, bytes: []u8) void {
@@ -3292,7 +3297,6 @@ pub const Dump = struct {
         try r.raw(std.mem.sliceAsBytes(self.entries[0..count]));
         self.len = count;
         for (0..count) |i| if (riskBucket(self.boardAt(i))) |bucket| {
-            self.risk_indices[bucket][self.risk_counts[bucket]] = i;
             self.risk_counts[bucket] += 1;
         };
     }
@@ -6803,9 +6807,6 @@ test "risk Dump accepts reachable low-space 2048 4096 and 8192 checkpoints" {
 
     try std.testing.expectEqual(@as(usize, 3), dump.len);
     try std.testing.expectEqual([_]usize{ 1, 1, 1 }, dump.risk_counts);
-    try std.testing.expectEqual(@as(usize, 0), dump.risk_indices[0][0]);
-    try std.testing.expectEqual(@as(usize, 1), dump.risk_indices[1][0]);
-    try std.testing.expectEqual(@as(usize, 2), dump.risk_indices[2][0]);
     try std.testing.expectEqual(@as(?usize, 0), riskBucket(tight_2048));
     try std.testing.expectEqual(@as(?usize, 1), riskBucket(tight_4096));
     try std.testing.expectEqual(@as(?usize, 2), riskBucket(tight_8192));
