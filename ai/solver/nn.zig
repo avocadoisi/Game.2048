@@ -439,17 +439,9 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     if (comptime width.simd) {
         if (step_clip <= 0) {
             const V = @Vector(4, f64);
-            const zero: V = @splat(0);
-            const slope: V = @splat(leaky);
-            const rate: V = @splat(lr);
             var step: [h1_size]f64 = undefined;
+            for (0..h1_size) |i| step[i] = lr * actGrad(cache.z1[i], da1[i]);
             var i: usize = 0;
-            while (i + 4 <= h1_size) : (i += 4) {
-                const z: V = cache.z1[i..][0..4].*;
-                const grad: V = da1[i..][0..4].*;
-                step[i..][0..4].* = rate * @select(f64, z > zero, grad, grad * slope);
-            }
-            i = 0;
             while (i + 4 <= h1_size) : (i += 4) {
                 const bias: V = net.b1[i..][0..4].*;
                 const delta: V = step[i..][0..4].*;
@@ -787,7 +779,7 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
         var next = state;
         const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
-        var cache: Cache = .{};
+        var cache: Cache = undefined;
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         picks[n] = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         n += 1;
@@ -808,7 +800,7 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
         var next = state;
         const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
-        var cache: Cache = .{};
+        var cache: Cache = undefined;
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
@@ -3937,7 +3929,7 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
     const vfn: Value = .{ .single = net };
     var state = trainingStartState(rng, opts);
     var pending: ?Pick = null;
-    var cache: Cache = .{};
+    var cache: Cache = undefined;
     var dist_tick: u32 = 0;
     var moves: u32 = 0;
     var trace: Net = std.mem.zeroes(Net);
