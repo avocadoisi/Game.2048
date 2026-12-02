@@ -411,11 +411,14 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         if (comptime width.simd) {
             const V = @Vector(4, f64);
             const scale: V = @splat(dz2[j]);
+            const rate: V = @splat(lr * dz2[j]);
             var i: usize = 0;
             while (i + 4 <= h1_size) : (i += 4) {
                 const acc: V = da1[i..][0..4].*;
                 const weight: V = net.w2[j][i..][0..4].*;
+                const activation: V = cache.a1[i..][0..4].*;
                 da1[i..][0..4].* = acc + weight * scale;
+                if (step_clip <= 0) net.w2[j][i..][0..4].* = weight - rate * activation;
             }
         } else {
             for (0..h1_size) |i| da1[i] += net.w2[j][i] * dz2[j];
@@ -429,15 +432,6 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         if (comptime width.simd) {
             if (step_clip > 0) {
                 for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
-            } else {
-                const V = @Vector(4, f64);
-                const scale: V = @splat(lr * dz2[j]);
-                var i: usize = 0;
-                while (i + 4 <= h1_size) : (i += 4) {
-                    const weight: V = net.w2[j][i..][0..4].*;
-                    const activation: V = cache.a1[i..][0..4].*;
-                    net.w2[j][i..][0..4].* = weight - scale * activation;
-                }
             }
         } else {
             for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
