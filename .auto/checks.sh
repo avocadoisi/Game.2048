@@ -5,9 +5,9 @@ zig build test-nn -Dslow-tests=false
 zig build test-nn-main -Dslow-tests=false
 dump=/tmp/game2048-risk-v1.dmp
 control=/tmp/game2048-riskmix25.bin
-candidate=/tmp/game2048-riskmix40-4k.bin
-zig build nn -Doptimize=ReleaseFast -- 0 10 10300 0 4 riskmix25 30 "$control" 1 - "$dump" - 2>&1 | tee /tmp/game2048-control-eval.log
-zig build nn -Doptimize=ReleaseFast -- 0 10 10300 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee /tmp/game2048-candidate-eval.log
+candidate=/tmp/game2048-riskmix40-3500.bin
+zig build nn -Doptimize=ReleaseFast -- 0 10 10500 0 4 riskmix25 30 "$control" 1 - "$dump" - 2 2>&1 | tee /tmp/game2048-control-eval.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 10500 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-eval.log
 python3 - /tmp/game2048-control-eval.log /tmp/game2048-candidate-eval.log <<'PY'
 import re
 import sys
@@ -22,6 +22,9 @@ cs, c4096, c8192 = values(sys.argv[1])
 xs, x4096, x8192 = values(sys.argv[2])
 ratio = xs / cs
 print(f"strength_ratio={ratio:.6f} control={cs:.1f} candidate={xs:.1f}")
-if ratio < 0.97 or x4096 < c4096 - 2 or x8192 < c8192 - 2:
-    raise SystemExit("trained-model strength/reach regression")
+print(f"reach4096={x4096:.0f}/40 reach8192={x8192:.0f}/40")
+if ratio < 0.97:
+    raise SystemExit("trained-model score below 97% of control")
+if x4096 < c4096 - 2 or x8192 < c8192 - 2:
+    raise SystemExit("trained-model reach regression exceeds two games")
 PY

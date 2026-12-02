@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Reproduce the accepted 4,000-game, 40% balanced-risk training recipe.
+# Test the midpoint between accepted 4k and rejected 3k using the confirmed 40% mix.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 dump=/tmp/game2048-risk-v1.dmp
-candidate=/tmp/game2048-riskmix40-4k.bin
+candidate=/tmp/game2048-riskmix40-3500.bin
 [[ -f "$dump" ]]
 cp ai/solver/nn_weights.bin "$candidate"
-log=/tmp/game2048-riskmix40-4k.log
-zig build nn -Doptimize=ReleaseFast -- 4000 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
-line=$(grep 'trained 4000 games,' "$log" | tail -1)
-moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 4000 games, ([0-9]+) moves.*/\1/')
+log=/tmp/game2048-riskmix40-3500.log
+zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
+line=$(grep 'trained 3500 games,' "$log" | tail -1)
+moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 3500 games, ([0-9]+) moves.*/\1/')
 seconds=$(printf '%s\n' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
 printf 'METRIC training_moves=%s\n' "$moves"
 printf 'METRIC training_seconds=%s\n' "$seconds"
