@@ -3852,3 +3852,87 @@ cp ai/solver/nn_weights.bin /tmp/riskmix25.bin
 zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix25 30 /tmp/riskmix25.bin 1 - /tmp/risk.dmp
 zig build nn -Doptimize=ReleaseFast -- 0 20 9000 0 1 pairw 30 /tmp/riskmix25.bin 1 - /tmp/control.bin
 ```
+
+## 2026-12-02: balanced risk checkpoint の mix 率 sweep（#395）
+
+#392 の 25% だけでは折衷率が分からないため、pool・net・lr・games・seed は固定し、5/10/25/50% だけ
+を変えた。CLI は `riskmix` に index 12 の 0–100 を受け取らせ、`riskmix25` は固定 25% の
+compatibility alias として残した。入力 101 以上、非数は拒否し、0 は通常開始のみになる。
+
+すべて 5,000 games、出荷 net、lr 0.0003、seed 1、`/tmp/issue392-risk.dmp`（2048 / 4096 /
+8192+ を各 21,845、空き 1–6）から再開。対照は同じ recipe の通常開始 12,799,987 moves / 309.4 s。
+wall は単一ホストの短い run なので参考値、moves は決定的な学習量として優先する。
+
+| mix | moves | moves delta | wall | wall delta | paired score vs control | 2-ply reach8192 | 2-ply reach4096 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5% | 12,368,958 | −3.4% | 241.6 s | −21.9% | **−7,848.5 ± 6,331.5** | 38/40 | 40/40 |
+| 10% | 12,113,481 | −5.4% | 236.7 s | −23.5% | **−798.7 ± 5,386.8** | 38/40 | 40/40 |
+| 25% | 10,795,169 | −15.7% | 238.6 s | −22.9% | **+4,102.8 ± 7,910.8** | 37/40 | 39/40 |
+| 50% | 8,783,398 | −31.4% | 172.4 s | −44.3% | **+9,389.8 ± 3,985.9** | 37/40 | 38/40 |
+
+paired は candidate A、control B、`candidate advantage = A-B` に直してある。5% は不利、10% は
+実質中立、25% は弱い正、50% は sweep 内で最初に `t=2.36` を越えた。普通 2-ply 平均は control
+140,104.2 に対し 5%=152,069.3、10%=141,639.4、25%=149,581.8、50%=148,855.5。1-ply の
+`dead<2048` は control 0/40、5%=3/40、10%=4/40、25%=2/40、50%=3/40 で、浅い方策の guardrail
+に小さな悪化が全率に見えたため、50% を無条件採用しない。
+
+50% だけ clean holdout seed 9700/9800 と confirm seed 9900/10000 を追加した。
+
+- screen 9000/9100: candidate **+9,389.8 ± 3,985.9**、26/14 wins
+- holdout 9700/9800: candidate **+7,701.8 ± 6,622.2**、19/21 wins
+- confirm 9900/10000: candidate **+16,182.8 ± 7,630.2**、25/15 wins
+- pooled 120: candidate **+11,091.5 ± 3,605.4**、t=3.08、70/50 wins
+
+通常開始 guardrail は 6 seed ×20 game で次の通り:
+
+| policy | 1-ply reach4096 | 1-ply reach8192 | 1-ply dead<2048 | 2-ply reach4096 | 2-ply reach8192 | 2-ply reach16384 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 80/120 | 13/120 | 8/120 | 120/120 | 101/120 | 1/120 |
+| 50% | 89/120 | 23/120 | 7/120 | 116/120 | 110/120 | 1/120 |
+
+平均 score と 8192 到達率は confirm でも再現した。1-ply の中間強さもすべて同等以上だった。
+ただし 2-ply の 4096 到達だけ 120/120→116/120 で、終了前の安定遷移 guardrail に 4 局の
+悪化が残った。2-ply 8192 は 9 局改善しているため単純な初期崩壊ではないが、故障がないとも
+言えない。
+
+**判定**: mix 率は単調に学習 moves を減らし、50% は 25% よりさらに 31.4% / 44.3% の効率改善を
+示した。120 pair で score +11.1k (t=3.08) と強さも有意側になったため、単なる更新数の削減以上と
+なる。とはいえ 2-ply 4096 transition の小さな退化が残るため、50% を既定へ変更する根拠にはしない。
+`riskmix` ツールは残し、50% は「性能候補・guardrail 未達」、25% は「弱い正の前進候補」として
+次の pool/ curriculum 改善の baseline に使う。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/riskmix50.bin
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/riskmix50.bin 1 - /tmp/risk.dmp 50
+zig build nn -Doptimize=ReleaseFast -- 0 20 9000 0 1 pairw 30 /tmp/riskmix50.bin 1 - /tmp/control.bin
+zig build nn -Doptimize=ReleaseFast -- 0 20 9100 0 1 pairw 30 /tmp/riskmix50.bin 1 - /tmp/control.bin
+```
+
+## 2026-12-02: max-tile 別 hidden layer の no-go
+
+#395 の balanced risk starts を維持したまま、1 本の value net の代わりに最大 tile で分離した
+6 net（`<=256`, `512`, `1024`, `2048`, `4096`, `8192+`）を試した。各 net は学習前に同じ
+出荷 weight を clone し、75% は通常開始、25% は balanced 2048 / 4096 / 8192+ checkpoint から
+開始した。序盤の層を deep-start から保護できる一方、stage 境界で bootstrap target の value scale が
+ずれるリスクを試す比較である。
+
+学習条件は共通で 5,000 games、lr 0.0003、train seed 1。評価は「実際に学習して生成された
+weight file」を使い、通常開始の 2-ply を 4 ranges × 10 games（9000..9039）で比較した。
+学習 moves だけでなく、その model の score と到達率を必須 gate にした。
+
+| policy | learning moves | wall | avg score | 2-ply reach4096 | 2-ply reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shared riskmix25 control | 10,795,169 | 211.6 s | 147,319.0 ± 5,034.2 | 38/40 | 35/40 |
+| max-tile separated | 11,127,699 | 253.9 s | 135,254.7 ± 1,100.3 | 39/40 | 29/40 |
+
+候補は moves が **3.08% 増加**、wall が **20.0% 増加**し、score ratio は **0.918108** まで
+低下した。到達率も reach8192 が 35/40→29/40 へ退化し、0.97 の score gate を満たさなかった。
+unit tests は通ったため実装不備ではなく、同じ初期値から始めても TD の stage 別更新だけでは境界を
+またぐ評価の一貫性と性能を保てない、という実験結果である。候補 code は保持せず no-go とした。
+
+**判定**: clone 初期化と 75% 通常開始を組み合わせても、6 stage の独立 parameter は学習効率も
+score も改善しない。効率を判定するときは学習量だけでなく、生成された model の normal-start
+score と 2048 / 4096 / 8192 transition を同じ評価に含める。後で stage 分離を再試行する場合も、
+同一 value scale を保つ bootstrap 設計を先に作る必要がある。
