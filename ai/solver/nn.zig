@@ -565,7 +565,7 @@ pub const Pair = struct { a: *const Net, b: *const Net };
 /// force a load into f64.
 pub const Pair32 = struct { a: *const Net32, b: *const Net32 };
 
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, max_tile_bias: *const MaxTileBias, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
+pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
 
 threadlocal var pair_cache_a: Cache = undefined;
 threadlocal var pair_cache_b: Cache = undefined;
@@ -576,7 +576,6 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
     return switch (value) {
         .single => |net| forward(net, board, cache),
         .staged => |staged| staged.forward(board),
-        .max_tile_bias => |staged| staged.forward(board),
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
@@ -646,81 +645,6 @@ pub const Staged = struct {
             .endian = error.WrongWeightEndianness,
         });
         for (0..stage_count) |k| self.nets[k] = try readWeights(&r);
-    }
-};
-
-pub const max_tile_bias_count: usize = 3;
-
-pub fn stageOfMaxTileBias(max_tile: core.Tile) usize {
-    if (max_tile <= 2048) return 0;
-    if (max_tile <= 4096) return 1;
-    return 2;
-}
-
-const forwardPlain = forward;
-const trainPlain = train;
-
-/// A normal shared Net whose final output bias is stage-specific. This is the smallest possible
-/// max-tile specialization: move rankings within one stage are unchanged at initialization, while
-/// cross-stage value calibration can adapt independently.
-pub const MaxTileBias = struct {
-    net: Net,
-    biases: [max_tile_bias_count]f64,
-
-    pub fn initFrom(net: *const Net) MaxTileBias {
-        return .{ .net = net.*, .biases = @splat(net.b3) };
-    }
-
-    pub fn stageOf(board: Board) usize {
-        return stageOfMaxTileBias(core.maxTile(board));
-    }
-
-    fn forwardStage(self: *const MaxTileBias, board: Board, cache: *Cache) f64 {
-        const base = forwardPlain(&self.net, board, cache);
-        const output = base - self.net.b3 + self.biases[stageOf(board)];
-        cache.out = output;
-        return output;
-    }
-
-    pub fn forward(self: *const MaxTileBias, board: Board) f64 {
-        var cache: Cache = .{};
-        return self.forwardStage(board, &cache);
-    }
-
-    pub fn train(self: *MaxTileBias, after: Board, next: ?Board, reward: f64, lr: f64) f64 {
-        var cache: Cache = .{};
-        const value = self.forwardStage(after, &cache);
-        const target = reward + if (next) |n| self.forward(n) else 0;
-        const stage = stageOf(after);
-        const shared_bias = self.net.b3;
-        trainPlain(&self.net, &cache, target, lr);
-        self.net.b3 = shared_bias;
-        self.biases[stage] -= lr * (cache.out - target);
-        return target - value;
-    }
-
-    pub fn saveFile(self: *const MaxTileBias, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
-        const bytes = try gpa.alloc(u8, max_tile_bias_file_len);
-        defer gpa.free(bytes);
-        var w = blob.Writer.init(bytes);
-        blob.writeHeader(&w, max_tile_bias_file_magic, file_version);
-        writeWeights(&w, &self.net);
-        for (self.biases) |bias| w.writeF64(bias);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
-    }
-
-    pub fn loadFile(self: *MaxTileBias, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_tile_bias_file_len + 1));
-        defer gpa.free(bytes);
-        if (bytes.len != max_tile_bias_file_len) return error.WrongWeightFileSize;
-        var r = blob.Reader.init(bytes);
-        try blob.readHeader(&r, max_tile_bias_file_magic, file_version, .{
-            .magic = error.BadWeightMagic,
-            .version = error.UnsupportedWeightVersion,
-            .endian = error.WrongWeightEndianness,
-        });
-        self.net = try readWeights(&r);
-        for (&self.biases) |*bias| bias.* = try r.readF64();
     }
 };
 
@@ -4112,25 +4036,6 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
     return .{ .score = state.score, .moves = moves };
 }
 
-pub fn trainGameMaxTileBiasOpts(staged: *MaxTileBias, rng: std.Random, lr: f64, opts: Options) GameResult {
-    const start = gameStartTime(opts.game_time_limit_ns);
-    const value: Value = .{ .max_tile_bias = staged };
-    var state = trainingStartState(rng, opts);
-    var pending: ?Pick = null;
-    var moves: u32 = 0;
-    while (true) {
-        if (moves >= default_move_cap) return .{ .score = state.score, .moves = moves, .capped = true };
-        if (gameTimeLimitReached(start, opts.game_time_limit_ns)) return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
-        const pick = pickMoveValue(value, state, false) orelse break;
-        moves += 1;
-        if (pending) |p| _ = staged.train(p.after, pick.after, p.reward, lr);
-        pending = pick;
-        _ = state.move(pick.dir, rng);
-    }
-    if (pending) |p| _ = staged.train(p.after, null, p.reward, lr);
-    return .{ .score = state.score, .moves = moves };
-}
-
 /// Games per parallel training batch: min(cpu count, max_threads), at least 1.
 pub fn trainBatchSize() usize {
     const cpus = std.Thread.getCpuCount() catch 1;
@@ -4338,8 +4243,6 @@ pub const file_len = header_len + @sizeOf(Net);
 /// Staged weight file: the same header with its own 8-byte magic and `stage_count` weight blocks.
 pub const staged_file_magic = "2048-MS\x00";
 pub const staged_file_len = header_len + @sizeOf(Net) * stage_count;
-pub const max_tile_bias_file_magic = "2048-MB\x00";
-pub const max_tile_bias_file_len = header_len + @sizeOf(Net) + @sizeOf([max_tile_bias_count]f64);
 
 fn writeWeights(w: *blob.Writer, net: *const Net) void {
     for (std.mem.bytesAsSlice(f64, std.mem.asBytes(net))) |weight| w.writeF64(weight);
@@ -8552,26 +8455,6 @@ test "stageOfEmpties maps empty-cell counts to the 7 stages" {
     try std.testing.expectEqual(@as(usize, 7), stage_count);
     // out-of-range empties clamp to the last stage instead of indexing past `nets`
     try std.testing.expectEqual(@as(usize, 6), stageOfEmpties(17));
-}
-
-test "MaxTileBias starts identically and updates one stage bias" {
-    var prng = std.Random.DefaultPrng.init(17);
-    const net = Net.init(prng.random());
-    var staged = MaxTileBias.initFrom(&net);
-    const pristine = staged;
-    try std.testing.expectEqual(@as(usize, 0), stageOfMaxTileBias(2048));
-    try std.testing.expectEqual(@as(usize, 1), stageOfMaxTileBias(4096));
-    try std.testing.expectEqual(@as(usize, 2), stageOfMaxTileBias(8192));
-    var after = std.mem.zeroes(Board);
-    after[0][0] = 4096;
-    after[0][1] = 2;
-    _ = staged.forward(after);
-    _ = staged.train(after, null, 0.5, 0.003);
-    try std.testing.expectEqual(pristine.biases[0], staged.biases[0]);
-    try std.testing.expect(staged.biases[1] != pristine.biases[1]);
-    try std.testing.expectEqual(pristine.biases[2], staged.biases[2]);
-    try std.testing.expectEqual(pristine.net.b3, staged.net.b3);
-    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&pristine.net.w1), std.mem.asBytes(&staged.net.w1)));
 }
 
 /// `Staged` is `stage_count` (7) nets — ~2 MB at the 128/32 default of — so it has to live on the
