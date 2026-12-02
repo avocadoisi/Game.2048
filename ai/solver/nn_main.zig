@@ -667,6 +667,7 @@ fn parseVariantName(name: []const u8) ?ParsedVariant {
 
 /// Reproduce the old `max_args` if-chain from the table facts and the two runtime slots that feed it.
 fn maxArgs(spec: VariantSpec, row_spec: ?[]const u8, use_par: bool) usize {
+    if (spec.variant == .riskmix and use_par) return 14;
     return switch (spec.max_args) {
         .clip => 15,
         .value => 14,
@@ -730,8 +731,10 @@ fn parseTeacherMode(args: []const []const u8) !nn.Mode {
 /// update per that many self-play moves. `1` is the 50% mix, which diverges to NaN; 4..8 is the
 /// mix the stable offline twin (`dist`) uses.
 fn parseRestartPercent(args: []const []const u8) !u8 {
-    if (args.len <= 12 or std.mem.eql(u8, args[12], "-")) return 25;
-    const percent = std.fmt.parseInt(u8, args[12], 10) catch return error.InvalidRestartPercent;
+    const par = args.len > 10 and std.mem.eql(u8, args[10], "par");
+    const index: usize = if (par) 13 else 12;
+    if (args.len <= index or std.mem.eql(u8, args[index], "-")) return 25;
+    const percent = std.fmt.parseInt(u8, args[index], 10) catch return error.InvalidRestartPercent;
     if (percent > 100) return error.InvalidRestartPercent;
     return percent;
 }
@@ -1342,7 +1345,8 @@ pub fn main(init: std.process.Init) !void {
     // index 13 narrows the eval table to the rows a measurement needs (`0,2`). The variants that
     // own 13 for another parameter are marked `rows = false` in `variant_specs` (including `lam`/`rlam`,
     // whose current double-read is deliberately preserved).
-    const row_spec: ?[]const u8 = if (spec.rows and args.len > 13) args[13] else null;
+    const riskmix_par = spec.variant == .riskmix and use_par;
+    const row_spec: ?[]const u8 = if (spec.rows and args.len > 13 and !riskmix_par) args[13] else null;
     const max_args = maxArgs(spec, row_spec, use_par);
     if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or ((is_pairleaf or is_leaf or is_pairrow) and train_games != 0)) {
         std.debug.print("{s}", .{usage});
@@ -1350,7 +1354,8 @@ pub fn main(init: std.process.Init) !void {
     }
     // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
-    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or opts.restart or opts.restart_percent > 0 or opts.distill != null)) {
+    const unsafe_nonrisk_restart = opts.restart or (opts.restart_percent > 0 and !opts.risk_restart);
+    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
@@ -2436,7 +2441,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "mix10", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "mix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskmix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
-        .{ .name = "riskmix", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
+        .{ .name = "riskmix", .no_rows = 13, .no_rows_par = 14, .rows = 14 },
         .{ .name = "adam", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "tailw", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clamp", .no_rows = 14, .no_rows_par = 14, .rows = null },
@@ -2501,6 +2506,15 @@ test "riskmix reads an explicit restart percentage" {
     try std.testing.expectEqual(@as(u8, 100), try parseRestartPercent(&edge_args));
     edge_args[12] = "101";
     try std.testing.expectError(error.InvalidRestartPercent, parseRestartPercent(&edge_args));
+}
+
+test "riskmix reads percentage after parallel batch scale" {
+    const args = [_][]const u8{
+        "nn", "100", "0", "0", "0.0003", "1", "riskmix", "30", "weights", "1", "par", "dump", "2.8284271247461903", "40",
+    };
+    try std.testing.expectEqual(@as(u8, 40), try parseRestartPercent(&args));
+    const spec = findVariant("riskmix").?;
+    try std.testing.expectEqual(@as(usize, 14), maxArgs(spec, null, true));
 }
 
 test "an unknown variant keeps the old parse order and usage path (#314)" {
