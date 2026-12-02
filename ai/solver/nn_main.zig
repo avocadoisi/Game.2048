@@ -92,6 +92,8 @@ const usage =
     \\              mix25   (#392: the same reachable dump starts 25% of games; the other 75% retain the
     \\                       ordinary on-policy opening so the shared value remains calibrated)
     \\              riskmix25 (#392: mix25 with balanced low-space 2048 / 4096 / 8192+ checkpoints)
+    \\              riskmix   (#395: balanced risk starts at the index-12 percentage; 0..100,
+    \\                         default 25. `riskmix25` remains the fixed-25 compatibility alias)
     \\              adam    (#231: `par` only. The batch gradient is stepped by Adam instead of plain SGD, so
     \\                       every parameter moves about adam_lr per step whatever its gradient scale is)
     \\              tailw   (#232: weights every per-move TD sample by how few empty cells its board has, so
@@ -245,6 +247,7 @@ const Variant = enum {
     mix10,
     mix25,
     riskmix25,
+    riskmix,
     adam,
     tailw,
     clamp,
@@ -360,6 +363,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .mix10, .build = &buildMix10, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .mix25, .build = &buildMix25, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .riskmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump },
+    .{ .variant = .riskmix, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .adam, .build = &buildAdam, .rows = false, .max_args = .value },
     .{ .variant = .tailw, .build = &buildTailw, .rows = false, .max_args = .value },
     .{ .variant = .clamp, .build = &buildClamp, .rows = false, .max_args = .value },
@@ -585,6 +589,10 @@ fn buildRiskMix25(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .restart_percent = 25, .risk_restart = true, .dump = ctx.dump };
 }
 
+fn buildRiskMix(ctx: *const BuildCtx) anyerror!nn.Options {
+    return .{ .restart_percent = try parseRestartPercent(ctx.args), .risk_restart = true, .dump = ctx.dump };
+}
+
 /// `dist`: the per-move TD plus one teacher regression per `distill_every` steps at
 /// `distillRate` (the TD rate over the index-13 divisor, see ).
 fn buildDist(ctx: *const BuildCtx) anyerror!nn.Options {
@@ -721,6 +729,13 @@ fn parseTeacherMode(args: []const []const u8) !nn.Mode {
 /// `ft2` takes the deep-half thinning after the dump path: arg 12 is `deep_every`, one deep
 /// update per that many self-play moves. `1` is the 50% mix, which diverges to NaN; 4..8 is the
 /// mix the stable offline twin (`dist`) uses.
+fn parseRestartPercent(args: []const []const u8) !u8 {
+    if (args.len <= 12 or std.mem.eql(u8, args[12], "-")) return 25;
+    const percent = std.fmt.parseInt(u8, args[12], 10) catch return error.InvalidRestartPercent;
+    if (percent > 100) return error.InvalidRestartPercent;
+    return percent;
+}
+
 fn parseDeepEvery(args: []const []const u8) !u32 {
     if (args.len <= 12) return 1;
     if (std.mem.eql(u8, args[12], "-")) return 1;
@@ -1214,7 +1229,7 @@ pub fn main(init: std.process.Init) !void {
     // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
     const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump;
     const is_ft2 = spec.variant == .ft2;
-    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25;
+    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix;
     // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
     // reloads the raw weights plus the `<weights_path>.popart` statistics sidecar.
     const is_popart = spec.variant == .popart or spec.variant == .popartresume;
@@ -1481,7 +1496,7 @@ pub fn main(init: std.process.Init) !void {
         const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         const variant_label = label: {
             // `clip` has two ceilings, so the log names the one that ran.
-            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else variant;
+            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix) try std.fmt.allocPrint(init.arena.allocator(), "riskmix:{d}", .{opts.restart_percent}) else variant;
             break :label if (par_tail) try std.fmt.allocPrint(init.arena.allocator(), "{s}+par", .{base_label}) else base_label;
         };
         std.debug.print("trained {d} games, {d} moves in {d:.1} s (lr={d}, seed={d}, variant={s})\n", .{
@@ -2313,14 +2328,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",      "backward",  "replay",    "tnet",     "priority", "midgame", "midmix",       "sym",
-        "symlam",    "symbatch",  "rsym",      "rtgt",     "td1t",     "explore", "explore20",    "open8",
-        "nstep",     "death",     "t2",        "p2",       "tp2",      "d2",      "d3",           "dumpp2",
-        "tch",       "tchadd",    "dist",      "dson",     "oi",       "oi16",    "resume",       "mstd",
-        "dump",      "riskdump",  "ft2",       "restart",  "mix10",    "mix25",   "riskmix25",    "adam",
-        "tailw",     "clamp",     "shape",     "clip",     "pairw",    "pairesn", "pairleaf",     "pairrow",
-        "leaf",      "pair",      "par",       "lam",      "rlam",     "popart",  "popartresume", "expspawn",
-        "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",     "backward",  "replay",    "tnet",      "priority", "midgame", "midmix",    "sym",
+        "symlam",   "symbatch",  "rsym",      "rtgt",      "td1t",     "explore", "explore20", "open8",
+        "nstep",    "death",     "t2",        "p2",        "tp2",      "d2",      "d3",        "dumpp2",
+        "tch",      "tchadd",    "dist",      "dson",      "oi",       "oi16",    "resume",    "mstd",
+        "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",   "riskmix25", "riskmix",
+        "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",   "pairesn",   "pairleaf",
+        "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",    "popart",    "popartresume",
+        "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2335,11 +2350,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2421,6 +2436,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "mix10", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "mix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskmix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
+        .{ .name = "riskmix", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "adam", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "tailw", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clamp", .no_rows = 14, .no_rows_par = 14, .rows = null },
@@ -2465,6 +2481,26 @@ test "lam and rlam still read index 13 as rows before lambda (#314)" {
         try std.testing.expectEqual(@as(usize, 14), maxArgs(spec, row_spec, false));
         try std.testing.expectError(error.InvalidRow, parseRows(&selected, row_spec.?));
     }
+}
+
+test "riskmix reads an explicit restart percentage" {
+    var fixture = try BuildFixture.init();
+    defer fixture.deinit();
+    const args = [_][]const u8{
+        "0", "0", "0", "0", "0", "riskmix", "30", "weights", "1", "-", "dump", "-", "5",
+    };
+    const spec = findVariant("riskmix") orelse return error.TestExpectedEqual;
+    const opts = try spec.build.?(&fixture.ctx(&args));
+    try std.testing.expectEqual(@as(u8, 5), opts.restart_percent);
+    try std.testing.expect(opts.risk_restart);
+
+    var edge_args = args;
+    edge_args[12] = "0";
+    try std.testing.expectEqual(@as(u8, 0), try parseRestartPercent(&edge_args));
+    edge_args[12] = "100";
+    try std.testing.expectEqual(@as(u8, 100), try parseRestartPercent(&edge_args));
+    edge_args[12] = "101";
+    try std.testing.expectError(error.InvalidRestartPercent, parseRestartPercent(&edge_args));
 }
 
 test "an unknown variant keeps the old parse order and usage path (#314)" {
@@ -2578,6 +2614,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "mix10", .opts = .{ .restart_percent = 10, .dump = &fixture.dump } },
         .{ .name = "mix25", .opts = .{ .restart_percent = 25, .dump = &fixture.dump } },
         .{ .name = "riskmix25", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
+        .{ .name = "riskmix", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "adam", .opts = .{ .adam = &fixture.adam, .adam_lr = 0.01 } },
         .{ .name = "tailw", .opts = .{ .tail_alpha = 1 } },
         .{ .name = "clamp", .opts = .{ .clamp = 200 } },
