@@ -297,7 +297,7 @@ fn dotLeaf(a: []const f64, b: []const f64) f64 {
 
 /// The leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator, so
 /// the chunk is four 4-long chains instead of one 16-long chain of dependent adds.
-fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64) void {
+fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64, a1: *[h1_size]f64) void {
     const V = @Vector(8, f64);
     const rows_per_lane = core.BoardCellCount / 4;
     for (0..h1_size / 8) |chunk| {
@@ -308,7 +308,12 @@ fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1
                 acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..8].*);
             }
         }
-        z1[c..][0..8].* = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        z1[c..][0..8].* = z;
+        a1[c..][0..8].* = if (comptime leaky == 0)
+            @max(z, @as(V, @splat(0)))
+        else
+            @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
     }
 }
 
@@ -318,7 +323,7 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         cache.rows[cell] = cell * levels + levelOf(value);
     }
     switch (rows_mode) {
-        .leaf => layer1Leaf(net, &cache.rows, &cache.z1),
+        .leaf => layer1Leaf(net, &cache.rows, &cache.z1, &cache.a1),
         .scalar, .simd => {
             cache.z1 = net.b1;
             for (cache.rows) |row| {
@@ -349,15 +354,17 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         }
     }
     if (comptime width.simd) {
-        const V = @Vector(4, f64);
-        var i: usize = 0;
-        while (i + 4 <= h1_size) : (i += 4) {
-            const z: V = cache.z1[i..][0..4].*;
-            const a: V = if (comptime leaky == 0)
-                @max(z, @as(V, @splat(0)))
-            else
-                @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
-            cache.a1[i..][0..4].* = a;
+        if (comptime rows_mode != .leaf or feature_count != 0) {
+            const V = @Vector(4, f64);
+            var i: usize = 0;
+            while (i + 4 <= h1_size) : (i += 4) {
+                const z: V = cache.z1[i..][0..4].*;
+                const a: V = if (comptime leaky == 0)
+                    @max(z, @as(V, @splat(0)))
+                else
+                    @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
+                cache.a1[i..][0..4].* = a;
+            }
         }
     } else {
         for (0..h1_size) |i| cache.a1[i] = act(cache.z1[i]);
