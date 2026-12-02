@@ -3909,3 +3909,30 @@ zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/risk
 zig build nn -Doptimize=ReleaseFast -- 0 20 9000 0 1 pairw 30 /tmp/riskmix50.bin 1 - /tmp/control.bin
 zig build nn -Doptimize=ReleaseFast -- 0 20 9100 0 1 pairw 30 /tmp/riskmix50.bin 1 - /tmp/control.bin
 ```
+
+## 2026-12-02: max-tile 別 hidden layer の no-go
+
+#395 の balanced risk starts を維持したまま、1 本の value net の代わりに最大 tile で分離した
+6 net（`<=256`, `512`, `1024`, `2048`, `4096`, `8192+`）を試した。各 net は学習前に同じ
+出荷 weight を clone し、75% は通常開始、25% は balanced 2048 / 4096 / 8192+ checkpoint から
+開始した。序盤の層を deep-start から保護できる一方、stage 境界で bootstrap target の value scale が
+ずれるリスクを試す比較である。
+
+学習条件は共通で 5,000 games、lr 0.0003、train seed 1。評価は「実際に学習して生成された
+weight file」を使い、通常開始の 2-ply を 4 ranges × 10 games（9000..9039）で比較した。
+学習 moves だけでなく、その model の score と到達率を必須 gate にした。
+
+| policy | learning moves | wall | avg score | 2-ply reach4096 | 2-ply reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shared riskmix25 control | 10,795,169 | 211.6 s | 147,319.0 ± 5,034.2 | 38/40 | 35/40 |
+| max-tile separated | 11,127,699 | 253.9 s | 135,254.7 ± 1,100.3 | 39/40 | 29/40 |
+
+候補は moves が **3.08% 増加**、wall が **20.0% 増加**し、score ratio は **0.918108** まで
+低下した。到達率も reach8192 が 35/40→29/40 へ退化し、0.97 の score gate を満たさなかった。
+unit tests は通ったため実装不備ではなく、同じ初期値から始めても TD の stage 別更新だけでは境界を
+またぐ評価の一貫性と性能を保てない、という実験結果である。候補 code は保持せず no-go とした。
+
+**判定**: clone 初期化と 75% 通常開始を組み合わせても、6 stage の独立 parameter は学習効率も
+score も改善しない。効率を判定するときは学習量だけでなく、生成された model の normal-start
+score と 2048 / 4096 / 8192 transition を同じ評価に含める。後で stage 分離を再試行する場合も、
+同一 value scale を保つ bootstrap 設計を先に作る必要がある。
