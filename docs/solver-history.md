@@ -3955,6 +3955,19 @@ budget 下限を探す 3,250 games は score ratio 0.996123 でも reach8192 を
 reach8192 37/40→32/40 で失敗したため、同じ trajectory をさらに短縮する route は閉じる。fresh
 holdout を変えて 3,250 / 3,375 を探し直すことは benchmark mining になるので行わない。
 
+mix rate も 100-game screen で確認した。41% は 40% control の 169,627 moves / 3.2 s に対し
+177,736 / 3.4 s（+4.78% / +6.25%）で、quality は 146,866.8 vs 142,340.0、reach8192
+18/20 vs 16/20 と通ったが efficiency が悪化した。42% は 171,901 moves、45% は score
+159,364.8→141,467.6（ratio 0.887697）だったため、40% を採用する。
+
+wall 専用の 8-game parallel `riskmix` も screen したが full budget で失敗した。100-game では
+batch scale `sqrt(8)` が 169,627 moves / 3.3 s→216,177 / 1.3 s、screen score
+131,747.8→144,251.0、reach8192 13/20→17/20 だった。しかし 3,500 games では 7,470,728 moves /
+42.7 s まで速くなった一方、fresh holdout 11100..11139 で score 148,003.4→140,629.6
+（ratio 0.950178）、reach8192 36/40→33/40 に落ちた。batch scale 4 の 100-game screen も
+score 154,427.2→137,750.0（ratio 0.892006）で失敗した。parallel support と draw counter の
+thread-safe 化は revert し、短い screen の速さだけで full-model quality を推定しない。
+
 再現:
 
 ```sh

@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
+# Reproduce the accepted 3,500-game, 40% balanced-risk training recipe.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 dump=/tmp/game2048-risk-v1.dmp
-control=/tmp/game2048-riskmix40-serial-screen4.bin
-candidate=/tmp/game2048-riskmix40-par4-screen.bin
+candidate=/tmp/game2048-riskmix40-3500.bin
 [[ -f "$dump" ]]
-cp ai/solver/nn_weights.bin "$control"
 cp ai/solver/nn_weights.bin "$candidate"
-control_log=/tmp/game2048-riskmix40-serial-screen4.log
-candidate_log=/tmp/game2048-riskmix40-par4-screen.log
-zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$control" 1 - "$dump" 40 2>&1 | tee "$control_log"
-zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$candidate" 1 par "$dump" 4 40 2>&1 | tee "$candidate_log"
-line=$(grep 'trained 100 games,' "$candidate_log" | tail -1)
-control_line=$(grep 'trained 100 games,' "$control_log" | tail -1)
-moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/')
+log=/tmp/game2048-riskmix40-3500.log
+zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
+line=$(grep 'trained 3500 games,' "$log" | tail -1)
+moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 3500 games, ([0-9]+) moves.*/\1/')
 seconds=$(printf '%s\n' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
-control_moves=$(printf '%s\n' "$control_line" | sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/')
-control_seconds=$(printf '%s\n' "$control_line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
-printf 'METRIC training_seconds=%s\n' "$seconds"
 printf 'METRIC training_moves=%s\n' "$moves"
-printf 'METRIC control_training_seconds=%s\n' "$control_seconds"
-printf 'METRIC control_training_moves=%s\n' "$control_moves"
+printf 'METRIC training_seconds=%s\n' "$seconds"
+printf 'METRIC control_training_moves=10795169\n'
+printf 'METRIC control_training_seconds=208.6\n'
