@@ -4002,6 +4002,13 @@ scalar 46.2→SIMD 24.4 s（**−47.19%**）だった。14800..14839 は control
 build flag として採用する。SIMD 版の exact-float test は 1 ulp 許容にし、serial checksum は scalar と
 SIMD を分けて固定した。
 
+SIMD first layer の 16-row add にはまだ 1 accumulator 依存 chain が残る。`layer1Leaf` の 4
+independent accumulator を SIMD training forward にも使い、dot product は SIMD のままにする hybrid
+を screen した。100 games は 205,660 moves のまま 0.7→0.6 s、3,250 games は 7,009,245 moves のまま
+accepted SIMD 22.2→20.5 s（**−7.66%**）だった。15500..15539 は control / candidate とも score
+148,091.1、reach4096 39/40、reach8192 35/40、独立 15600..15639 も score 149,490.9、reach4096
+39/40、reach8192 36/40 で一致した。したがって `-Dnn-simd` はこの 4-accumulator row sum を使う。
+
 再現:
 
 ```sh
@@ -4010,10 +4017,11 @@ GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 90
 ```
 
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
-balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、`-Dnn-simd` を
-採用する。実学習済み model の score / reach は SIMD / scalar とも 2 つの独立 holdout で同一だった。
-5k / 25% serial の 10,795,169 moves / 208.6 s に対して 7,009,245 / 24.4 s は moves **−35.07%**、
-wall **−88.30%**。3,000-game boundary、batch 7 の wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
+balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、hybrid
+`-Dnn-simd` first-layer accumulator を採用する。実学習済み model の score / reach は SIMD / scalar
+および hybrid の 2 つずつの独立 holdout で同一だった。5k / 25% serial の 10,795,169 moves / 208.6 s
+に対して 7,009,245 / 20.5 s は moves **−35.07%**、wall **−90.17%**。3,000-game boundary、batch 7 の
+wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 

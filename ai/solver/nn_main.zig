@@ -1959,7 +1959,7 @@ test "omitted train seed trains seed 1 and matches the recorded checksum" {
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_seed1), std.mem.asBytes(&net_default));
     // SIMD changes floating-point association by one ulp, so each arithmetic recipe has its own
     // checksum. Both values still preserve the trained-model policy and score checks.
-    const checksum: u32 = if (nn.simd_enabled) 3289711640 else 3379822721;
+    const checksum: u32 = if (nn.simd_enabled) 718558385 else 3379822721;
     try std.testing.expectEqual(checksum, std.hash.Crc32.hash(std.mem.asBytes(&net_default)));
 }
 
