@@ -234,14 +234,14 @@ fn accumulateRowsSimd(dst: []f64, src: []const f64) void {
     while (i < dst.len) : (i += 1) dst[i] += src[i];
 }
 
-/// f64x8 dot product: compiler-lowered to two hardware vector ops while halving loop overhead.
+/// f64x16 dot product: compiler-lowered to four hardware vector ops for a 128-wide first layer.
 fn dotSimd(a: []const f64, b: []const f64) f64 {
-    const V = @Vector(8, f64);
+    const V = @Vector(16, f64);
     var acc: V = @splat(0);
     var i: usize = 0;
-    while (i + 8 <= a.len) : (i += 8) {
-        const x: V = a[i..][0..8].*;
-        const y: V = b[i..][0..8].*;
+    while (i + 16 <= a.len) : (i += 16) {
+        const x: V = a[i..][0..16].*;
+        const y: V = b[i..][0..16].*;
         acc += x * y;
     }
     var sum: f64 = @reduce(.Add, acc);
