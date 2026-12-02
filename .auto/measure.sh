@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 dump=/tmp/game2048-risk-v1.dmp
-candidate=/tmp/game2048-riskmix45.bin
+candidate=/tmp/game2048-riskmix42.bin
 control=/tmp/game2048-riskmix40-screen.bin
 if [[ ! -f "$dump" ]]; then
   cp ai/solver/nn_weights.bin /tmp/game2048-risk-source.bin
@@ -15,8 +15,8 @@ control_log=/tmp/game2048-riskmix40-screen.log
 zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$control" 1 - "$dump" 40 2>&1 | tee "$control_log"
 
 cp ai/solver/nn_weights.bin "$candidate"
-log=/tmp/game2048-riskmix45-screen.log
-zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 45 2>&1 | tee "$log"
+log=/tmp/game2048-riskmix42-screen.log
+zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 42 2>&1 | tee "$log"
 line=$(grep 'trained 100 games,' "$log" | tail -1)
 control_line=$(grep 'trained 100 games,' "$control_log" | tail -1)
 moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/')
