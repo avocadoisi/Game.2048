@@ -234,14 +234,14 @@ fn accumulateRowsSimd(dst: []f64, src: []const f64) void {
     while (i < dst.len) : (i += 1) dst[i] += src[i];
 }
 
-/// f64x4 dot product: the vector lanes keep their own partial sums, the tail is scalar.
+/// f64x8 dot product: compiler-lowered to two hardware vector ops while halving loop overhead.
 fn dotSimd(a: []const f64, b: []const f64) f64 {
-    const V = @Vector(4, f64);
+    const V = @Vector(8, f64);
     var acc: V = @splat(0);
     var i: usize = 0;
-    while (i + 4 <= a.len) : (i += 4) {
-        const x: V = a[i..][0..4].*;
-        const y: V = b[i..][0..4].*;
+    while (i + 8 <= a.len) : (i += 8) {
+        const x: V = a[i..][0..8].*;
+        const y: V = b[i..][0..8].*;
         acc += x * y;
     }
     var sum: f64 = @reduce(.Add, acc);
