@@ -3968,28 +3968,32 @@ batch scale `sqrt(8)` が 169,627 moves / 3.3 s→216,177 / 1.3 s、screen score
 score 154,427.2→137,750.0（ratio 0.892006）で失敗した。短い screen の速さだけで full-model
 quality を推定しない。
 
-その後、update 間隔を半分にする batch size 4 / batch scale 2 を screen した。100 games は
-3.3→1.6 s、score 151,356.2→147,833.2（ratio 0.9767）、reach8192 18/20→19/20 で通った。
-3,500-game full は serial 6,491,001 moves / 125.8 s に対し 7,165,684 / 61.1 s（moves +10.39%、wall
-**−51.43%**）。fresh 11400..11439 では score 146,894.9±3,532.1→143,177.9±3,378.2
-（ratio 0.974685）、reach4096 40/40→40/40、reach8192 35/40→36/40 だった。再学習なしの独立
-11500..11539 では 140,517.0±6,933.7→142,692.9±9,158.5（ratio 1.015485）、reach4096
-40/40→39/40、reach8192 35/40→36/40。2 holdout 合計では score 143,706.0→142,935.4（−0.54%）、
-reach4096 80/80→79/80、reach8192 70/80→72/80 で guard を通した。riskmix の 8-game rejection
-ではなく、4-game batch としてのみ採用する。
+batch size 4 / scale 2 は 2 holdout で合格したが、batch size 5 / scale `sqrt(5)` がさらに速かった。
+5-batch の 100-game screen は 3.3→1.3 s、score 130,576.0→134,947.8、reach8192 15/20→18/20。
+3,500-game full は serial 6,491,001 moves / 125.8 s に対し 7,347,584 / 54.3 s（moves +13.20%、wall
+**−56.84%**）。fresh 11700..11739 は score 149,276.6±4,803.5→147,115.5±2,716.5
+（ratio 0.985526）、reach4096 40/40→39/40、reach8192 36/40→36/40。再学習なしの独立
+11800..11839 は 145,997.3±4,694.4→148,863.3±4,081.6（ratio 1.019631）、reach4096
+39/40→40/40、reach8192 36/40→37/40。2 holdout 合計は score 147,637.0→147,989.4（+0.24%）、
+reach4096 79/80→79/80、reach8192 72/80→73/80 で guard を通した。
+
+batch size 6 は 100-game screen で速く見えたが、full の 49.2 s に対する score / transition が
+independent holdout に移転しなかった。12000..12039 は ratio 0.981279、reach8192 37/40→35/40
+でぎりぎり通った一方、12100..12139 は ratio 0.969156、reach8192 35/40 vs control 35/40 まで低下し、
+score gate を落ちた。したがって 5-game batch を上限とし、6 / 8 は採用しない。
 
 再現:
 
 ```sh
 cp ai/solver/nn_weights.bin /tmp/riskmix40-3500.bin
-GAME2048_BATCH_SIZE=4 zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3500.bin 1 par /tmp/risk.dmp 2 40
+GAME2048_BATCH_SIZE=5 zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3500.bin 1 par /tmp/risk.dmp 2.23606797749979 40
 ```
 
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
-balanced checkpoint starts、3,500-game budget、4-game parallel batch で、実学習済み model の
-score / reach を 2 つの独立 holdout で維持しながら、serial recipe の wall を約 51% 削減できた。
-5k / 25% serial の出発点に対しては wall 約 71% 削減、moves 約 34% 削減である。3,375 games 以下、
-8-game batch、batch scale 4、mix 41% 以上は quality / efficiency guardrail を外すため採用しない。
+balanced checkpoint starts、3,500-game budget、5-game parallel batch で、実学習済み model の
+score / reach を 2 つの独立 holdout で維持しながら、serial recipe の wall を約 57% 削減できた。
+5k / 25% serial の出発点に対しては wall 約 74% 削減、moves 約 32% 削減である。3,375 games 以下、
+6 / 8-game batch、batch scale 4、mix 41% 以上は quality / efficiency guardrail を外すため採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 
