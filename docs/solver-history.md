@@ -4019,6 +4019,10 @@ f64x4 store へ変更した。1,000-game screen は 2,116,245 moves のまま 4.
 reach4096 40/40、reach8192 37/40、独立 16500..16539 も score 146,279.9、reach4096 40/40、
 reach8192 34/40 で完全一致した。SIMD build では forward / da1 / `w2` / `w1` / feature update を
 vectorize し、step-clipped path は従来 scalar のままにする。
+さらに h1 feature contribution と ReLU を f64x4 化した。1,000 games は 2,116,245 moves のまま
+4.4→4.3 s、3,250 games は 7,009,245 moves のまま 14.5→14.3 s だった。16900..16939 は両方 score
+136,213.7、reach4096 39/40、reach8192 30/40、独立 17000..17039 は score 153,222.0、reach4096
+40/40、reach8192 37/40 で完全一致した。gain は小さいが vectorized path として再現する。
 
 再現:
 
@@ -4031,7 +4035,7 @@ GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 90
 balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、hybrid
 `-Dnn-simd` first-layer accumulator を採用する。実学習済み model の score / reach は SIMD / scalar
 および hybrid の 2 つずつの独立 holdout で同一だった。5k / 25% serial の 10,795,169 moves / 208.6 s
-に対して 7,009,245 / 14.6 s は moves **−35.07%**、wall **−93.00%**。3,000-game boundary、batch 7 の
+に対して 7,009,245 / 14.3 s は moves **−35.07%**、wall **−93.14%**。3,000-game boundary、batch 7 の
 wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
