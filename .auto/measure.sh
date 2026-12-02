@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 d=/tmp/game2048-risk-v1.dmp;base=/tmp/game2048-batchctx-base;c=/tmp/game2048-batchctx-control-1000.bin;x=/tmp/game2048-batchctx-candidate-1000.bin
 [[ -f "$d" ]]
-rm -rf "$base";git worktree add --detach "$base" HEAD^ >/dev/null
+rm -rf "$base";git worktree add --detach "$base" HEAD >/dev/null
 trap 'git worktree remove --force "$base" >/dev/null 2>&1 || true' EXIT
 cp ai/solver/nn_weights.bin "$c";cp ai/solver/nn_weights.bin "$x"
 cl=/tmp/game2048-batchctx-control-1000.log;xl=/tmp/game2048-batchctx-candidate-1000.log
