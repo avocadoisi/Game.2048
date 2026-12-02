@@ -57,7 +57,15 @@ costs nothing in search: the reward terms are 10-100 points against 1-4k V diffe
   (`d2`/`d3`/`dson`/`dist`).
 
 ## Open, cheap, non-score
-- `ranking.json` regeneration (needs an idle box, 799 CPU-min never finished; must include nn3e).
-- Product time budget: h4 endgame 4-ply is 10.03 ms/move native for 12/12 8192 on a loaded box,
-  ~3.2 ms/move quiet; wasm is 3-5x slower than native.
+- `ranking.json` regeneration: **dropped, not deferred.** `nn3e` is deliberately `ranked = false`
+  (solver.zig:155) because a 4-ply row is too heavy for the UI table, and the hand-written
+  `score = "平均 161,000 点"` there agrees with the four measured suites (≈161.4k), so there is nothing
+  stale to fix. The other rows were regenerated (`zig build ranking -Doptimize=ReleaseFast -- 5 20 1000`,
+  seed 1000, ~5 min per the last doc entry at solver-history.md:649) and their numbers are not the
+  campaign's business.
+- Product time budget: h4 endgame 4-ply is 10.03 ms/move native on a loaded box, ~3.2 ms/move quiet.
+  `wasm.policies` ships nn2/nn3/nn3e; nn3e is the only one with an EMPTY `policy_info.speed`, so the page
+  shows its score and no time. Measured on the shipped wasm under node's V8 (another engine than the
+  page's, and ~2x slower for nn2: 20 ms here vs 9-14 ms in the doc): **~480-490 ms/move through the
+  midgame**, i.e. the web endgame is ~0.4-0.5 s per move, which is the number the page should carry.
 - `docs/solver-history.md` still lacks the #137-#150 append and an nn3e correction on the old +4,945 note.
