@@ -4008,6 +4008,11 @@ independent accumulator を SIMD training forward にも使い、dot product は
 accepted SIMD 22.2→20.5 s（**−7.66%**）だった。15500..15539 は control / candidate とも score
 148,091.1、reach4096 39/40、reach8192 35/40、独立 15600..15639 も score 149,490.9、reach4096
 39/40、reach8192 36/40 で一致した。したがって `-Dnn-simd` はこの 4-accumulator row sum を使う。
+さらに uncapped SGD の h1-sized `da1` accumulation と `w2` update を f64x4 化した。100 games は
+205,660 moves のまま 0.6→0.5 s、3,250 games は 7,009,245 moves のまま hybrid SIMD 20.3→15.7 s
+（**−22.66%**）だった。15900..15939 は両方 score 145,926.1、reach4096 38/40、reach8192 34/40、
+独立 16000..16039 は score 157,600.5、reach4096 40/40、reach8192 38/40 で完全一致した。
+element-wise operation order が変わらないため SIMD training checksum も維持された。
 
 再現:
 
@@ -4020,7 +4025,7 @@ GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 90
 balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、hybrid
 `-Dnn-simd` first-layer accumulator を採用する。実学習済み model の score / reach は SIMD / scalar
 および hybrid の 2 つずつの独立 holdout で同一だった。5k / 25% serial の 10,795,169 moves / 208.6 s
-に対して 7,009,245 / 20.5 s は moves **−35.07%**、wall **−90.17%**。3,000-game boundary、batch 7 の
+に対して 7,009,245 / 15.7 s は moves **−35.07%**、wall **−92.47%**。3,000-game boundary、batch 7 の
 wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
