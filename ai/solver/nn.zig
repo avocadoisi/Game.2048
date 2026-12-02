@@ -824,7 +824,7 @@ pub const leaf_depth: Depth = .{};
 /// entry (a miss, never a wrong value), so the table only changes speed, not the chosen move.
 pub const ValueCache = struct {
     /// The cache lives on the stack: wasm gets a smaller one (the 8K-entry version overflowed it).
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 14 else 1 << 16;
+    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 16 else 1 << 16;
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
@@ -1059,7 +1059,7 @@ pub fn sharedValueCache() *ValueCache {
 pub const NodeCache = struct {
     /// The table lives in thread-local storage like `ValueCache`; wasm gets the smaller one because
     /// the 8K-entry leaf cache already overflowed that stack.
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 13 else 1 << 14;
+    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 14 else 1 << 14;
     /// `0xff` marks an unused slot; a real cell stores the tile's exponent plus one (1..32, 0 empty),
     /// so no board the game can produce collides with the sentinel.
     const unused_cell = 0xff;
