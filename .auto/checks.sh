@@ -6,12 +6,12 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 zig build test -Dslow-tests=false
 
-candidate=/tmp/game2048-riskmix40-3k.bin
+candidate=/tmp/game2048-riskmix40-4k.bin
 if [[ -f "$candidate" ]]; then
   control=/tmp/game2048-riskmix25.bin
   dump=/tmp/game2048-risk-v1.dmp
-  zig build nn -Doptimize=ReleaseFast -- 0 10 10200 0 4 riskmix25 30 "$control" 1 - "$dump" - 2 2>&1 | tee /tmp/game2048-control-eval.log
-  zig build nn -Doptimize=ReleaseFast -- 0 10 10200 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-eval.log
+  zig build nn -Doptimize=ReleaseFast -- 0 10 10300 0 4 riskmix25 30 "$control" 1 - "$dump" - 2 2>&1 | tee /tmp/game2048-control-eval.log
+  zig build nn -Doptimize=ReleaseFast -- 0 10 10300 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-eval.log
   python3 - /tmp/game2048-control-eval.log /tmp/game2048-candidate-eval.log <<'PY'
 import re
 import sys
