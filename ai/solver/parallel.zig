@@ -27,11 +27,7 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
     var spawned: usize = 0;
     const per = (n + threads - 1) / threads;
     var first: usize = 0;
-    // Keep one balanced chunk on the caller instead of spawning a sixth/eighth thread just to wait
-    // for it. This removes one create/join per map call and retains contiguous deterministic ranges.
-    const chunks = (n + per - 1) / per;
-    const caller_first = per * (chunks - 1);
-    while (first < caller_first) : (first += per) {
+    while (first < n) : (first += per) {
         const end = @min(n, first + per);
         if (std.Thread.spawn(.{}, Work.run, .{ ctx, out[first..end], first })) |h| {
             handles[spawned] = h;
@@ -40,7 +36,6 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
             Work.run(ctx, out[first..end], first);
         }
     }
-    Work.run(ctx, out[first..], first);
     for (handles[0..spawned]) |h| h.join();
 }
 
