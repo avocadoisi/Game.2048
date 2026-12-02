@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(u32, "feat", feat_count);
     wasm_width_opts.addOption(bool, "simd", true);
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
-    wasm_width_opts.addOption(bool, "f32_weights", true);
+    wasm_width_opts.addOption(bool, "f32_weights", false);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);
     wasm_width_opts.addOption(f64, "step", nn_step_bonus);
     wasm_width_opts.addOption(bool, "slow_tests", slow_tests);
@@ -560,7 +560,15 @@ pub fn build(b: *std.Build) void {
     const run_cmaes_tests = b.addRunArtifact(cmaes_tests);
 
     // WASM build for static hosting: `zig build wasm -Doptimize=ReleaseFast`
-    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    // `simd128` is the browser's baseline vector extension (every evergreen browser since
+    // 2021) and the net's `@Vector` dots lower to real v128 ops instead of scalar lane
+    // shuffling. `bulk_memory` gives memcpy/memset their instructions, which the compiled
+    // value cache leans on. Zig's generic wasm32 CPU enables neither, so ask for them.
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{ .simd128, .bulk_memory }),
+    });
     const wasm_core_mod = b.addModule("core-wasm", .{
         .root_source_file = b.path("src/core.zig"),
         .target = wasm_target,
