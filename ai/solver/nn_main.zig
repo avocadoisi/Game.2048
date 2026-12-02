@@ -240,6 +240,7 @@ const Variant = enum {
     @"resume",
     resumep2,
     mstd,
+    biasmix25,
     dump,
     riskdump,
     ft2,
@@ -356,6 +357,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .@"resume", .build = &buildPlain, .load_weights = true },
     .{ .variant = .resumep2, .build = &buildP2, .load_weights = true },
     .{ .variant = .mstd, .build = &buildPlain },
+    .{ .variant = .biasmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .riskdump, .build = &buildRiskDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch },
@@ -922,6 +924,17 @@ fn startStaged(staged: *nn.Staged, io: std.Io, gpa: std.mem.Allocator, train_gam
     return false;
 }
 
+fn startMaxTileBias(staged: *nn.MaxTileBias, io: std.Io, gpa: std.mem.Allocator, train_games: u32, weights_path: []const u8) !bool {
+    if (train_games == 0) {
+        try staged.loadFile(io, gpa, weights_path);
+        return true;
+    }
+    var net: nn.Net = undefined;
+    try nn.load(&net, io, gpa, weights_path);
+    staged.* = nn.MaxTileBias.initFrom(&net);
+    return true;
+}
+
 /// The search one eval row runs. Every row but the handcrafted expectimax baseline is an NN
 /// search; `pairrow` refuses the expectimax row.
 const NnEvalRow = struct {
@@ -1222,6 +1235,7 @@ pub fn main(init: std.process.Init) !void {
     const variant = @tagName(spec.variant);
     const use_par = spec.variant == .par or par_tail;
     const is_mstd = spec.variant == .mstd;
+    const is_biasmix = spec.variant == .biasmix25;
     const is_death = spec.variant == .death;
     const is_oi = spec.variant == .oi;
     const is_oi16 = spec.variant == .oi16;
@@ -1229,7 +1243,7 @@ pub fn main(init: std.process.Init) !void {
     // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
     const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump;
     const is_ft2 = spec.variant == .ft2;
-    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix;
+    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix or spec.variant == .biasmix25;
     // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
     // reloads the raw weights plus the `<weights_path>.popart` statistics sidecar.
     const is_popart = spec.variant == .popart or spec.variant == .popartresume;
@@ -1350,7 +1364,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
-    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or opts.restart or opts.restart_percent > 0 or opts.distill != null)) {
+    if (use_par and (!parSupported(opts, is_mstd or is_biasmix) or opts.dump_record or opts.deep_mix or opts.restart or opts.restart_percent > 0 or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
@@ -1383,8 +1397,12 @@ pub fn main(init: std.process.Init) !void {
     // `nn.Staged` is 7 nets (~2 MB at the 128/32 default), too much for the stack.
     const staged = try init.gpa.create(nn.Staged);
     defer init.gpa.destroy(staged);
+    const tile_bias = try init.gpa.create(nn.MaxTileBias);
+    defer init.gpa.destroy(tile_bias);
     const loaded = if (is_mstd)
         try startStaged(staged, init.io, init.gpa, train_games, train_seed, weights_path)
+    else if (is_biasmix)
+        try startMaxTileBias(tile_bias, init.io, init.gpa, train_games, weights_path)
     else
         try startNet(&net, init.io, init.gpa, train_games, use_resume, train_seed, weights_path);
     if (loaded) std.debug.print("loaded {s}\n", .{weights_path});
@@ -1435,7 +1453,18 @@ pub fn main(init: std.process.Init) !void {
         var last_score: u64 = 0;
         var total_moves: u64 = 0;
         var diag: nn.Diag = .{};
-        if (is_mstd) {
+        if (is_biasmix) {
+            for (0..train_games) |g| {
+                const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
+                const game = nn.trainGameMaxTileBiasOpts(tile_bias, rng.random(), learning_rate * (1 - 0.9 * frac), opts);
+                last_score = game.score;
+                total_moves += game.moves;
+                if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
+                if (game.capped) return moveCap(g + 1, train_games, game.moves, nn.default_move_cap, weights_path);
+                if (!maxTileBiasFinite(tile_bias)) return diverged(g + 1, train_games, weights_path);
+                if ((g + 1) % 100 == 0) try tile_bias.saveFile(init.io, init.gpa, weights_path);
+            }
+        } else if (is_mstd) {
             for (0..train_games) |g| {
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 const game = nn.trainGameStagedOpts(staged, rng.random(), learning_rate * (1 - 0.9 * frac), opts);
@@ -1517,7 +1546,7 @@ pub fn main(init: std.process.Init) !void {
             popart_state.valueSigma(),
             popart_state.value_updates,
         });
-        if (want_diag and !is_mstd) printDiag(&diag);
+        if (want_diag and !is_mstd and !is_biasmix) printDiag(&diag);
         if (is_dist or is_dson) std.debug.print("distill: {d} teacher samples, {d} regression steps\n", .{ teachers.len, teachers.draws });
         if (is_dump) {
             const path = dump_path.?;
@@ -1526,6 +1555,8 @@ pub fn main(init: std.process.Init) !void {
         }
         if (is_mstd) {
             try staged.saveFile(init.io, init.gpa, weights_path);
+        } else if (is_biasmix) {
+            try tile_bias.saveFile(init.io, init.gpa, weights_path);
         } else {
             try nn.save(&net, init.io, weights_path);
             if (is_popart) try popart_state.save(init.io, popart_path.?);
@@ -1567,6 +1598,8 @@ pub fn main(init: std.process.Init) !void {
     var net32: nn.Net32 = undefined;
     const eval_value: nn.Value = if (is_mstd)
         .{ .staged = staged }
+    else if (is_biasmix)
+        .{ .max_tile_bias = tile_bias }
     else if (comptime nn.f32_weights) blk: {
         net32 = nn.toF32(&net);
         break :blk .{ .f32 = &net32 };
@@ -1883,6 +1916,12 @@ fn stagedFinite(staged: *const nn.Staged) bool {
     for (0..nn.stage_count) |k| {
         if (!nn.weightsFinite(&staged.nets[k])) return false;
     }
+    return true;
+}
+
+fn maxTileBiasFinite(staged: *const nn.MaxTileBias) bool {
+    if (!nn.weightsFinite(&staged.net)) return false;
+    for (staged.biases) |bias| if (!std.math.isFinite(bias) or @abs(bias) > 1e6) return false;
     return true;
 }
 
@@ -2328,14 +2367,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",     "backward",  "replay",    "tnet",      "priority", "midgame", "midmix",    "sym",
-        "symlam",   "symbatch",  "rsym",      "rtgt",      "td1t",     "explore", "explore20", "open8",
-        "nstep",    "death",     "t2",        "p2",        "tp2",      "d2",      "d3",        "dumpp2",
-        "tch",      "tchadd",    "dist",      "dson",      "oi",       "oi16",    "resume",    "mstd",
-        "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",   "riskmix25", "riskmix",
-        "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",   "pairesn",   "pairleaf",
-        "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",    "popart",    "popartresume",
-        "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
+        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
+        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
+        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
+        "biasmix25",    "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",     "riskmix25",
+        "riskmix",      "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",     "pairesn",
+        "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",      "popart",
+        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2350,11 +2389,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "biasmix25", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "biasmix25", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2429,6 +2468,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "resume", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "resumep2", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "mstd", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
+        .{ .name = "biasmix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "dump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskdump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "ft2", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
@@ -2607,6 +2647,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "resume", .opts = .{} },
         .{ .name = "resumep2", .opts = .{ .selfplay = .deep2 } },
         .{ .name = "mstd", .opts = .{} },
+        .{ .name = "biasmix25", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "dump", .opts = .{ .dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "riskdump", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "ft2", .opts = .{ .deep_mix = true, .dump = &fixture.dump, .deep_every = 1 } },
