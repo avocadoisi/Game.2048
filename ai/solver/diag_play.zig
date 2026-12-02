@@ -23,6 +23,15 @@ const usage =
     \\  spawn4  per-sampled-move "a 4 instead of a 2" gap at the root, for the #382 trigger
     \\  ntu     per-sampled-move disagreement between the NN and an n-tuple table (#355)
     \\  roll    per-sampled-move finite rollout value vs the 3-ply referee (#354)
+    \\  corner  counterfactual corner probe (#379): at sampled moves, swap the unique largest tile
+    \\          with every other cell and print the net's value delta per destination
+    \\          (c = corner, e = edge, i = interior), so "does V already price the corner?" is
+    \\          answered on the same board instead of across boards.
+    \\  skill   headroom gate for a tail rerank (#158): from sampled tight positions (<=4 empties),
+    \\          force each direction and finish with the policy on the same spawn tape, streams times.
+    \\          Per position the stream-averaged score per direction is the measured expectation, so
+    \\          the policy's own pick can be scored against it without another net.
+    \\          args: games seed weights every streams max_empties limit min_max min_move tail_mode
     \\  whatif  play one game to `from_move`, then force each legal direction there and let the policy
     \\          finish: the undo experiment, run offline without touching the game's random stream.
     \\
@@ -861,11 +870,193 @@ fn hinge(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u
     }
 }
 
+fn cornerMode(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 2;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 9000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 25;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("game,move,score,empties,max,src_corner,kind,cell,swapped,delta\n", .{});
+    var cache: nn.Cache = .{};
+    var g: u32 = 0;
+    while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            if (move % every == 0 and maxTileOf(state.board) >= 512) probeCorner(g, move, &state, vfn, &cache);
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+        std.debug.print("# game {d} over: score={d} moves={d}\n", .{ g, state.score, move });
+    }
+}
+
+const CellKind = enum { c, e, i };
+
+fn cellKind(cell: usize) CellKind {
+    const r = cell / core.BoardSize;
+    const c = cell % core.BoardSize;
+    const edge_r = r == 0 or r == core.BoardSize - 1;
+    const edge_c = c == 0 or c == core.BoardSize - 1;
+    if (edge_r and edge_c) return .c;
+    if (edge_r or edge_c) return .e;
+    return .i;
+}
+
+/// #379: across boards the net looks like it prices the corner (+11k at 8192 with <=4 empties), but
+/// boards that hold the corner differ in everything else. This pays the counterfactual instead: take
+/// the unique largest tile and swap it with every other cell, so each destination is scored on the
+/// same board with the same tile multiset. Only the largest tile's position changes.
+fn probeCorner(g: u32, move: u32, state: *const GameState, vfn: nn.Value, cache: *nn.Cache) void {
+    const board = state.board;
+    const mx = maxTileOf(board);
+    var src: usize = core.BoardCellCount;
+    var count: u32 = 0;
+    for (0..core.BoardSize) |r| {
+        for (0..core.BoardSize) |c| {
+            if (board[r][c] == mx) {
+                src = r * core.BoardSize + c;
+                count += 1;
+            }
+        }
+    }
+    // a duplicated largest tile has no unique "the corner tile", so the swap would be ambiguous
+    if (count != 1) return;
+    const src_corner = cellKind(src) == .c;
+    const v0 = nn.valueAt(vfn, board, cache);
+    for (0..core.BoardCellCount) |dest| {
+        if (dest == src) continue;
+        var probe = board;
+        const sr = src / core.BoardSize;
+        const sc = src % core.BoardSize;
+        const dr = dest / core.BoardSize;
+        const dc = dest % core.BoardSize;
+        probe[sr][sc] = board[dr][dc];
+        probe[dr][dc] = board[sr][sc];
+        const v = nn.valueAt(vfn, probe, cache);
+        std.debug.print("{d},{d},{d},{d},{d},{d},{s},{d},{d},{d:.4}\n", .{
+            g,                        move, state.score,   emptiesOf(board), mx, @intFromBool(src_corner),
+            @tagName(cellKind(dest)), dest, board[dr][dc], v - v0,
+        });
+    }
+}
+
+/// The headroom gate for a learned tail rerank: from a sampled tight position, force each legal
+/// direction and finish the game with the shipped policy on the SAME spawn tape, `streams` times.
+/// Per direction the mean over streams is the expected score of that move, so the best direction is
+/// known by measurement rather than by another net. Printing the policy's own pick next to it answers
+/// the question a rerank would have to beat: how often is the policy already right, and how much does
+/// it give up when it is wrong? If the pick is right most of the time on the positions where the
+/// spread is wide, no rerank of these four numbers can buy anything (#158).
+fn skillMode(gpa: std.mem.Allocator, init: std.process.Init, args: []const []const u8) !void {
+    const games: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 2;
+    const first_seed: u64 = if (args.len > 3) try std.fmt.parseInt(u64, args[3], 10) else 9000;
+    const path = if (args.len > 4) args[4] else "ai/solver/nn_weights.bin";
+    const every: u32 = if (args.len > 5) try std.fmt.parseInt(u32, args[5], 10) else 100;
+    const streams: u32 = if (args.len > 6) try std.fmt.parseInt(u32, args[6], 10) else 8;
+    const max_empties: u32 = if (args.len > 7) try std.fmt.parseInt(u32, args[7], 10) else 4;
+    const limit: u32 = if (args.len > 8) try std.fmt.parseInt(u32, args[8], 10) else 1_000_000;
+    const min_max: core.Tile = if (args.len > 9) try std.fmt.parseInt(core.Tile, args[9], 10) else 1024;
+    // A tail that runs from move 600 to game over is ~5,000 moves, i.e. 20x the cost of one that starts
+    // at 8192. The question is the endgame, so the sampling floor is a parameter, not a default.
+    const min_move: u32 = if (args.len > 10) try std.fmt.parseInt(u32, args[10], 10) else 0;
+    // The reference the four moves are finished with. The policy's own pick stays `phase_h4`; the tail
+    // can be cheaper, because the question is the ordering of the first moves, not the final number.
+    const tail_mode = if (args.len > 11) try modeOf(args[11]) else nn.Mode.phase_h4;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20));
+    const net = try nn.parse(bytes);
+    const vfn: nn.Value = .{ .single = &net };
+    std.debug.print("pos,dir,stream,score,legal\n", .{});
+    var pos: u32 = 0;
+    var g: u32 = 0;
+    outer: while (g < games) : (g += 1) {
+        var prng = std.Random.DefaultPrng.init(first_seed + g);
+        const rng = prng.random();
+        var state: GameState = .{};
+        _ = state.spawnRandomTile(rng);
+        _ = state.spawnRandomTile(rng);
+        var move: u32 = 0;
+        while (true) : (move += 1) {
+            const chosen = nn.bestMoveValue(vfn, state, nn.Mode.phase_h4) orelse break;
+            const empties = emptiesOf(state.board);
+            const mx = maxTileOf(state.board);
+            if (pos < limit and move >= min_move and move % every == 0 and empties >= 1 and empties <= max_empties and mx >= min_max) {
+                var rc: nn.ValueCache = .{};
+                const v = nn.scoreRootMoveValue(vfn, state, nn.Mode.phase_h4, chosen, &rc) orelse std.math.nan(f64);
+                std.debug.print("#pick,{d},{d},{s},{d:.4},{d},{d},{d}\n", .{
+                    pos, move, dirName(chosen), v, empties, mx, state.score,
+                });
+                // `streams = 0`: the same positions with the V of every legal direction and no
+                // playouts. Seconds instead of an hour, and it joins the playout CSV on `pos`.
+                if (streams == 0) {
+                    var vc: nn.ValueCache = .{};
+                    for ([_]Direction{ .up, .left, .down, .right }) |dir| {
+                        const dv = nn.scoreRootMoveValue(vfn, state, nn.Mode.phase_h4, dir, &vc) orelse std.math.nan(f64);
+                        std.debug.print("#v,{d},{s},{d:.4}\n", .{ pos, dirName(dir), dv });
+                    }
+                    pos += 1;
+                    if (pos >= limit) break :outer;
+                    // Play the pick anyway: skipping it would hold the board still and shift every
+                    // later sample, so the positions would no longer join the playout CSV.
+                    var vnext = state;
+                    _ = vnext.slideTrusted(chosen);
+                    _ = vnext.spawnRandomTile(rng);
+                    state = vnext;
+                    continue;
+                }
+                var s: u32 = 0;
+                while (s < streams) : (s += 1) {
+                    for ([_]Direction{ .up, .left, .down, .right }) |dir| {
+                        var branch = state;
+                        if (!branch.slideTrusted(dir).changed) {
+                            std.debug.print("{d},{s},{d},0,0\n", .{ pos, dirName(dir), s });
+                            continue;
+                        }
+                        // one tape per (position, stream), shared by all four directions: the
+                        // branches then differ by the forced move, not by the tiles that fall
+                        var tape = std.Random.DefaultPrng.init(0x51ed270b +% (@as(u64, pos) *% 0x9e3779b9) +% (@as(u64, s) *% 0x2545f491));
+                        _ = branch.spawnRandomTile(tape.random());
+                        var tail_moves: u32 = 1;
+                        while (true) : (tail_moves += 1) {
+                            const best = nn.bestMoveValue(vfn, branch, tail_mode) orelse break;
+                            _ = branch.slideTrusted(best);
+                            _ = branch.spawnRandomTile(tape.random());
+                        }
+                        std.debug.print("{d},{s},{d},{d},1,{d}\n", .{ pos, dirName(dir), s, branch.score, tail_moves });
+                    }
+                }
+                pos += 1;
+                if (pos >= limit) break :outer;
+            }
+            var next = state;
+            _ = next.slideTrusted(chosen);
+            _ = next.spawnRandomTile(rng);
+            state = next;
+        }
+        std.debug.print("# game {d} over score={d} moves={d} empties={d}\n", .{ g, state.score, move, emptiesOf(state.board) });
+    }
+    std.debug.print("# positions {d}\n", .{pos});
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const raw = try init.minimal.args.toSlice(gpa);
     var args = try gpa.alloc([]const u8, raw.len);
     for (raw, 0..) |a, i| args[i] = a;
+    // Nothing read the thread knobs here before #379's probes, so six parallel diag runs each ran a
+    // root pool: 24 threads, load 27, and a nondeterministic result across runs. Same knobs as `nn`.
+    if (init.environ_map.get("GAME2048_ROOT_THREADS")) |threads| {
+        nn.root_pool_enabled = !std.mem.eql(u8, threads, "1");
+    }
     if (args.len > 1 and (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help"))) {
         std.debug.print("{s}", .{usage});
         return;
@@ -876,6 +1067,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "spawn4")) return spawn4(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "ntu")) return ntuMode(gpa, init, args);
     if (args.len > 1 and std.mem.eql(u8, args[1], "roll")) return rollMode(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "corner")) return cornerMode(gpa, init, args);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "skill")) return skillMode(gpa, init, args);
 
     const games: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 3;
     const first_seed: u64 = if (args.len > 2) try std.fmt.parseInt(u64, args[2], 10) else 9000;

@@ -81,11 +81,17 @@ const usage =
     \\                       it reached. Weights go to a staged file (its own magic), so eval needs the same file)
     \\              dump    (#159: trains from weights_path like resume and also stores every afterstate
     \\                       with max tile >= 4096 into a bounded buffer, written to dump_path at the end)
+    \\              riskdump (#392: balanced low-space 2048 / 4096 / 8192+ reachable checkpoints)
     \\              ft2     (#159: fine tuning from dump_path, loaded like resume; every self-play step also
     \\                       trains one uniformly drawn deep afterstate, so 50% of the updates stay on the
     \\                       self-play trajectory (shallow positions included) and 50% land on the deep tail)
     \\              restart (#159: fine tuning that starts every self-play game on a uniformly drawn deep
     \\                       afterstate of dump_path plus one fresh spawn; otherwise trains like resume)
+    \\              mix10   (#392: the same reachable dump starts 10% of games; the other 90% retain the
+    \\                       ordinary on-policy opening)
+    \\              mix25   (#392: the same reachable dump starts 25% of games; the other 75% retain the
+    \\                       ordinary on-policy opening so the shared value remains calibrated)
+    \\              riskmix25 (#392: mix25 with balanced low-space 2048 / 4096 / 8192+ checkpoints)
     \\              adam    (#231: `par` only. The batch gradient is stepped by Adam instead of plain SGD, so
     \\                       every parameter moves about adam_lr per step whatever its gradient scale is)
     \\              tailw   (#232: weights every per-move TD sample by how few empty cells its board has, so
@@ -120,7 +126,7 @@ const usage =
     \\  replay_k      afterstates re-trained per game for variant replay|tnet (default 30)
     \\  weights_path  file to load (train_games 0) or write (default ai/solver/nn_weights.bin); use a temp path for variant runs
     \\  train_seed    seed for weight init and self-play games (default 1, omitted = same weights as before #56)
-    \\  dump_path     file for the deep-position buffer (#159); required by dump|ft2|restart, after a "-" par slot
+    \\  dump_path     file for the deep-position buffer (#159); required by dump variants|ft2|restart, after a "-" par slot
     \\  deep_every    (#207) for ft2: one deep update per this many self-play moves (default 1 = the #159
     \\                mix, which diverges; 4..8 copies what the stable offline twin `dist` uses).
     \\                For tch: the teacher search mode, `deep3` (default) or `h4` (3-ply + 4-ply in the endgame)
@@ -233,8 +239,12 @@ const Variant = enum {
     resumep2,
     mstd,
     dump,
+    riskdump,
     ft2,
     restart,
+    mix10,
+    mix25,
+    riskmix25,
     adam,
     tailw,
     clamp,
@@ -344,8 +354,12 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .resumep2, .build = &buildP2, .load_weights = true },
     .{ .variant = .mstd, .build = &buildPlain },
     .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump },
+    .{ .variant = .riskdump, .build = &buildRiskDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .restart, .build = &buildRestart, .load_weights = true, .dump = true, .max_args = .dump },
+    .{ .variant = .mix10, .build = &buildMix10, .load_weights = true, .dump = true, .max_args = .dump },
+    .{ .variant = .mix25, .build = &buildMix25, .load_weights = true, .dump = true, .max_args = .dump },
+    .{ .variant = .riskmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .adam, .build = &buildAdam, .rows = false, .max_args = .value },
     .{ .variant = .tailw, .build = &buildTailw, .rows = false, .max_args = .value },
     .{ .variant = .clamp, .build = &buildClamp, .rows = false, .max_args = .value },
@@ -539,6 +553,10 @@ fn buildDump(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .dump_record = true, .dump = ctx.dump, .selfplay = .greedy1 };
 }
 
+fn buildRiskDump(ctx: *const BuildCtx) anyerror!nn.Options {
+    return .{ .dump_record = true, .risk_dump_record = true, .dump = ctx.dump, .selfplay = .greedy1 };
+}
+
 /// `dumpp2`: the same buffer from 2-ply self-play boards, the distribution the 2-ply eval
 /// actually visits, which is what the teacher regression is supposed to fix.
 fn buildDumpP2(ctx: *const BuildCtx) anyerror!nn.Options {
@@ -553,6 +571,18 @@ fn buildFt2(ctx: *const BuildCtx) anyerror!nn.Options {
 /// `restart`: every self-play game starts on a deep afterstate of `dump` plus one spawn.
 fn buildRestart(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .restart = true, .dump = ctx.dump };
+}
+
+fn buildMix10(ctx: *const BuildCtx) anyerror!nn.Options {
+    return .{ .restart_percent = 10, .dump = ctx.dump };
+}
+
+fn buildMix25(ctx: *const BuildCtx) anyerror!nn.Options {
+    return .{ .restart_percent = 25, .dump = ctx.dump };
+}
+
+fn buildRiskMix25(ctx: *const BuildCtx) anyerror!nn.Options {
+    return .{ .restart_percent = 25, .risk_restart = true, .dump = ctx.dump };
 }
 
 /// `dist`: the per-move TD plus one teacher regression per `distill_every` steps at
@@ -1182,9 +1212,9 @@ pub fn main(init: std.process.Init) !void {
     const is_oi16 = spec.variant == .oi16;
     // `dump` and `dumpp2` record the same buffer and are refused under `par` alike; their
     // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
-    const is_dump = spec.variant == .dump or spec.variant == .dumpp2;
+    const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump;
     const is_ft2 = spec.variant == .ft2;
-    const is_restart = spec.variant == .restart;
+    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25;
     // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
     // reloads the raw weights plus the `<weights_path>.popart` statistics sidecar.
     const is_popart = spec.variant == .popart or spec.variant == .popartresume;
@@ -1305,7 +1335,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
-    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or opts.restart or opts.distill != null)) {
+    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or opts.restart or opts.restart_percent > 0 or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
@@ -2283,14 +2313,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",   "backward", "replay",       "tnet",     "priority",  "midgame",   "midmix",    "sym",
-        "symlam", "symbatch", "rsym",         "rtgt",     "td1t",      "explore",   "explore20", "open8",
-        "nstep",  "death",    "t2",           "p2",       "tp2",       "d2",        "d3",        "dumpp2",
-        "tch",    "tchadd",   "dist",         "dson",     "oi",        "oi16",      "resume",    "mstd",
-        "dump",   "ft2",      "restart",      "adam",     "tailw",     "clamp",     "shape",     "clip",
-        "pairw",  "pairesn",  "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",
-        "rlam",   "popart",   "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",
-        "open16",
+        "base",      "backward",  "replay",    "tnet",     "priority", "midgame", "midmix",       "sym",
+        "symlam",    "symbatch",  "rsym",      "rtgt",     "td1t",     "explore", "explore20",    "open8",
+        "nstep",     "death",     "t2",        "p2",       "tp2",      "d2",      "d3",           "dumpp2",
+        "tch",       "tchadd",    "dist",      "dson",     "oi",       "oi16",    "resume",       "mstd",
+        "dump",      "riskdump",  "ft2",       "restart",  "mix10",    "mix25",   "riskmix25",    "adam",
+        "tailw",     "clamp",     "shape",     "clip",     "pairw",    "pairesn", "pairleaf",     "pairrow",
+        "leaf",      "pair",      "par",       "lam",      "rlam",     "popart",  "popartresume", "expspawn",
+        "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2305,11 +2335,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "dumpp2", "ft2", "restart", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "dumpp2", "ft2", "restart", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2385,8 +2415,12 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "resumep2", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "mstd", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "dump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
+        .{ .name = "riskdump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "ft2", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "restart", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
+        .{ .name = "mix10", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
+        .{ .name = "mix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
+        .{ .name = "riskmix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "adam", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "tailw", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clamp", .no_rows = 14, .no_rows_par = 14, .rows = null },
@@ -2538,8 +2572,12 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "resumep2", .opts = .{ .selfplay = .deep2 } },
         .{ .name = "mstd", .opts = .{} },
         .{ .name = "dump", .opts = .{ .dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
+        .{ .name = "riskdump", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "ft2", .opts = .{ .deep_mix = true, .dump = &fixture.dump, .deep_every = 1 } },
         .{ .name = "restart", .opts = .{ .restart = true, .dump = &fixture.dump } },
+        .{ .name = "mix10", .opts = .{ .restart_percent = 10, .dump = &fixture.dump } },
+        .{ .name = "mix25", .opts = .{ .restart_percent = 25, .dump = &fixture.dump } },
+        .{ .name = "riskmix25", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "adam", .opts = .{ .adam = &fixture.adam, .adam_lr = 0.01 } },
         .{ .name = "tailw", .opts = .{ .tail_alpha = 1 } },
         .{ .name = "clamp", .opts = .{ .clamp = 200 } },
