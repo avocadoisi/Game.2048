@@ -57,7 +57,10 @@ for (const b of picked) {
     x.solve(ALGO, 0);
     times.push(Number(process.hrtime.bigint() - t0) / 1e6);
   }
-  perBoard.push({ move: b.move, empties: b.empties, ms: median(times) });
+  // The median is the primary: it is what earlier runs of this campaign recorded. The min is
+  // noise-robust (the box is shared, and a loaded neighbour inflates every sample), so it is
+  // emitted next to it and is the number to trust when the two disagree a lot.
+  perBoard.push({ move: b.move, empties: b.empties, ms: median(times), min: Math.min(...times) });
 }
 
 const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
@@ -68,5 +71,6 @@ const mid = perBoard.filter((p) => p.empties > 2 && p.empties <= 6).map((p) => p
 for (const p of perBoard) process.stdout.write(`  move ${String(p.move).padStart(4)} empties ${String(p.empties).padStart(2)}  ${p.ms.toFixed(1)} ms\n`);
 process.stdout.write(`  boards ${perBoard.length}, repeats ${REPEATS}, midgame=${mean(mid).toFixed(1)} ms (${mid.length}), <=2 empties=${mean(tight).toFixed(1)} ms (${tight.length})\n`);
 process.stdout.write(`METRIC wasm_ms_per_move=${mean(all).toFixed(1)}\n`);
+process.stdout.write(`METRIC wasm_min_ms=${mean(perBoard.map((p) => p.min)).toFixed(1)}\n`);
 process.stdout.write(`METRIC wasm_midgame_ms=${mean(mid).toFixed(1)}\n`);
 process.stdout.write(`METRIC wasm_tight_ms=${mean(tight).toFixed(1)}\n`);

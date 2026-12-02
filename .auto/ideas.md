@@ -1,4 +1,23 @@
-# Ideas backlog (score campaign, pruned 2026-12-02)
+# Ideas backlog
+
+**Live campaign (2026-12-02 14:00+): the browser's per-move wall clock** — metric `wasm_ms_per_move`
+(lower), measured by `.auto/measure.sh`. Target: the ~100 ms autoplay budget. Status: **met with room**
+(431.6 -> 12.0 ms/move on the fixed board list under node; 33.5 ms/move for a whole game in Chromium,
+score identical at 142,928). Details and the reproduction recipe: docs/solver-history.md
+"同梱 wasm の nn3e を 431.6 → 33.5 ms/手にした".
+- The four wins, in order of size: f64 leaves in the wasm build instead of f32 (4.8x),
+  native-sized value/node caches (5.4x), simd128 + bulk_memory target features (5%).
+- The cache frontier is measured, do not re-walk it blindly: 1<<17/1<<15 = 14.0 ms, 1<<16/1<<14 = 12.0,
+  1<<15/1<<13 = 18.2. Bigger tables lose because the node table is cleared every move (786 KB at
+  1<<14) and stops fitting L2. A lazy epoch instead of `clear()` is worth ~0.7% — not worth the code.
+- Noise protocol: the metric is load-sensitive (unlike the score). Same code, same box, measured
+  12.0 quiet and 13.7 with a `zig build` running alongside. Check `uptime` first; treat <2 ms as noise;
+  `METRIC wasm_min_ms` (min per board) is the load-robust twin.
+- Left, if someone wants the last 20%: the <=2-empty band is 21 ms of the 12 ms mean (4-ply), and moving
+  it means changing the move (blocked by the 64-board golden and by #135's phase_h4w -1,286). A cheaper
+  leaf eval (int8 dots with simd128) is the only untouched axis, and it changes the net's values too.
+
+## Previous campaign (score), closed 2026-12-02: 161.4k shipped, no lever left
 
 Campaign objective: raise the *average score* of the shipped policy. Shipped = `nn3e` = `nn.Mode.phase_h4`
 (solver.zig:233), eval row 8. Reference rows: 15 = deep3 (157,198.6 on blocks 5000..5220), 8 = h4
