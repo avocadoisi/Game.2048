@@ -334,10 +334,34 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         cache.feat = features(board);
         for (cache.feat, 0..) |f, k| {
             if (f == 0) continue;
-            for (0..h1_size) |i| cache.z1[i] += net.wf[k][i] * f;
+            if (comptime width.simd) {
+                const V = @Vector(4, f64);
+                const scale: V = @splat(f);
+                var i: usize = 0;
+                while (i + 4 <= h1_size) : (i += 4) {
+                    const z: V = cache.z1[i..][0..4].*;
+                    const weight: V = net.wf[k][i..][0..4].*;
+                    cache.z1[i..][0..4].* = z + weight * scale;
+                }
+            } else {
+                for (0..h1_size) |i| cache.z1[i] += net.wf[k][i] * f;
+            }
         }
     }
-    for (0..h1_size) |i| cache.a1[i] = act(cache.z1[i]);
+    if (comptime width.simd) {
+        const V = @Vector(4, f64);
+        var i: usize = 0;
+        while (i + 4 <= h1_size) : (i += 4) {
+            const z: V = cache.z1[i..][0..4].*;
+            const a: V = if (comptime leaky == 0)
+                @max(z, @as(V, @splat(0)))
+            else
+                @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
+            cache.a1[i..][0..4].* = a;
+        }
+    } else {
+        for (0..h1_size) |i| cache.a1[i] = act(cache.z1[i]);
+    }
 
     var out = net.b3;
     for (0..h2_size) |j| {
