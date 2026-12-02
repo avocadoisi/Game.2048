@@ -995,6 +995,24 @@ fn skillMode(gpa: std.mem.Allocator, init: std.process.Init, args: []const []con
                 std.debug.print("#pick,{d},{d},{s},{d:.4},{d},{d},{d}\n", .{
                     pos, move, dirName(chosen), v, empties, mx, state.score,
                 });
+                // `streams = 0`: the same positions with the V of every legal direction and no
+                // playouts. Seconds instead of an hour, and it joins the playout CSV on `pos`.
+                if (streams == 0) {
+                    var vc: nn.ValueCache = .{};
+                    for ([_]Direction{ .up, .left, .down, .right }) |dir| {
+                        const dv = nn.scoreRootMoveValue(vfn, state, nn.Mode.phase_h4, dir, &vc) orelse std.math.nan(f64);
+                        std.debug.print("#v,{d},{s},{d:.4}\n", .{ pos, dirName(dir), dv });
+                    }
+                    pos += 1;
+                    if (pos >= limit) break :outer;
+                    // Play the pick anyway: skipping it would hold the board still and shift every
+                    // later sample, so the positions would no longer join the playout CSV.
+                    var vnext = state;
+                    _ = vnext.slideTrusted(chosen);
+                    _ = vnext.spawnRandomTile(rng);
+                    state = vnext;
+                    continue;
+                }
                 var s: u32 = 0;
                 while (s < streams) : (s += 1) {
                     for ([_]Direction{ .up, .left, .down, .right }) |dir| {

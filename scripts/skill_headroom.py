@@ -13,36 +13,48 @@ Two numbers matter:
           compare to the policy's own direction there. Unbiased, and it is the ceiling for any
           rerank that could name the winning direction perfectly.
 
-Usage: `scripts/skill_headroom.py [worker.csv ...]` (default: every `<tmp>/skill/w*.csv`).
+Usage: `scripts/skill_headroom.py /tmp/skill/w*.csv`. The probe writes one CSV per worker; a
+`streams = 0` second pass (`v0.csv ...`, seconds instead of an hour) adds `#v` lines with the search
+value of every direction, which this script joins by worker index and `pos`.
 """
 
 import sys
-import tempfile
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 
 DIRS = ["U", "L", "D", "R"]
+V_PREFIX = "#v,"
 HALF_TOURS = 2  # `pick == best` needs both halves; fewer tapes cannot be split
 MIN_DIRS = 2  # a position with one legal direction has nothing to choose
+MIN_RANKED = 3  # a rank correlation over two directions is always +-1
 MIN_SELECTED = 3  # a bucket of two positions is not a mean
 SPREAD_MARKS = (1, 2, 4)  # spread / sample-se ratios worth a separate line
 WORST = 8
 ROW_COLUMNS = 5  # pos,dir,stream,score,legal (tail_moves rides after them)
-DEFAULT_DIR = Path(tempfile.gettempdir(), "skill")
+
+
+def worker_key(path: Path) -> str:
+    """`w3.csv` and `v3.csv` are the same game (seed 9000 + 3), so they join on the digit."""
+    return "".join(c for c in path.stem if c.isdigit()) or path.stem
 
 
 def load(paths: list[Path]) -> dict:
     picks = {}
-    rows = defaultdict(dict)  # (path, pos) -> dir -> {stream: score}
+    rows = defaultdict(dict)  # (worker, pos) -> dir -> {stream: score}
+    values = defaultdict(dict)  # (worker, pos) -> dir -> search value
     for path in paths:
+        worker = worker_key(path)
         for line in path.read_text().splitlines():
             if not line:
                 continue
-            if line.startswith("#pick,"):
+            if line.startswith(V_PREFIX):
+                _, pos, d, v = line.split(",")
+                values[worker, int(pos)][d] = float(v)
+            elif line.startswith("#pick,"):
                 _, pos, move, d, v, empties, mx, score = line.split(",")
-                picks[path, int(pos)] = {
+                picks[worker, int(pos)] = {
                     "dir": d,
                     "v": float(v),
                     "move": int(move),
@@ -56,7 +68,7 @@ def load(paths: list[Path]) -> dict:
                 pos, d, stream, score, legal = line.split(",")[:ROW_COLUMNS]
                 if legal != "1":
                     continue
-                rows[path, int(pos)].setdefault(d, {})[int(stream)] = int(score)
+                rows[worker, int(pos)].setdefault(d, {})[int(stream)] = int(score)
     out = {}
     for key, pick in picks.items():
         per = rows.get(key, {})
@@ -65,8 +77,19 @@ def load(paths: list[Path]) -> dict:
             continue
         streams = sorted(set().union(*(per[d] for d in legal)))
         mat = np.array([[per[d].get(s, np.nan) for s in streams] for d in legal], float)
-        out[key] = {"pick": pick, "dirs": legal, "mat": mat}
+        out[key] = {"pick": pick, "dirs": legal, "mat": mat, "v": values.get(key, {})}
     return out
+
+
+def ranks(x: np.ndarray) -> np.ndarray:
+    """Ordinal ranks: ties get distinct ranks, which is fine here (the scores are floats)."""
+    return np.argsort(np.argsort(x)).astype(float)
+
+
+def spearman(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < MIN_RANKED or np.all(a == a[0]) or np.all(b == b[0]):
+        return np.nan
+    return float(np.corrcoef(ranks(a), ranks(b))[0, 1])
 
 
 def analyse(data: dict) -> list[dict]:
@@ -84,6 +107,8 @@ def analyse(data: dict) -> list[dict]:
         mean_b = np.nanmean(mat[:, n // 2 :], axis=1)
         bi = int(np.nanargmax(mean_a))
         means = np.nanmean(mat, axis=1)
+        vd = [r["v"][d] for d in legal if d in r["v"]]
+        va = np.array(vd, float) if len(vd) == len(legal) else None
         recs.append(
             {
                 "pos": pos,
@@ -100,6 +125,11 @@ def analyse(data: dict) -> list[dict]:
                 "correct": int(legal[bi] == pick),
                 "se": float(np.nanstd(mat) / np.sqrt(n)),
                 "regret": float(np.nanmax(means) - means[pi]),
+                "v_rho": np.nan if va is None else spearman(va, means),
+                "v_spread": np.nan if va is None else float(np.max(va) - np.min(va)),
+                # V is the expected *remaining* score (1 unit = 1,000 points), so compare it with
+                # the measured remaining score, not with the final one.
+                "v_bias": np.nan if va is None else float(va[pi] * 1000 - (means[pi] - r["pick"]["score"])),
             }
         )
     return recs
@@ -120,7 +150,10 @@ def bucket(recs: list[dict], mask: np.ndarray, label: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    paths = [Path(a) for a in argv] or sorted(DEFAULT_DIR.glob("w*.csv"))
+    paths = [Path(a) for a in argv]
+    if not paths:
+        print("usage: skill_headroom.py <worker.csv> ...  (e.g. /tmp/skill/w*.csv)")
+        return 2
     recs = analyse(load(paths))
     if not recs:
         print("no complete positions yet")
@@ -138,6 +171,20 @@ def main(argv: list[str]) -> int:
     se_oracle = oracle.std() / np.sqrt(len(oracle))
     print(f"split-half oracle gain   {oracle.mean():7.0f}  (median {np.median(oracle):.0f}, se {se_oracle:.0f})")
     print(f"per-position sample se   {se.mean():7.0f}")
+    rho = np.array([r["v_rho"] for r in recs], float)
+    ranked = rho[~np.isnan(rho)]
+    if ranked.size:
+        pos_share = (ranked > 0).mean()
+        print(f"V rank vs measured  rho  {ranked.mean():+.3f}  (n={ranked.size}, positive {pos_share:.2f})")
+    vsp = np.array([r["v_spread"] for r in recs], float)
+    bias = np.array([r["v_bias"] for r in recs], float)
+    if not np.all(np.isnan(vsp)):
+        print(f"V spread within a move  {np.nanmean(vsp) * 1000:7.0f}  points")
+        print(f"V - measured remaining   {np.nanmean(bias):+7.0f}  points (the pick's calibration)")
+        ok = ~np.isnan(vsp)
+        if ok.sum() >= MIN_SELECTED:
+            r = np.corrcoef(vsp[ok], spread[ok])[0, 1]
+            print(f"corr(V spread, measured spread) {r:+.3f}  (n={ok.sum()})")
     # Only positions whose spread clears the tape noise are decidable at all.
     for thr in SPREAD_MARKS:
         bucket(recs, spread > thr * se, f"spread > {thr}*se")
