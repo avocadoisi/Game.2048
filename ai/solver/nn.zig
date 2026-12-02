@@ -4266,14 +4266,35 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     const start = net.*;
     const start_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(&start));
     const out_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
-    for (out_w) |*w| w.* = 0;
-    for (units[0..games]) |*u| {
-        const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
-        for (out_w, after, start_w) |*o, v, s| o.* += v - s;
+    if (comptime width.simd) {
+        const V = @Vector(4, f64);
+        var i: usize = 0;
+        while (i + 4 <= out_w.len) : (i += 4) out_w[i..][0..4].* = @as(V, @splat(0));
+        while (i < out_w.len) : (i += 1) out_w[i] = 0;
+        for (units[0..games]) |*u| {
+            const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
+            i = 0;
+            while (i + 4 <= out_w.len) : (i += 4) {
+                const sum: V = out_w[i..][0..4].*;
+                const next: V = after[i..][0..4].*;
+                const base: V = start_w[i..][0..4].*;
+                out_w[i..][0..4].* = sum + (next - base);
+            }
+            while (i < out_w.len) : (i += 1) out_w[i] += after[i] - start_w[i];
+        }
+        const n: f64 = @floatFromInt(games);
+        const scale = opts.batch_scale / n;
+        for (out_w, start_w) |*o, s| o.* = s + o.* * scale;
+    } else {
+        for (out_w) |*w| w.* = 0;
+        for (units[0..games]) |*u| {
+            const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
+            for (out_w, after, start_w) |*o, v, s| o.* += v - s;
+        }
+        const n: f64 = @floatFromInt(games);
+        const scale = opts.batch_scale / n;
+        for (out_w, start_w) |*o, s| o.* = s + o.* * scale;
     }
-    const n: f64 = @floatFromInt(games);
-    const scale = opts.batch_scale / n;
-    for (out_w, start_w) |*o, s| o.* = s + o.* * scale;
     if (opts.adam) |state| {
         // The merge above is `-lr * (summed batch gradient)`, so dividing by `lr` gives Adam the gradient;
         // `start` is the net the games played with, and the optimizer step is applied to it.
