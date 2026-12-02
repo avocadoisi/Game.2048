@@ -3203,7 +3203,7 @@ pub const Dump = struct {
     /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
     risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
-    draws: u64 = 0,
+    draws: std.atomic.Value(u64) = .init(0),
 
     /// Record `board` when its max tile reached `dump_min_tile`; shallower boards are ignored.
     pub fn offer(self: *Dump, board: Board) void {
@@ -3241,7 +3241,7 @@ pub const Dump = struct {
     /// Uniform on purpose: lost with |TD error| and midgame resampling of existing data.
     pub fn draw(self: *Dump, rng: std.Random) Board {
         std.debug.assert(self.len > 0);
-        self.draws += 1;
+        _ = self.draws.fetchAdd(1, .monotonic);
         return self.boardAt(rng.uintLessThan(usize, self.len));
     }
 
@@ -3261,7 +3261,7 @@ pub const Dump = struct {
             const board = self.boardAt(i);
             if (riskBucket(board) != bucket) continue;
             if (rank == 0) {
-                self.draws += 1;
+                _ = self.draws.fetchAdd(1, .monotonic);
                 return board;
             }
             rank -= 1;
@@ -3287,6 +3287,7 @@ pub const Dump = struct {
         self.len = 0;
         self.dropped = 0;
         self.risk_counts = .{ 0, 0, 0 };
+        self.draws.store(0, .monotonic);
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(dump_magic.len), dump_magic)) return error.BadDumpMagic;
@@ -7012,7 +7013,7 @@ test "ft2 mixes one deep draw per self-play step and is deterministic" {
     _ = try trainGameOpts(&plain_net, rng_plain.random(), 0.001, null, .{});
 
     // one deep draw per self-play step, and no draw at all without the dump: 50% self-play / 50% deep
-    try std.testing.expectEqual(@as(u64, game.moves) * 2, dump.draws);
+    try std.testing.expectEqual(@as(u64, game.moves) * 2, dump.draws.load(.monotonic));
     // same seed -> same games and byte-identical weights
     try std.testing.expectEqual(game.moves, again.moves);
     try std.testing.expectEqual(game.score, again.score);
@@ -7033,7 +7034,7 @@ test "restart starts on a stored deep board with one fresh spawn, deterministica
     const b = restartState(rng_b.random(), &dump, false);
     try std.testing.expectEqual(@as(u32, 0), a.score); // the dump has no score, only deltas matter
     try std.testing.expectEqual(a.board, b.board); // same seed -> same spawn
-    try std.testing.expectEqual(@as(u64, 2), dump.draws);
+    try std.testing.expectEqual(@as(u64, 2), dump.draws.load(.monotonic));
     // exactly one spawn on top of the stored board
     try std.testing.expectEqual(dump_min_tile, core.maxTile(a.board));
     var tiles: usize = 0;
