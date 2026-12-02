@@ -48,6 +48,26 @@ games finish at 132k-177k, so the net's absolute scale is ~2.2x small (reward_sc
 nn.zig:33). TD(0) forces V(s)=E[r+V(s')], so this is value lag behind a moving behavior policy, and it
 costs nothing in search: the reward terms are 10-100 points against 1-4k V differences.
 
+## Wasm latency campaign — two dead ends found after the 12.0 ms result
+**NodeCache epoch instead of a memset: no gain (do not retry).** `clear()` memsets 786 KB per move at
+1<<14, so I replaced it with a per-slot `stamp: [capacity]u8` + `epoch: u8` and an increment in `clear`
+(identical results: the 64-board goldens still pass). A/B on the same box, alternating builds:
+epoch 14.4 / 13.9 ms, base 14.0 / 14.3 ms. The stamp lookup costs as much as the memset saved — the
+table is written once per move and the memset runs on memory that is about to be paged in anyway.
+**f32 leaves in the wasm were already the tuned path.** The 4.8x f32 penalty is NOT an untuned
+accumulator: `forwardLeafF32` is `layer1LeafF32` + `layer2LeafF32` (four independent accumulators,
+batched second layer), the same shape as the f64 leaf. So `-Dnn-f32` staying slow in V8 is a codegen or
+denormal-handling property of wasm f32, not a fixable loop. Do not spend another build on it.
+
+Remaining levers all need a redesign, in order of expected value:
+1. **Batched leaves** — the search never evaluates two boards at once; packing two leaves into the four
+   f64 lanes (two boards x two columns) is the classic NNUE batch and is the only path to ~2x on the
+   leaf, which is most of the remaining time. Multi-hour change to the leaf/cache layout.
+2. **int8 weights with the simd128 dot** — 4x narrower than f64, but every value moves, so it needs the
+   full 240-game score gate and a re-tune, not a speed-only experiment.
+3. The <=2-empty band (23 ms/move, the most expensive band) can only be cut by changing moves, and
+   #135's `phase_h4w` (-1,286) says the cheap variants lose strength.
+
 ## Closed by measurement — do not retry without a changed assumption
 - Depth: h4 is the peak. h5z -1,167 vs h4, h5n +693 (9 blk) at 2.5x cost, h5 (5-ply <=2) only won on the
   contaminated block, h4w -1,286, h4b +575.7 (t=0.25, 1.80x), h4f -3,361, h3 -2,907, h2/h1, cut
