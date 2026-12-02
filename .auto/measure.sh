@@ -2,10 +2,14 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 dump=/tmp/game2048-risk-v1.dmp; control=/tmp/game2048-riskmix40-serial-3500c.bin; candidate=/tmp/game2048-riskmix40-par5b-3500.bin
-[[ -f "$dump" ]]; cp ai/solver/nn_weights.bin "$control"; cp ai/solver/nn_weights.bin "$candidate"
-cl=/tmp/game2048-riskmix40-serial-3500c.log; xl=/tmp/game2048-riskmix40-par5b-3500.log
-zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 "$control" 1 - "$dump" 40 2>&1 | tee "$cl"
-GAME2048_BATCH_SIZE=5 zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 "$candidate" 1 par "$dump" 2.23606797749979 40 2>&1 | tee "$xl"
-x=$(grep 'trained 3500 games,' "$xl"|tail -1); c=$(grep 'trained 3500 games,' "$cl"|tail -1)
-xm=$(printf '%s\n' "$x"|sed -E 's/.*trained 3500 games, ([0-9]+) moves.*/\1/'); xs=$(printf '%s\n' "$x"|sed -E 's/.* in ([0-9.]+) s .*/\1/'); cm=$(printf '%s\n' "$c"|sed -E 's/.*trained 3500 games, ([0-9]+) moves.*/\1/'); cs=$(printf '%s\n' "$c"|sed -E 's/.* in ([0-9.]+) s .*/\1/')
-printf 'METRIC training_seconds=%s\nMETRIC training_moves=%s\nMETRIC control_training_seconds=%s\nMETRIC control_training_moves=%s\n' "$xs" "$xm" "$cs" "$cm"
+[[ -f "$control" && -f "$candidate" && -f "$dump" ]]
+zig build nn -Doptimize=ReleaseFast -- 0 10 11800 0 4 riskmix 30 "$control" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-control-verify5.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 11800 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-verify5.log
+python3 - /tmp/game2048-control-verify5.log /tmp/game2048-candidate-verify5.log <<'PY'
+import re,sys
+def v(p):
+ m=re.search(r"nn 2-ply \(deep\): avg score=([0-9.]+).*?reach4096=(\d+)/40 reach8192=(\d+)/40",open(p).read(),re.S); return tuple(map(float,m.groups())) if m else (_ for _ in ()).throw(SystemExit(f"missing row in {p}"))
+cs,c4,c8=v(sys.argv[1]); xs,x4,x8=v(sys.argv[2]); r=xs/cs
+print(f"METRIC verification_score_ratio={r:.6f}"); print(f"METRIC control_score={cs:.1f}"); print(f"METRIC candidate_score={xs:.1f}"); print(f"METRIC candidate_reach4096={x4:.0f}"); print(f"METRIC candidate_reach8192={x8:.0f}")
+if r<.97 or x4<c4-2 or x8<c8-2: raise SystemExit("independent five-batch quality gate failed")
+PY
