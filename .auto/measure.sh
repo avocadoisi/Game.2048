@@ -4,15 +4,15 @@ set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 dump=/tmp/game2048-risk-v1.dmp
-candidate=/tmp/game2048-riskmix40-4k.bin
+candidate=/tmp/game2048-riskmix40-3k.bin
 [[ -f "$dump" ]]
 [[ -f /tmp/game2048-riskmix25.bin ]]
 cp ai/solver/nn_weights.bin "$candidate"
-log=/tmp/game2048-riskmix40-4k.log
-zig build nn -Doptimize=ReleaseFast -- 4000 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
-line=$(grep 'trained 4000 games,' "$log" | tail -1)
+log=/tmp/game2048-riskmix40-3k.log
+zig build nn -Doptimize=ReleaseFast -- 3000 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
+line=$(grep 'trained 3000 games,' "$log" | tail -1)
 control_line=$(grep 'trained 5000 games,' /tmp/game2048-riskmix25-full.log | tail -1)
-moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 4000 games, ([0-9]+) moves.*/\1/')
+moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 3000 games, ([0-9]+) moves.*/\1/')
 seconds=$(printf '%s\n' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
 control_moves=$(printf '%s\n' "$control_line" | sed -E 's/.*trained 5000 games, ([0-9]+) moves.*/\1/')
 control_seconds=$(printf '%s\n' "$control_line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
