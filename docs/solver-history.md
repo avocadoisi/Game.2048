@@ -3968,35 +3968,43 @@ batch scale `sqrt(8)` が 169,627 moves / 3.3 s→216,177 / 1.3 s、screen score
 score 154,427.2→137,750.0（ratio 0.892006）で失敗した。短い screen の速さだけで full-model
 quality を推定しない。
 
-batch size 4 / scale 2 は 2 holdout で合格したが、batch size 5 / scale `sqrt(5)` がさらに速かった。
-5-batch の 100-game screen は 3.3→1.3 s、score 130,576.0→134,947.8、reach8192 15/20→18/20。
-3,500-game full は serial 6,491,001 moves / 125.8 s に対し 7,347,584 / 54.3 s（moves +13.20%、wall
-**−56.84%**）。fresh 11700..11739 は score 149,276.6±4,803.5→147,115.5±2,716.5
-（ratio 0.985526）、reach4096 40/40→39/40、reach8192 36/40→36/40。再学習なしの独立
-11800..11839 は 145,997.3±4,694.4→148,863.3±4,081.6（ratio 1.019631）、reach4096
-39/40→40/40、reach8192 36/40→37/40。2 holdout 合計は score 147,637.0→147,989.4（+0.24%）、
-reach4096 79/80→79/80、reach8192 72/80→73/80 で guard を通した。同じ 5-batch を 3,250 games
-へ短縮すると 12200..12239 では score ratio 1.045646、reach8192 36/40→39/40 だったが、再学習なしの
-12300..12339 で ratio 0.947452 に落ちたため選ばない。短縮した model の成功も independent holdout
-まで通す。
+batch size 4 / scale 2 と 5 / scale `sqrt(5)` は 2 holdout で合格し、5 が 3,500 games を
+7,347,584 moves / 54.3 s で走る boundary だった。5-batch を 3,250 games へ短縮すると、最初の
+holdout だけは score ratio 1.045646 でも独立 holdout で 0.947452 に落ちた。
 
-batch size 6 は 100-game screen で速く見えたが、full の 49.2 s に対する score / transition が
-independent holdout に移転しなかった。12000..12039 は ratio 0.981279、reach8192 37/40→35/40
-でぎりぎり通った一方、12100..12139 は ratio 0.969156、reach8192 35/40 vs control 35/40 まで低下し、
-score gate を落ちた。したがって 5-game batch を上限とし、6 / 8 は採用しない。
+次の iteration では batch width ではなく merged update の大きさを調べ、batch size 6 の scale を
+`sqrt(6)` から 2.0 へ下げた。100-game screen は 5 / `sqrt(5)` control より wall 1.3→1.4 s だったが
+score 120,146.6→149,999.6、reach8192 13/20→19/20 で通過したため full へ進んだ。3,500 games は
+5-batch control 7,347,584 moves / 54.0 s に対し 7,540,075 / 50.7 s（moves +2.62%、wall **−6.1%**）。
+12500..12539 は score ratio 1.035753、reach4096 40/40→40/40、reach8192 36/40→37/40。再学習なしの
+12600..12639 は ratio 0.980861、reach4096 39/40→40/40、reach8192 34/40→36/40。2 holdout の平均は
+146,313.95→147,485.55（+0.80%）、reach4096 79/80→80/80、reach8192 70/80→73/80 だった。
+
+同じ 6-batch / scale 2 を 3,250 games へ短縮した model は 7,009,245 moves / 49.8 s。3,500-game
+control 7,540,075 / 50.3 s と比べ、moves は **−7.04%**、wall は −1.0% だった。12900..12939 は
+score 149,469.1 vs 149,495.5（ratio 0.999823）、reach4096 40/40、reach8192 36/40 vs 37/40。
+13000..13039 は score 150,591.9 vs 147,516.8（ratio 1.020846）、reach4096 40/40、reach8192
+36/40 vs 34/40。80-game 平均は 148,506.15→150,030.5（+1.03%）、reach4096 80/80、reach8192
+71/80→72/80 で、3,250 が 2 つの独立 holdout を通った。
+
+batch size 7 / scale 2 は 100-game screen 1.4→1.3 s で進んだが、3,500-game full は 49.9→50.1 s
+までわずかに遅く、moves 7,540,075→7,665,630 も増えた。score は 149,523.0→151,937.2 でも
+efficiency 改善がないため採用しない。3,000 games は 6,485,087 / 46.3 s で最初の holdout
+(score 148,982.3 vs 147,723.2、reach8192 37/40 vs 35/40) を通ったが、独立 13200..13239 では
+score 139,489.1 vs 149,417.3（ratio 0.933554）、reach8192 33/40 vs 37/40 と失敗した。
 
 再現:
 
 ```sh
-cp ai/solver/nn_weights.bin /tmp/riskmix40-3500.bin
-GAME2048_BATCH_SIZE=5 zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3500.bin 1 par /tmp/risk.dmp 2.23606797749979 40
+cp ai/solver/nn_weights.bin /tmp/riskmix40-3250.bin
+GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -- 3250 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3250.bin 1 par /tmp/risk.dmp 2 40
 ```
 
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
-balanced checkpoint starts、3,500-game budget、5-game parallel batch で、実学習済み model の
-score / reach を 2 つの独立 holdout で維持しながら、serial recipe の wall を約 57% 削減できた。
-5k / 25% serial の出発点に対しては wall 約 74% 削減、moves 約 32% 削減である。3,375 games 以下、
-6 / 8-game batch、batch scale 4、mix 41% 以上は quality / efficiency guardrail を外すため採用しない。
+balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2 を採用する。
+実学習済み model の score / reach は 2 つの独立 holdout で同等以上だった。5k / 25% serial の
+10,795,169 moves / 208.6 s に対して 7,009,245 / 49.8 s は moves **−35.07%**、wall **−76.13%**。
+3,000-game boundary、batch 7 の wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 
