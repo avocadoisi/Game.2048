@@ -375,8 +375,9 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         }
         cache.z2[j] = z;
         cache.a2[j] = act(z);
-        out += net.w3[j] * cache.a2[j];
+        if (comptime dot_mode == .scalar) out += net.w3[j] * cache.a2[j];
     }
+    if (comptime dot_mode != .scalar) out += dotSimd(&net.w3, &cache.a2);
     cache.out = out;
     return out;
 }
