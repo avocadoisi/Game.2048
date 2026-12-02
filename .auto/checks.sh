@@ -4,10 +4,10 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 zig build test-nn -Dslow-tests=false
 zig build test-nn-main -Dslow-tests=false
 dump=/tmp/game2048-risk-v1.dmp
-control=/tmp/game2048-riskmix40-screen.bin
-candidate=/tmp/game2048-riskmix41-screen.bin
-zig build nn -Doptimize=ReleaseFast -- 0 10 10900 0 2 riskmix 30 "$control" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-control-eval.log
-zig build nn -Doptimize=ReleaseFast -- 0 10 10900 0 2 riskmix 30 "$candidate" 1 - "$dump" 41 2 2>&1 | tee /tmp/game2048-candidate-eval.log
+control=/tmp/game2048-riskmix40-serial-screen.bin
+candidate=/tmp/game2048-riskmix40-par-screen.bin
+zig build nn -Doptimize=ReleaseFast -- 0 10 11000 0 2 riskmix 30 "$control" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-control-eval.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 11000 0 2 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-eval.log
 python3 - /tmp/game2048-control-eval.log /tmp/game2048-candidate-eval.log <<'PY'
 import re
 import sys
@@ -24,7 +24,7 @@ ratio = xs / cs
 print(f"screen_strength_ratio={ratio:.6f} control={cs:.1f} candidate={xs:.1f}")
 print(f"reach4096={x4096:.0f}/20 reach8192={x8192:.0f}/20")
 if ratio < 0.95:
-    raise SystemExit("screen score below 95% of 40% control")
+    raise SystemExit("parallel-screen score below 95% of serial control")
 if x4096 < c4096 - 1 or x8192 < c8192 - 1:
-    raise SystemExit("screen reach regression")
+    raise SystemExit("parallel-screen reach regression")
 PY
