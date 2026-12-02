@@ -3910,6 +3910,49 @@ zig build nn -Doptimize=ReleaseFast -- 0 20 9000 0 1 pairw 30 /tmp/riskmix50.bin
 zig build nn -Doptimize=ReleaseFast -- 0 20 9100 0 1 pairw 30 /tmp/riskmix50.bin 1 - /tmp/control.bin
 ```
 
+## 2026-12-02: 40% prepared starts と 4,000-game budget
+
+mix-rate だけを増やすのではなく、まず 100 games で学習後 model の score を確認し、通った候補だけを
+5,000-game confirmation へ進める screen を追加した。各 run は 40-game の新しい seed range を使い、
+同じ range で score ratio と reach4096 / reach8192 を同時に gate した。40% は 9300..9309 の
+100-game screen で moves 191,881→169,627（−11.6%）、score 144,108.4→147,585.2、reach4096
+10/10、reach8192 9/10 のままだったため full run へ進めた。42% は moves が 169,627→171,901 で
+改善せず、45% は 145,210 まで縮んだが学習後 score が 159,364.8→141,467.6（ratio 0.887697）へ
+落ちたため confirm しなかった。
+
+5,000-game の holdout（9700..9739）は次の通りで、40% は 25% と score / transition を維持したまま
+学習量を減らした。
+
+| policy | learning moves | wall | avg score | 2-ply reach4096 | 2-ply reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5k riskmix25 | 10,795,169 | 208.6 s | 144,344.4 ± 8,041.8 | 40/40 | 35/40 |
+| 5k riskmix40 | 9,641,389 | 186.6 s | 144,580.1 ± 4,102.2 | 40/40 | 36/40 |
+
+40% は fixed-5k 比で moves **−10.68%**、wall **−10.55%**。次に train-game budget を減らし、
+10100..10139 の未使用 holdout で 5k / 25% control と比較した。
+
+| recipe | learning moves | wall | avg score | ratio | 2-ply reach4096 | 2-ply reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5k riskmix25 | 10,795,169 | 208.6 s | 151,110.6 ± 1,574.6 | 1.000000 | 40/40 | 36/40 |
+| 4k riskmix40 | 7,827,216 | 152.0 s | 149,944.1 ± 3,001.1 | 0.992283 | 39/40 | 36/40 |
+
+4k / 40% は moves **−27.49%**、wall **−27.13%** で score 0.99、8192 到達率同数を保った。
+追加の 3k / 40% は 5,799,004 moves / 112.6 s まで縮んだが、別 holdout 10200..10239 で score
+140,498.8 vs 151,227.6（ratio 0.929055）、reach8192 32/40 vs 37/40 のため gate を落ちた。
+quality cliff は 3k と 4k の間にあり、screen / full / budget の 3 段階で 4k / 40% が現時点の最短
+で安全な recipe である。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/riskmix40-4k.bin
+zig build nn -Doptimize=ReleaseFast -- 4000 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-4k.bin 1 - /tmp/risk.dmp 40
+```
+
+**判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
+balanced checkpoint starts と 4,000-game budget で、学習後 model の score / reach を落とさずに
+学習 moves と wall を約 27% 削減できた。3,000 games 以下は score guardrail を外すため採用しない。
+
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 
 #395 の balanced risk starts を維持したまま、1 本の value net の代わりに最大 tile で分離した
