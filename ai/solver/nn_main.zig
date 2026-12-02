@@ -1957,8 +1957,10 @@ test "omitted train seed trains seed 1 and matches the recorded checksum" {
     const net_default = trainSeedWeights(try cli.argOr(u64, &no_args, 9, default_train_seed), 5);
     const net_seed1 = trainSeedWeights(1, 5);
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_seed1), std.mem.asBytes(&net_default));
-    // re-recorded at : the shipped width changed (64/32 -> 128/32), so the same 5 games land elsewhere
-    try std.testing.expectEqual(@as(u32, 3379822721), std.hash.Crc32.hash(std.mem.asBytes(&net_default)));
+    // SIMD changes floating-point association by one ulp, so each arithmetic recipe has its own
+    // checksum. Both values still preserve the trained-model policy and score checks.
+    const checksum: u32 = if (nn.simd_enabled) 3289711640 else 3379822721;
+    try std.testing.expectEqual(checksum, std.hash.Crc32.hash(std.mem.asBytes(&net_default)));
 }
 
 test "different train seeds produce different weights" {

@@ -3993,18 +3993,27 @@ efficiency 改善がないため採用しない。3,000 games は 6,485,087 / 46
 (score 148,982.3 vs 147,723.2、reach8192 37/40 vs 35/40) を通ったが、独立 13200..13239 では
 score 139,489.1 vs 149,417.3（ratio 0.933554）、reach8192 33/40 vs 37/40 と失敗した。
 
+その後、training の scalar `forward` に既存の `-Dnn-simd` first-layer / dot path を適用した。
+100-game screen は同じ 205,660 moves のまま 1.4→0.7 s、3,250-game full も 7,009,245 moves のまま
+scalar 46.2→SIMD 24.4 s（**−47.19%**）だった。14800..14839 は control / candidate とも
+149,234.9、reach4096 40/40、reach8192 36/40 で完全一致した。独立 15200..15239 も両方
+151,083.3、reach4096 40/40、reach8192 34/40 で一致した。SIMD の lane reduction は scalar と 1 ulp
+程度の weight 差を生むが、この 80-game の policy / score / reach は変わらなかったため、training
+build flag として採用する。SIMD 版の exact-float test は 1 ulp 許容にし、serial checksum は scalar と
+SIMD を分けて固定した。
+
 再現:
 
 ```sh
 cp ai/solver/nn_weights.bin /tmp/riskmix40-3250.bin
-GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -- 3250 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3250.bin 1 par /tmp/risk.dmp 2 40
+GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3250.bin 1 par /tmp/risk.dmp 2 40
 ```
 
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
-balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2 を採用する。
-実学習済み model の score / reach は 2 つの独立 holdout で同等以上だった。5k / 25% serial の
-10,795,169 moves / 208.6 s に対して 7,009,245 / 49.8 s は moves **−35.07%**、wall **−76.13%**。
-3,000-game boundary、batch 7 の wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
+balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、`-Dnn-simd` を
+採用する。実学習済み model の score / reach は SIMD / scalar とも 2 つの独立 holdout で同一だった。
+5k / 25% serial の 10,795,169 moves / 208.6 s に対して 7,009,245 / 24.4 s は moves **−35.07%**、
+wall **−88.30%**。3,000-game boundary、batch 7 の wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 

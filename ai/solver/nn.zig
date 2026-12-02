@@ -22,6 +22,7 @@ pub const h2_size: u32 = width.h2;
 /// training / deep-search regression test starts with `if (!slow_tests) return error.SkipZigTest;`
 /// so it runs only in CI (`gate.sh all`). Re-exported by `solver` for the targets that import it.
 pub const slow_tests = width.slow_tests;
+pub const simd_enabled = width.simd;
 /// Hand-engineered global board features: 0 (the default build) keeps the 256 one-hot inputs and the current
 /// weights file; `zig build nn -Dfeat=6` adds the first `feature_count` of `feature_all` as extra input rows
 /// (`Net.wf`), so the net need not learn empty-count/monotonicity from scratch.
@@ -8477,10 +8478,11 @@ test "Staged.forward reads the net of the board's own stage" {
     const dense = boardWithEmpties(1); // stage 0
     const full_before = staged.forward(full);
     const dense_before = staged.forward(dense);
-    // b3 is added straight to the output, so bumping one stage's b3 shifts exactly that stage's values
+    // b3 is added straight to the output, so bumping one stage's b3 shifts only that stage.
+    // SIMD lane reduction can differ from scalar addition by one ulp, so test the contract, not bits.
     staged.nets[0].b3 += 1;
-    try std.testing.expectEqual(full_before, staged.forward(full));
-    try std.testing.expectEqual(dense_before + 1, staged.forward(dense));
+    try std.testing.expectApproxEqAbs(full_before, staged.forward(full), 1e-12);
+    try std.testing.expectApproxEqAbs(dense_before + 1, staged.forward(dense), 1e-12);
 }
 
 test "Staged.train updates only the destination afterstate's stage" {
