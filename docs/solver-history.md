@@ -3965,20 +3965,31 @@ batch scale `sqrt(8)` が 169,627 moves / 3.3 s→216,177 / 1.3 s、screen score
 131,747.8→144,251.0、reach8192 13/20→17/20 だった。しかし 3,500 games では 7,470,728 moves /
 42.7 s まで速くなった一方、fresh holdout 11100..11139 で score 148,003.4→140,629.6
 （ratio 0.950178）、reach8192 36/40→33/40 に落ちた。batch scale 4 の 100-game screen も
-score 154,427.2→137,750.0（ratio 0.892006）で失敗した。parallel support と draw counter の
-thread-safe 化は revert し、短い screen の速さだけで full-model quality を推定しない。
+score 154,427.2→137,750.0（ratio 0.892006）で失敗した。短い screen の速さだけで full-model
+quality を推定しない。
+
+その後、update 間隔を半分にする batch size 4 / batch scale 2 を screen した。100 games は
+3.3→1.6 s、score 151,356.2→147,833.2（ratio 0.9767）、reach8192 18/20→19/20 で通った。
+3,500-game full は serial 6,491,001 moves / 125.8 s に対し 7,165,684 / 61.1 s（moves +10.39%、wall
+**−51.43%**）。fresh 11400..11439 では score 146,894.9±3,532.1→143,177.9±3,378.2
+（ratio 0.974685）、reach4096 40/40→40/40、reach8192 35/40→36/40 だった。再学習なしの独立
+11500..11539 では 140,517.0±6,933.7→142,692.9±9,158.5（ratio 1.015485）、reach4096
+40/40→39/40、reach8192 35/40→36/40。2 holdout 合計では score 143,706.0→142,935.4（−0.54%）、
+reach4096 80/80→79/80、reach8192 70/80→72/80 で guard を通した。riskmix の 8-game rejection
+ではなく、4-game batch としてのみ採用する。
 
 再現:
 
 ```sh
 cp ai/solver/nn_weights.bin /tmp/riskmix40-3500.bin
-zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3500.bin 1 - /tmp/risk.dmp 40
+GAME2048_BATCH_SIZE=4 zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 /tmp/riskmix40-3500.bin 1 par /tmp/risk.dmp 2 40
 ```
 
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
-balanced checkpoint starts と 3,500-game budget で、実学習済み model の score / reach を 2 つの
-独立 holdout で維持しながら、学習 moves と wall を約 40% 削減できた。3,375 games 以下は
-同じ recipe では quality guardrail を外すため採用しない。
+balanced checkpoint starts、3,500-game budget、4-game parallel batch で、実学習済み model の
+score / reach を 2 つの独立 holdout で維持しながら、serial recipe の wall を約 51% 削減できた。
+5k / 25% serial の出発点に対しては wall 約 71% 削減、moves 約 34% 削減である。3,375 games 以下、
+8-game batch、batch scale 4、mix 41% 以上は quality / efficiency guardrail を外すため採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 
