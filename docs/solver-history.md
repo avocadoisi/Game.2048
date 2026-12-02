@@ -4013,6 +4013,12 @@ accepted SIMD 22.2→20.5 s（**−7.66%**）だった。15500..15539 は contro
 （**−22.66%**）だった。15900..15939 は両方 score 145,926.1、reach4096 38/40、reach8192 34/40、
 独立 16000..16039 は score 157,600.5、reach4096 40/40、reach8192 38/40 で完全一致した。
 element-wise operation order が変わらないため SIMD training checksum も維持された。
+続いて first layer の `b1` / `w1` / `wf` uncapped SGD update も dz1 step を先に scalar で計算して
+f64x4 store へ変更した。1,000-game screen は 2,116,245 moves のまま 4.6→4.4 s、3,250 games は
+7,009,245 moves のまま 15.4→14.6 s（**−5.19%**）だった。16400..16439 は両方 score 149,895.7、
+reach4096 40/40、reach8192 37/40、独立 16500..16539 も score 146,279.9、reach4096 40/40、
+reach8192 34/40 で完全一致した。SIMD build では forward / da1 / `w2` / `w1` / feature update を
+vectorize し、step-clipped path は従来 scalar のままにする。
 
 再現:
 
@@ -4025,7 +4031,7 @@ GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 90
 balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、hybrid
 `-Dnn-simd` first-layer accumulator を採用する。実学習済み model の score / reach は SIMD / scalar
 および hybrid の 2 つずつの独立 holdout で同一だった。5k / 25% serial の 10,795,169 moves / 208.6 s
-に対して 7,009,245 / 15.7 s は moves **−35.07%**、wall **−92.47%**。3,000-game boundary、batch 7 の
+に対して 7,009,245 / 14.6 s は moves **−35.07%**、wall **−93.00%**。3,000-game boundary、batch 7 の
 wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
