@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-dump=/tmp/game2048-risk-v1.dmp; control=/tmp/game2048-riskmix40-serial-screen6b.bin; candidate=/tmp/game2048-riskmix40-par6b-screen.bin
-[[ -f "$dump" ]]; cp ai/solver/nn_weights.bin "$control"; cp ai/solver/nn_weights.bin "$candidate"
-cl=/tmp/game2048-riskmix40-serial-screen6b.log; xl=/tmp/game2048-riskmix40-par6b-screen.log
-zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$control" 1 - "$dump" 40 2>&1|tee "$cl"
-GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -- 100 0 9000 0.0003 1 riskmix 30 "$candidate" 1 par "$dump" 2.449489742783178 40 2>&1|tee "$xl"
-x=$(grep 'trained 100 games,' "$xl"|tail -1); c=$(grep 'trained 100 games,' "$cl"|tail -1); xm=$(printf '%s' "$x"|sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/'); xs=$(printf '%s' "$x"|sed -E 's/.* in ([0-9.]+) s .*/\1/'); cm=$(printf '%s' "$c"|sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/'); cs=$(printf '%s' "$c"|sed -E 's/.* in ([0-9.]+) s .*/\1/')
-printf 'METRIC training_seconds=%s\nMETRIC training_moves=%s\nMETRIC control_training_seconds=%s\nMETRIC control_training_moves=%s\n' "$xs" "$xm" "$cs" "$cm"
+d=/tmp/game2048-risk-v1.dmp;c=/tmp/game2048-riskmix40-serial-3500d.bin;x=/tmp/game2048-riskmix40-par6b-3500.bin
+[[ -f "$d" ]];cp ai/solver/nn_weights.bin "$c";cp ai/solver/nn_weights.bin "$x"
+cl=/tmp/game2048-riskmix40-serial-3500d.log;xl=/tmp/game2048-riskmix40-par6b-3500.log
+zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 "$c" 1 - "$d" 40 2>&1|tee "$cl"
+GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -- 3500 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2.449489742783178 40 2>&1|tee "$xl"
+a=$(grep 'trained 3500 games,' "$xl"|tail -1);b=$(grep 'trained 3500 games,' "$cl"|tail -1);am=$(printf '%s' "$a"|sed -E 's/.*trained 3500 games, ([0-9]+) moves.*/\1/');as=$(printf '%s' "$a"|sed -E 's/.* in ([0-9.]+) s .*/\1/');bm=$(printf '%s' "$b"|sed -E 's/.*trained 3500 games, ([0-9]+) moves.*/\1/');bs=$(printf '%s' "$b"|sed -E 's/.* in ([0-9.]+) s .*/\1/')
+printf 'METRIC training_seconds=%s\nMETRIC training_moves=%s\nMETRIC control_training_seconds=%s\nMETRIC control_training_moves=%s\n' "$as" "$am" "$bs" "$bm"
