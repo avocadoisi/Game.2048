@@ -4051,7 +4051,7 @@ pub fn trainingSeed(seed: u64, index: usize) u64 {
     return seed +% @as(u64, @intCast(index));
 }
 
-const BatchGameCtx = struct { net: *const Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
+const BatchGameCtx = struct { net: Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
 
 const BatchGame = struct {
     net: Net,
@@ -4065,7 +4065,7 @@ const BatchGame = struct {
 
 fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
     const game = ctx.first_game + i;
-    var result: BatchGame = .{ .net = ctx.net.*, .score = 0, .moves = 0 };
+    var result: BatchGame = .{ .net = ctx.net, .score = 0, .moves = 0 };
     var rng = std.Random.DefaultPrng.init(trainingSeed(ctx.seed, game));
     const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, ctx.opts);
     result.score = trained.score;
@@ -4137,7 +4137,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     // caps that single step. Capping inside the games would cap 8 sub-steps instead of one.
     thread_opts.step_clip = 0;
     parallel.map(BatchGame, units[0..games], BatchGameCtx{
-        .net = net,
+        .net = net.*,
         .seed = seed,
         .first_game = first_game,
         .lr = lr,
