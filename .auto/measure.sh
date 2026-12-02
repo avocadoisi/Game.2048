@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail;cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-d=/tmp/game2048-risk-v1.dmp;c=/tmp/game2048-mix40-control.bin;x=/tmp/game2048-mix39-candidate.bin
-[[ -f "$d" ]];cp ai/solver/nn_weights.bin "$c";cp ai/solver/nn_weights.bin "$x"
-GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 100 0 9000 0.0003 1 riskmix 30 "$c" 1 par "$d" 2 40 2>&1|tee /tmp/game2048-mix40-control.log
-GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 100 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2 39 2>&1|tee /tmp/game2048-mix39-candidate.log
-a=$(grep 'trained 100 games,' /tmp/game2048-mix39-candidate.log|tail -1);b=$(grep 'trained 100 games,' /tmp/game2048-mix40-control.log|tail -1)
-am=$(printf '%s' "$a"|sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/');as=$(printf '%s' "$a"|sed -E 's/.* in ([0-9.]+) s .*/\1/');bm=$(printf '%s' "$b"|sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/');bs=$(printf '%s' "$b"|sed -E 's/.* in ([0-9.]+) s .*/\1/')
-printf 'METRIC training_moves=%s\nMETRIC training_seconds=%s\nMETRIC control_training_moves=%s\nMETRIC control_training_seconds=%s\n' "$am" "$as" "$bm" "$bs"
+d=/tmp/game2048-risk-v1.dmp;x=/tmp/game2048-simd-merge-1k.bin
+[[ -f "$d" ]];cp ai/solver/nn_weights.bin "$x"
+GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2 40 2>&1|tee /tmp/game2048-simd-merge-1k.log
+a=$(grep 'trained 1000 games,' /tmp/game2048-simd-merge-1k.log|tail -1);m=$(printf '%s' "$a"|sed -E 's/.*trained 1000 games, ([0-9]+) moves.*/\1/');s=$(printf '%s' "$a"|sed -E 's/.* in ([0-9.]+) s .*/\1/')
+printf 'METRIC training_seconds=%s\nMETRIC training_moves=%s\nMETRIC reference_training_seconds=4.3\nMETRIC reference_training_moves=2056659\n' "$s" "$m"
