@@ -249,7 +249,6 @@ const Variant = enum {
     mix25,
     riskmix25,
     riskmix,
-    deepmix,
     adam,
     tailw,
     clamp,
@@ -367,7 +366,6 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .mix25, .build = &buildMix25, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .riskmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .riskmix, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch },
-    .{ .variant = .deepmix, .build = &buildDeepRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .adam, .build = &buildAdam, .rows = false, .max_args = .value },
     .{ .variant = .tailw, .build = &buildTailw, .rows = false, .max_args = .value },
     .{ .variant = .clamp, .build = &buildClamp, .rows = false, .max_args = .value },
@@ -595,10 +593,6 @@ fn buildRiskMix25(ctx: *const BuildCtx) anyerror!nn.Options {
 
 fn buildRiskMix(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .restart_percent = try parseRestartPercent(ctx.args), .risk_restart = true, .dump = ctx.dump };
-}
-
-fn buildDeepRiskMix(ctx: *const BuildCtx) anyerror!nn.Options {
-    return .{ .restart_percent = try parseRestartPercent(ctx.args), .risk_restart = true, .risk_bucket_min = 1, .dump = ctx.dump };
 }
 
 /// `dist`: the per-move TD plus one teacher regression per `distill_every` steps at
@@ -1249,7 +1243,7 @@ pub fn main(init: std.process.Init) !void {
     // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
     const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump;
     const is_ft2 = spec.variant == .ft2;
-    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix or spec.variant == .deepmix or spec.variant == .biasmix25;
+    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix or spec.variant == .biasmix25;
     // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
     // reloads the raw weights plus the `<weights_path>.popart` statistics sidecar.
     const is_popart = spec.variant == .popart or spec.variant == .popartresume;
@@ -1531,7 +1525,7 @@ pub fn main(init: std.process.Init) !void {
         const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         const variant_label = label: {
             // `clip` has two ceilings, so the log names the one that ran.
-            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix or spec.variant == .deepmix) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{d}", .{ variant, opts.restart_percent }) else variant;
+            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix) try std.fmt.allocPrint(init.arena.allocator(), "riskmix:{d}", .{opts.restart_percent}) else variant;
             break :label if (par_tail) try std.fmt.allocPrint(init.arena.allocator(), "{s}+par", .{base_label}) else base_label;
         };
         std.debug.print("trained {d} games, {d} moves in {d:.1} s (lr={d}, seed={d}, variant={s})\n", .{
@@ -2373,14 +2367,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",      "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix",    "sym",
-        "symlam",    "symbatch",     "rsym",     "rtgt",      "td1t",      "explore",   "explore20", "open8",
-        "nstep",     "death",        "t2",       "p2",        "tp2",       "d2",        "d3",        "dumpp2",
-        "tch",       "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume",    "mstd",
-        "biasmix25", "dump",         "riskdump", "ft2",       "restart",   "mix10",     "mix25",     "riskmix25",
-        "riskmix",   "deepmix",      "adam",     "tailw",     "clamp",     "shape",     "clip",      "pairw",
-        "pairesn",   "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",       "rlam",
-        "popart",    "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
+        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
+        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
+        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
+        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
+        "biasmix25",    "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",     "riskmix25",
+        "riskmix",      "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",     "pairesn",
+        "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",      "popart",
+        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2395,11 +2389,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "deepmix", "biasmix25", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "biasmix25", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "deepmix", "biasmix25", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "biasmix25", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2483,7 +2477,6 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "mix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskmix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskmix", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
-        .{ .name = "deepmix", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "adam", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "tailw", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clamp", .no_rows = 14, .no_rows_par = 14, .rows = null },
@@ -2528,19 +2521,6 @@ test "lam and rlam still read index 13 as rows before lambda (#314)" {
         try std.testing.expectEqual(@as(usize, 14), maxArgs(spec, row_spec, false));
         try std.testing.expectError(error.InvalidRow, parseRows(&selected, row_spec.?));
     }
-}
-
-test "deepmix reads percentage and excludes the 2048 restart bucket" {
-    var fixture = try BuildFixture.init();
-    defer fixture.deinit();
-    const args = [_][]const u8{
-        "0", "0", "0", "0", "0", "deepmix", "30", "weights", "1", "-", "dump", "-", "40",
-    };
-    const spec = findVariant("deepmix") orelse return error.TestExpectedEqual;
-    const opts = try spec.build.?(&fixture.ctx(&args));
-    try std.testing.expectEqual(@as(u8, 40), opts.restart_percent);
-    try std.testing.expect(opts.risk_restart);
-    try std.testing.expectEqual(@as(usize, 1), opts.risk_bucket_min);
 }
 
 test "riskmix reads an explicit restart percentage" {
@@ -2676,7 +2656,6 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "mix25", .opts = .{ .restart_percent = 25, .dump = &fixture.dump } },
         .{ .name = "riskmix25", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "riskmix", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
-        .{ .name = "deepmix", .opts = .{ .restart_percent = 25, .risk_restart = true, .risk_bucket_min = 1, .dump = &fixture.dump } },
         .{ .name = "adam", .opts = .{ .adam = &fixture.adam, .adam_lr = 0.01 } },
         .{ .name = "tailw", .opts = .{ .tail_alpha = 1 } },
         .{ .name = "clamp", .opts = .{ .clamp = 200 } },

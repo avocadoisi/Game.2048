@@ -3003,8 +3003,6 @@ pub const Options = struct {
     restart: bool = false,
     /// Draw mixed starts evenly across the 2048 / 4096 / 8192+ risk buckets instead of uniformly.
     risk_restart: bool = false,
-    /// Smallest balanced risk bucket allowed for restart (0=2048, 1=4096, 2=8192+).
-    risk_bucket_min: usize = 0,
     /// Percentage of games started from `dump`; the rest keep the ordinary on-policy opening.
     /// Zero is bit-identical to the historical path; 100 has the same start source as `restart`.
     restart_percent: u8 = 0,
@@ -3325,17 +3323,10 @@ pub const Dump = struct {
 
     /// Draw one occupied stage first, then one real board uniformly inside that stage.
     pub fn drawRisk(self: *Dump, rng: std.Random) Board {
-        return self.drawRiskFrom(rng, 0);
-    }
-
-    /// Like `drawRisk`, excluding lower max-tile buckets. Used to concentrate prepared starts on
-    /// 4096/8192+ while retaining ordinary games for the opening distribution.
-    pub fn drawRiskFrom(self: *Dump, rng: std.Random, first_bucket: usize) Board {
-        std.debug.assert(first_bucket < risk_bucket_count);
         var occupied: [risk_bucket_count]usize = undefined;
         var n: usize = 0;
         for (self.risk_counts, 0..) |count, bucket| {
-            if (bucket < first_bucket or count == 0) continue;
+            if (count == 0) continue;
             occupied[n] = bucket;
             n += 1;
         }
@@ -3794,8 +3785,8 @@ fn trainStep(net: *Net, cache: *Cache, after: Board, target: f64, lr: f64, opts:
 /// Start of a `restart` game: a stored deep afterstate plus exactly one fresh spawn re-rolled from
 /// `rng` (so the games from one dump differ, and one rng draw per game keeps them reproducible). Score 0:
 /// only score deltas enter the target, and the stored board carries no score.
-fn restartState(rng: std.Random, buffer: *Dump, risk: bool, risk_bucket_min: usize) GameState {
-    var state = GameState{ .board = if (risk) buffer.drawRiskFrom(rng, risk_bucket_min) else buffer.draw(rng), .score = 0 };
+fn restartState(rng: std.Random, buffer: *Dump, risk: bool) GameState {
+    var state = GameState{ .board = if (risk) buffer.drawRisk(rng) else buffer.draw(rng), .score = 0 };
     _ = state.spawnRandomTile(rng);
     return state;
 }
@@ -3917,7 +3908,7 @@ fn trainingStartState(rng: std.Random, opts: Options) GameState {
     if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
         opts.restart_percent,
         if (opts.restart_percent >= 100) 0 else @intCast(rng.uintLessThan(u8, 100)),
-    ))) return restartState(rng, opts.dump.?, opts.risk_restart, opts.risk_bucket_min);
+    ))) return restartState(rng, opts.dump.?, opts.risk_restart);
     return GameState.gameStart(rng);
 }
 
@@ -6921,13 +6912,6 @@ test "risk Dump accepts reachable low-space 2048 4096 and 8192 checkpoints" {
         seen[riskBucket(board).?] = true;
     }
     try std.testing.expectEqual([_]bool{ true, true, true }, seen);
-
-    @memset(&seen, false);
-    for (0..128) |_| {
-        const board = dump.drawRiskFrom(prng.random(), 1);
-        seen[riskBucket(board).?] = true;
-    }
-    try std.testing.expectEqual([_]bool{ false, true, true }, seen);
 }
 
 test "Dump writes the header and log2 cells, and load reads them back byte for byte" {
@@ -7142,8 +7126,8 @@ test "restart starts on a stored deep board with one fresh spawn, deterministica
 
     var rng_a = std.Random.DefaultPrng.init(5);
     var rng_b = std.Random.DefaultPrng.init(5);
-    const a = restartState(rng_a.random(), &dump, false, 0);
-    const b = restartState(rng_b.random(), &dump, false, 0);
+    const a = restartState(rng_a.random(), &dump, false);
+    const b = restartState(rng_b.random(), &dump, false);
     try std.testing.expectEqual(@as(u32, 0), a.score); // the dump has no score, only deltas matter
     try std.testing.expectEqual(a.board, b.board); // same seed -> same spawn
     try std.testing.expectEqual(@as(u64, 2), dump.draws);
