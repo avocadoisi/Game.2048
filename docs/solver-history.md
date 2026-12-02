@@ -3975,7 +3975,10 @@ batch size 4 / scale 2 は 2 holdout で合格したが、batch size 5 / scale `
 （ratio 0.985526）、reach4096 40/40→39/40、reach8192 36/40→36/40。再学習なしの独立
 11800..11839 は 145,997.3±4,694.4→148,863.3±4,081.6（ratio 1.019631）、reach4096
 39/40→40/40、reach8192 36/40→37/40。2 holdout 合計は score 147,637.0→147,989.4（+0.24%）、
-reach4096 79/80→79/80、reach8192 72/80→73/80 で guard を通した。
+reach4096 79/80→79/80、reach8192 72/80→73/80 で guard を通した。同じ 5-batch を 3,250 games
+へ短縮すると 12200..12239 では score ratio 1.045646、reach8192 36/40→39/40 だったが、再学習なしの
+12300..12339 で ratio 0.947452 に落ちたため選ばない。短縮した model の成功も independent holdout
+まで通す。
 
 batch size 6 は 100-game screen で速く見えたが、full の 49.2 s に対する score / transition が
 independent holdout に移転しなかった。12000..12039 は ratio 0.981279、reach8192 37/40→35/40
