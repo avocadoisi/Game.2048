@@ -716,7 +716,9 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
         if (!moved.changed) continue;
         var cache: Cache = .{};
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
-        const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
+        // The afterstate is only scored to choose this move; use the independent-accumulator leaf
+        // path, and keep `forward` for TD steps that need a cache and exact training arithmetic.
+        const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = leafValueFast(vfn, next.board, &cache) };
         if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
     }
     return best;
