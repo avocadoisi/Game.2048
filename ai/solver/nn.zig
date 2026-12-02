@@ -2909,6 +2909,8 @@ pub const Options = struct {
     /// Append every afterstate the plain per-move path visits whose max tile reached `dump_min_tile`
     /// to `dump` (bounded, overflow dropped). The updates are unchanged.
     dump_record: bool = false,
+    /// Keep balanced low-space 2048 / 4096 / 8192+ checkpoints instead of the old max>=4096 stream.
+    risk_dump_record: bool = false,
     /// Deep-position buffer: written by `dump_record`, read by the variants that train from it.
     dump: ?*Dump = null,
     /// One extra TD(0) update from a uniformly drawn deep afterstate of `dump` per self-play step, so
@@ -2923,6 +2925,11 @@ pub const Options = struct {
     /// Every game starts on a uniformly drawn deep afterstate of `dump` instead of an empty board.
     /// Requires `dump`.
     restart: bool = false,
+    /// Draw mixed starts evenly across the 2048 / 4096 / 8192+ risk buckets instead of uniformly.
+    risk_restart: bool = false,
+    /// Percentage of games started from `dump`; the rest keep the ordinary on-policy opening.
+    /// Zero is bit-identical to the historical path; 100 has the same start source as `restart`.
+    restart_percent: u8 = 0,
     /// Average every search leaf (`Search.leaf`) over the 8 dihedral transforms of the board instead of
     /// one forward pass: less evaluation noise at 8x the leaf cost. The 1-ply modes (`.greedy`/`.chance`)
     /// have no `Search` and are unchanged.
@@ -3004,7 +3011,7 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
 /// bound on one game, not an update, so it is carried over.
@@ -3020,14 +3027,15 @@ fn expectedSpawnIsPlainTd1(opts: Options) bool {
 }
 
 pub fn validateOptions(opts: Options) OptionsError!void {
+    if (opts.restart_percent > 100) return error.RestartPercentOutOfRange;
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
     if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
     if (opts.shape_c == 0) return;
     if (opts.nstep > 0 or opts.backward or opts.replay_k != 0 or opts.priority != null or
         opts.target_net != null or opts.death or opts.teacher != null or
-        opts.distill != null or opts.distill_only or opts.deep_mix or opts.dump_record or opts.restart or
-        opts.rsym or opts.rtgt or opts.transpose_updates or opts.lambda > 0 or
+        opts.distill != null or opts.distill_only or opts.deep_mix or opts.dump_record or opts.risk_dump_record or
+        opts.restart or opts.risk_restart or opts.rsym or opts.rtgt or opts.transpose_updates or opts.lambda > 0 or
         opts.target != .td1 or opts.selfplay != .greedy1)
         return error.ShapeRequiresPlainTd1;
 }
@@ -3152,6 +3160,19 @@ pub const dump_min_tile: core.Tile = 4096;
 pub const dump_cap: usize = 1 << 16;
 pub const dump_header_len = 12;
 pub const dump_entry_len = core.BoardCellCount;
+pub const risk_bucket_count = 3;
+pub const risk_bucket_cap = dump_cap / risk_bucket_count;
+pub const risk_max_empties: usize = 6;
+
+/// Real low-space late-game checkpoint class for #392. Roomy and terminal boards are excluded.
+fn riskBucket(board: Board) ?usize {
+    const max = core.maxTile(board);
+    const empties = countEmpty(board);
+    if (max < 2048 or empties == 0 or empties > risk_max_empties) return null;
+    if (max == 2048) return 0;
+    if (max == 4096) return 1;
+    return 2;
+}
 
 /// One board as `Dump` and `Teachers` store it: row-major log2 per cell, 0 for empty. Tiles are powers
 /// of two, so `decodeBoard` restores the board exactly.
@@ -3179,6 +3200,8 @@ pub const Dump = struct {
     /// Deep afterstates seen after the buffer filled. They are discarded, so the dump stays the first
     /// `dump_cap` ones in training order (no rng involved, hence deterministic).
     dropped: u64 = 0,
+    /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
+    risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: u64 = 0,
 
@@ -3190,6 +3213,17 @@ pub const Dump = struct {
             return;
         }
         self.append(board);
+    }
+
+    /// Keep low-space 2048 / 4096 / 8192+ states under a fixed per-stage cap.
+    pub fn offerRisk(self: *Dump, board: Board) void {
+        const bucket = riskBucket(board) orelse return;
+        if (self.risk_counts[bucket] == risk_bucket_cap) {
+            self.dropped += 1;
+            return;
+        }
+        self.append(board);
+        self.risk_counts[bucket] += 1;
     }
 
     pub fn append(self: *Dump, board: Board) void {
@@ -3211,6 +3245,30 @@ pub const Dump = struct {
         return self.boardAt(rng.uintLessThan(usize, self.len));
     }
 
+    /// Draw one occupied stage first, then one real board uniformly inside that stage.
+    pub fn drawRisk(self: *Dump, rng: std.Random) Board {
+        var occupied: [risk_bucket_count]usize = undefined;
+        var n: usize = 0;
+        for (self.risk_counts, 0..) |count, bucket| {
+            if (count == 0) continue;
+            occupied[n] = bucket;
+            n += 1;
+        }
+        std.debug.assert(n > 0);
+        const bucket = occupied[rng.uintLessThan(usize, n)];
+        var rank = rng.uintLessThan(usize, self.risk_counts[bucket]);
+        for (0..self.len) |i| {
+            const board = self.boardAt(i);
+            if (riskBucket(board) != bucket) continue;
+            if (rank == 0) {
+                self.draws += 1;
+                return board;
+            }
+            rank -= 1;
+        }
+        unreachable;
+    }
+
     fn encodeInto(self: *const Dump, bytes: []u8) void {
         var w = blob.Writer.init(bytes);
         w.raw(dump_magic);
@@ -3228,6 +3286,7 @@ pub const Dump = struct {
     pub fn parse(self: *Dump, bytes: []const u8) !void {
         self.len = 0;
         self.dropped = 0;
+        self.risk_counts = .{ 0, 0, 0 };
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(dump_magic.len), dump_magic)) return error.BadDumpMagic;
@@ -3236,6 +3295,9 @@ pub const Dump = struct {
         if (bytes.len != dump_header_len + @as(usize, count) * dump_entry_len) return error.WrongDumpFileSize;
         try r.raw(std.mem.sliceAsBytes(self.entries[0..count]));
         self.len = count;
+        for (0..count) |i| if (riskBucket(self.boardAt(i))) |bucket| {
+            self.risk_counts[bucket] += 1;
+        };
     }
 
     pub fn load(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
@@ -3647,8 +3709,8 @@ fn trainStep(net: *Net, cache: *Cache, after: Board, target: f64, lr: f64, opts:
 /// Start of a `restart` game: a stored deep afterstate plus exactly one fresh spawn re-rolled from
 /// `rng` (so the games from one dump differ, and one rng draw per game keeps them reproducible). Score 0:
 /// only score deltas enter the target, and the stored board carries no score.
-fn restartState(rng: std.Random, buffer: *Dump) GameState {
-    var state = GameState{ .board = buffer.draw(rng), .score = 0 };
+fn restartState(rng: std.Random, buffer: *Dump, risk: bool) GameState {
+    var state = GameState{ .board = if (risk) buffer.drawRisk(rng) else buffer.draw(rng), .score = 0 };
     _ = state.spawnRandomTile(rng);
     return state;
 }
@@ -3762,11 +3824,23 @@ fn tdTerminalUpdate(net: *Net, cache: *Cache, p: Pick, spawned: GameState, lr: f
     return target;
 }
 
+fn shouldRestart(percent: u8, draw: u8) bool {
+    return percent != 0 and (percent >= 100 or draw < percent);
+}
+
+fn trainingStartState(rng: std.Random, opts: Options) GameState {
+    if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
+        opts.restart_percent,
+        if (opts.restart_percent >= 100) 0 else @intCast(rng.uintLessThan(u8, 100)),
+    ))) return restartState(rng, opts.dump.?, opts.risk_restart);
+    return GameState.gameStart(rng);
+}
+
 fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Options) GameResult {
     const start = gameStartTime(opts.game_time_limit_ns);
     const pr = opts.priority;
     const vfn: Value = .{ .single = net };
-    var state = if (opts.restart) restartState(rng, opts.dump.?) else GameState.gameStart(rng);
+    var state = trainingStartState(rng, opts);
     var pending: ?Pick = null;
     var cache: Cache = .{};
     var dist_tick: u32 = 0;
@@ -3801,7 +3875,9 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
             continue;
         }
         moves += 1;
-        if (opts.dump_record) if (opts.dump) |buffer| buffer.offer(pick.after);
+        if (opts.dump_record) if (opts.dump) |buffer| {
+            if (opts.risk_dump_record) buffer.offerRisk(pick.after) else buffer.offer(pick.after);
+        };
         if (pending) |p| {
             if (!opts.distill_only) {
                 // `state` is still the post-spawn board the pending step led into (this move has not been
@@ -6705,6 +6781,42 @@ test "Dump keeps only afterstates at or above dump_min_tile" {
     try std.testing.expectEqual(deep, dump.boardAt(0));
 }
 
+test "risk Dump accepts reachable low-space 2048 4096 and 8192 checkpoints" {
+    var dump: Dump = .{};
+    var spacious: Board = @splat(@splat(0));
+    spacious[0][0] = 2048;
+    dump.offerRisk(spacious);
+    try std.testing.expectEqual(@as(usize, 0), dump.len);
+
+    var tight_2048: Board = @splat(@splat(2));
+    tight_2048[0][0] = 2048;
+    tight_2048[3][3] = 0;
+    dump.offerRisk(tight_2048);
+    var tight_4096 = tight_2048;
+    tight_4096[0][0] = 4096;
+    tight_4096[0][1] = 2048;
+    dump.offerRisk(tight_4096);
+    var tight_8192 = tight_4096;
+    tight_8192[0][0] = 8192;
+    tight_8192[0][1] = 4096;
+    dump.offerRisk(tight_8192);
+
+    try std.testing.expectEqual(@as(usize, 3), dump.len);
+    try std.testing.expectEqual([_]usize{ 1, 1, 1 }, dump.risk_counts);
+    try std.testing.expectEqual(@as(?usize, 0), riskBucket(tight_2048));
+    try std.testing.expectEqual(@as(?usize, 1), riskBucket(tight_4096));
+    try std.testing.expectEqual(@as(?usize, 2), riskBucket(tight_8192));
+
+    var seen: [risk_bucket_count]bool = undefined;
+    @memset(&seen, false);
+    var prng = std.Random.DefaultPrng.init(392);
+    for (0..128) |_| {
+        const board = dump.drawRisk(prng.random());
+        seen[riskBucket(board).?] = true;
+    }
+    try std.testing.expectEqual([_]bool{ true, true, true }, seen);
+}
+
 test "Dump writes the header and log2 cells, and load reads them back byte for byte" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -6917,8 +7029,8 @@ test "restart starts on a stored deep board with one fresh spawn, deterministica
 
     var rng_a = std.Random.DefaultPrng.init(5);
     var rng_b = std.Random.DefaultPrng.init(5);
-    const a = restartState(rng_a.random(), &dump);
-    const b = restartState(rng_b.random(), &dump);
+    const a = restartState(rng_a.random(), &dump, false);
+    const b = restartState(rng_b.random(), &dump, false);
     try std.testing.expectEqual(@as(u32, 0), a.score); // the dump has no score, only deltas matter
     try std.testing.expectEqual(a.board, b.board); // same seed -> same spawn
     try std.testing.expectEqual(@as(u64, 2), dump.draws);
@@ -6929,6 +7041,13 @@ test "restart starts on a stored deep board with one fresh spawn, deterministica
         if (v != 0) tiles += 1;
     };
     try std.testing.expectEqual(@as(usize, 2), tiles);
+}
+
+test "restart percentage keeps zero on-policy and bounds the mixed path" {
+    try std.testing.expect(!shouldRestart(0, 0));
+    try std.testing.expect(!shouldRestart(25, 25));
+    try std.testing.expect(shouldRestart(25, 24));
+    try std.testing.expect(shouldRestart(100, 99));
 }
 
 test "restart games are deterministic and start from a deep position" {
