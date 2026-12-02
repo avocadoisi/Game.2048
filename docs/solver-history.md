@@ -4154,3 +4154,59 @@ zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
   0 20 9000 0 2 tailhead 30 /tmp/issue403-tailhead5000.bin 1 - \
   - 25 2
 ```
+
+## 2026-12-02: 8192 後だけ snake rerank しても再現性のある改善は出ない（#391）
+
+#386–#389 の負結果は全局面プールの相関だったため、狭めた仮説を独立に検証した。`Rerank` に
+`min_max_tile` を加え、最大タイルが 8192 未満なら rerank を渡さない。8192 以上の局面だけ
+best/second の NN gap が 0.05 以内なら `solver.evaluate(board) / reward_scale` を weight 0.2 で
+加えて上位 2 手を並べ替える。開始盤面から 8192 到達まで、A/B は完全に同じ方策・spawn tape。
+これにより「形を全体で効かせる」のではなく「8192 以降の救済だけ」を比較した。
+
+実装・観測:
+
+- row 8: `nn phase h4 (#171)` = A
+- row 57: `nn phase h4 + post-8192 snake rerank 0.2 (#391)` = B
+- 8192 到達直後の score/moves を記録し、最終値との差を post-8192 score/moves とした
+- `rerank_checks` / `rerank_changes` を root の直列・並列・iterative deepening の全経路で集計
+- pre-8192 では `activeRerank` が null を返すため通常 `phase_h4` と bit-identical
+
+clean seed 2 範囲、各 20 ペア（9000–9019, 9100–9119）。9000 の run は 18 局でツールの
+30 分 timeout に達したため、9018–9019 の 2 局を同じ seed の別 run で補完した。各 seed の
+候補/対照は同じ tape を使うため、20 枚の seed 集合は連続している。
+
+| seed | A/B paired mean diff | better / worse / equal |
+| --- | ---: | ---: |
+| 9000–9019 | **+6,828.0 ± 3,573.0** | 11 / 7 / 2 |
+| 9100–9119 | **+1,157.8 ± 7,349.6** | 9 / 10 / 1 |
+| pooled 40 | **+3,992.9 ± 4,058.8** | 20 / 17 / 3 |
+
+`diff = B.score - A.score`。pooled では 1.0σ 未満で、採用条件の `+1,500 かつ t >= 2` を満たさない。
+9000 の +6.8k も t=1.91 で閾値未満、holdout の +1.2k は符号だけ同じだが分散内で消える。
+16384 到達は A=0/40、B=1/40。1 局の巨大差（+107,776）は 1 本であり、40 ペア全体でも有意にならない。
+
+| seed | side | reach8192 | post-8192 score | post-8192 moves |
+| --- | --- | ---: | ---: | ---: |
+| 9000–9019 | A | 19/20 | 63,859.2 | 2,939.5 |
+| 9000–9019 | B | 19/20 | 71,046.5 | 3,225.8 |
+| 9100–9119 | A | 19/20 | 66,032.8 | 3,016.1 |
+| 9100–9119 | B | 19/20 | 67,251.6 | 3,030.6 |
+
+8192 に到達した 38 局ずつの平均で、candidate は post-8192 score **+4,203.1**、moves **+150.2**。
+ただしこれは最終 score と同じ ±4.1k のノイズで、再現範囲では十分な効果量を示さない。
+
+rerank は 36,014 回の近接チェックで 6,237 回手を変えた（**17.32%**）。8192 後の総 118,873 moves
+に対する変更は約 **5.25%**。手は実際に 5% 変わっており、「評価が届いていない」のではない。
+コストは seed 9100 で A 5.85 / B 5.80 ms/move、9018–9019 で A 5.80 / B 5.86、すなわち
+探索コストに比べて foreign evaluator の追加は測定限界。speed ではなく value の改善量が不足。
+
+**判定: no-go。** 8192 以降に限定して snake 評価を効かせても、手は変えるが、score の改善は
+clean range で再現する大きさにならない。#386–#389 の「形は結果ではなく空きの従属変数」という
+解釈に、「max>=8192 の因果介入でも再現性のある救済はない」を加える。既定 policy は変えない。
+
+再現:
+
+```sh
+zig build nn -Doptimize=ReleaseFast -- 0 20 9000 0 1 pairrow 30 ai/solver/nn_weights.bin 1 - 8 57
+zig build nn -Doptimize=ReleaseFast -- 0 20 9100 0 1 pairrow 30 ai/solver/nn_weights.bin 1 - 8 57
+```
