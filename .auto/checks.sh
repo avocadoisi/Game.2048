@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail;cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-zig build test-nn -Dslow-tests=false -Dnn-simd;zig build test-nn-main -Dslow-tests=false -Dnn-simd
+zig build test-nn -Dslow-tests=false;zig build test-nn-main -Dslow-tests=false
 d=/tmp/game2048-risk-v1.dmp;c=/tmp/game2048-simd-control-screen.bin;x=/tmp/game2048-simd-candidate-screen.bin
 zig build nn -Doptimize=ReleaseFast -- 0 10 15000 0 2 riskmix 30 "$c" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-simd-control-eval.log
 zig build nn -Doptimize=ReleaseFast -- 0 10 15000 0 2 riskmix 30 "$x" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-simd-candidate-eval.log
