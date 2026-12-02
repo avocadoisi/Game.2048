@@ -5,9 +5,9 @@ zig build test-nn -Dslow-tests=false
 zig build test-nn-main -Dslow-tests=false
 dump=/tmp/game2048-risk-v1.dmp
 control=/tmp/game2048-riskmix25.bin
-candidate=/tmp/game2048-riskmix40-3250.bin
-zig build nn -Doptimize=ReleaseFast -- 0 10 10700 0 4 riskmix25 30 "$control" 1 - "$dump" - 2 2>&1 | tee /tmp/game2048-control-eval.log
-zig build nn -Doptimize=ReleaseFast -- 0 10 10700 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-eval.log
+candidate=/tmp/game2048-riskmix40-3375.bin
+zig build nn -Doptimize=ReleaseFast -- 0 10 10800 0 4 riskmix25 30 "$control" 1 - "$dump" - 2 2>&1 | tee /tmp/game2048-control-eval.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 10800 0 4 riskmix 30 "$candidate" 1 - "$dump" 40 2 2>&1 | tee /tmp/game2048-candidate-eval.log
 python3 - /tmp/game2048-control-eval.log /tmp/game2048-candidate-eval.log <<'PY'
 import re
 import sys

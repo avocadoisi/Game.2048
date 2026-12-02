@@ -3,13 +3,13 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 dump=/tmp/game2048-risk-v1.dmp
-candidate=/tmp/game2048-riskmix40-3250.bin
+candidate=/tmp/game2048-riskmix40-3375.bin
 [[ -f "$dump" ]]
 cp ai/solver/nn_weights.bin "$candidate"
-log=/tmp/game2048-riskmix40-3250.log
-zig build nn -Doptimize=ReleaseFast -- 3250 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
-line=$(grep 'trained 3250 games,' "$log" | tail -1)
-moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 3250 games, ([0-9]+) moves.*/\1/')
+log=/tmp/game2048-riskmix40-3375.log
+zig build nn -Doptimize=ReleaseFast -- 3375 0 9000 0.0003 1 riskmix 30 "$candidate" 1 - "$dump" 40 2>&1 | tee "$log"
+line=$(grep 'trained 3375 games,' "$log" | tail -1)
+moves=$(printf '%s\n' "$line" | sed -E 's/.*trained 3375 games, ([0-9]+) moves.*/\1/')
 seconds=$(printf '%s\n' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
 printf 'METRIC training_moves=%s\n' "$moves"
 printf 'METRIC training_seconds=%s\n' "$seconds"
