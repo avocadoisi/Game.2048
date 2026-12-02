@@ -1204,6 +1204,9 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("GAME2048_THREADS")) |threads| {
         parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
     }
+    if (init.environ_map.get("GAME2048_BATCH_SIZE")) |size| {
+        nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
+    }
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
     const eval_seed: u64 = try cli.argOr(u64, args, 3, default_eval_seed);
@@ -2045,6 +2048,14 @@ test "par flag is off without arg 10 and on with the literal par" {
     // "-" is the explicit "no par" placeholder that uses to reach the dump path
     const dash = [_][]const u8{ "nn", "2000", "20", "2000", "0.003", "-", "dump", "30", "x.bin", "3", "-", "x.dmp" };
     try std.testing.expect(!try parseParFlag(&dash));
+}
+
+test "parallel training batch size honors the configured cap" {
+    const old = nn.train_batch_size_limit;
+    defer nn.train_batch_size_limit = old;
+    nn.train_batch_size_limit = 4;
+    try std.testing.expect(nn.trainBatchSize() <= 4);
+    try std.testing.expect(nn.trainBatchSize() >= 1);
 }
 
 test "omitted batch_scale is the sqrt rule, '-' is the old mean (#203)" {

@@ -4037,10 +4037,13 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
     return .{ .score = state.score, .moves = moves };
 }
 
-/// Games per parallel training batch: min(cpu count, max_threads), at least 1.
+/// Optional harness cap for parallel training batches; production defaults to the historical 8.
+pub var train_batch_size_limit: usize = 8;
+
+/// Games per parallel training batch: min(cpu count, configured cap, max_threads), at least 1.
 pub fn trainBatchSize() usize {
     const cpus = std.Thread.getCpuCount() catch 1;
-    return @max(1, @min(cpus, parallel.max_threads));
+    return @max(1, @min(cpus, @min(train_batch_size_limit, parallel.max_threads)));
 }
 
 /// Seed for training game `index`; depends only on the game index, not on thread count or batch layout.
