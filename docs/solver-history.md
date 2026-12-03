@@ -4078,3 +4078,27 @@ unit tests は通ったため実装不備ではなく、同じ初期値から始
 score も改善しない。効率を判定するときは学習量だけでなく、生成された model の normal-start
 score と 2048 / 4096 / 8192 transition を同じ評価に含める。後で stage 分離を再試行する場合も、
 同一 value scale を保つ bootstrap 設計を先に作る必要がある。
+
+## 2026-12-03: batch 8 の step 数補正と序盤 50% starts の no-go
+
+fused SIMD kernel 後の 3,250 games / riskmix40 で、wall をさらに縮める 2 案を screen した。
+gate は「実際に学習して生成された model」の 2-ply score と 4096 / 8192 到達率で、holdout は
+1 案ごとに未使用の seed 帯を 4 ranges × 40 games で使った（ratio 0.97 未満または reach が
+control −2 を超えて下回れば不採用）。
+
+1. **batch 8 + merged scale 2.3**。batch 8 は merge 回数が batch 6 より 25% 少ないので、
+   1 step を `sqrt(8/6) = 1.15` 倍にした scale 2.3 で補正した。1,000-game screen は
+   batch 6 / scale 2 の 3.7 s に対して 3.4 s、moves 2,116,245→2,179,480 で通過し、
+   3,250-game full も 12.4→11.6 s（moves 7,009,245→6,961,709）で 24700..24859 を通った。
+   しかし独立 holdout 25100..25259 では score 150,680.2→142,190.0（ratio **0.943654**）、
+   reach8192 144/160→136/160 へ落ちた。batch 8 / scale 1・2 と同じく、最初の holdout だけ
+   では判定できない。**不採用**。
+2. **序盤 50% → 後半 40% の risk starts**。前半だけ deep starts を 50% にすると、50% 固定で
+   失われた終盤の consolidation を 40% 側で保てるという仮説。100-game screen は moves
+   205,660→203,593（**−1.0%**）と小さく、160-game holdout 24300..24459 で score ratio は
+   1.005373 だったが reach4096 が 160/160→157/160 となり gate に届かなかった。**不採用**
+   （効果量が小さく、到達率の退化を正当化できない）。
+
+**判定**: 3,250 games / riskmix40 / batch 6 / merged scale 2 / `-Dnn-simd` を維持する。
+batch 幅を広げる方向は、scale を step 数に合わせて補正しても 2 つ目の独立 holdout で
+reach8192 が落ちるため、wall だけの gain では採用しない。risk start 比率も 40% が上限である。
