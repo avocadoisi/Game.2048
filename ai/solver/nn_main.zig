@@ -79,6 +79,9 @@ const usage =
     \\              mstd    (#107 MS-TD: one MLP per empty-cell stage (0..2, 3..4, 5..6, 7..8, 9..10,
     \\                       11..12, 13..16 empties); each TD step trains only the stage of the afterstate
     \\                       it reached. Weights go to a staged file (its own magic), so eval needs the same file)
+    \\              mission (#397: one MLP per next tile-building target, clone-initialized from the
+    \\                       shipped net, balanced risk checkpoint starts at index-12 percentage;
+    \\                       serial only. `GAME2048_MISSION_BASE` overrides the source weights)
     \\              dump    (#159: trains from weights_path like resume and also stores every afterstate
     \\                       with max tile >= 4096 into a bounded buffer, written to dump_path at the end)
     \\              riskdump (#392: balanced low-space 2048 / 4096 / 8192+ reachable checkpoints)
@@ -109,6 +112,8 @@ const usage =
     \\                       the cap; `step` caps every |dw| of a step at the cap; `par` compatible)
     \\  pairw         (#210) paired comparison of two weight files: A = weights_path with `deep`,
     \\                B = the path after the `-` par slot with `deep`, same spawn tape per game
+    \\  missionpair   (#397) A = shared control path after the `-` par slot, B = mission
+    \\                weights_path; both use `deep` on the same spawn tape, B-A is candidate advantage
     \\  pairleaf      (#260) A = current, B = omit the last reward before a leaf; same spawn tape,
     \\  pairesn       (#361) A = one net, B = the mean of A's net and the extra path; same spawn tape,
     \\                optional search mode `deep` (default) or `deep3` at arg 12
@@ -176,6 +181,19 @@ fn popartTrainingPathAllowed(
     return !std.mem.eql(u8, output_path, shipped_path);
 }
 
+fn missionTrainingPathAllowed(allocator: std.mem.Allocator, cwd: []const u8, train_games: u32, weights_path: []const u8, base_path: []const u8) !bool {
+    if (train_games == 0) return true;
+    const output_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, weights_path });
+    defer allocator.free(output_path);
+    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(output_path), std.fs.path.basename(default_weights_path))) return false;
+    const shipped_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, default_weights_path });
+    defer allocator.free(shipped_path);
+    if (std.mem.eql(u8, output_path, shipped_path)) return false;
+    const base_resolved = try std.fs.path.resolveAlloc(allocator, &.{ cwd, base_path });
+    defer allocator.free(base_resolved);
+    return !std.mem.eql(u8, output_path, base_resolved);
+}
+
 // Positional defaults, one named constant each (`usage` above is the compatibility surface).
 const default_train_games: u32 = 2000;
 const default_eval_games: u32 = 100;
@@ -240,6 +258,7 @@ const Variant = enum {
     @"resume",
     resumep2,
     mstd,
+    mission,
     dump,
     riskdump,
     ft2,
@@ -254,6 +273,7 @@ const Variant = enum {
     shape,
     clip,
     pairw,
+    missionpair,
     pairleaf,
     pairesn,
     pairrow,
@@ -356,6 +376,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .@"resume", .build = &buildPlain, .load_weights = true },
     .{ .variant = .resumep2, .build = &buildP2, .load_weights = true },
     .{ .variant = .mstd, .build = &buildPlain },
+    .{ .variant = .mission, .build = &buildRiskMix, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .riskdump, .build = &buildRiskDump, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch },
@@ -370,6 +391,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .shape, .build = &buildShape, .rows = false, .max_args = .value },
     .{ .variant = .clip, .build = &buildClip, .rows = false, .max_args = .clip },
     .{ .variant = .pairw, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
+    .{ .variant = .missionpair, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairleaf, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairesn, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow },
@@ -667,6 +689,7 @@ fn parseVariantName(name: []const u8) ?ParsedVariant {
 
 /// Reproduce the old `max_args` if-chain from the table facts and the two runtime slots that feed it.
 fn maxArgs(spec: VariantSpec, row_spec: ?[]const u8, use_par: bool) usize {
+    if (spec.variant == .riskmix and use_par) return 14;
     return switch (spec.max_args) {
         .clip => 15,
         .value => 14,
@@ -730,8 +753,10 @@ fn parseTeacherMode(args: []const []const u8) !nn.Mode {
 /// update per that many self-play moves. `1` is the 50% mix, which diverges to NaN; 4..8 is the
 /// mix the stable offline twin (`dist`) uses.
 fn parseRestartPercent(args: []const []const u8) !u8 {
-    if (args.len <= 12 or std.mem.eql(u8, args[12], "-")) return 25;
-    const percent = std.fmt.parseInt(u8, args[12], 10) catch return error.InvalidRestartPercent;
+    const par = args.len > 10 and std.mem.eql(u8, args[10], "par");
+    const index: usize = if (par) 13 else 12;
+    if (args.len <= index or std.mem.eql(u8, args[index], "-")) return 25;
+    const percent = std.fmt.parseInt(u8, args[index], 10) catch return error.InvalidRestartPercent;
     if (percent > 100) return error.InvalidRestartPercent;
     return percent;
 }
@@ -922,6 +947,27 @@ fn startStaged(staged: *nn.Staged, io: std.Io, gpa: std.mem.Allocator, train_gam
     return false;
 }
 
+/// Mission training starts from 16 exact clones of one trained shared net; evaluation reads the
+/// dedicated mission file. `base` is returned to the trainer so it can prove which missions stayed
+/// untouched during a 100% checkpoint-start run.
+fn startMission(
+    mission: *nn.MissionStaged,
+    base: *nn.Net,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    train_games: u32,
+    weights_path: []const u8,
+    base_path: []const u8,
+) !bool {
+    if (train_games == 0) {
+        try mission.loadFile(io, gpa, weights_path);
+        return true;
+    }
+    try nn.load(base, io, gpa, base_path);
+    mission.initFrom(base);
+    return true;
+}
+
 /// The search one eval row runs. Every row but the handcrafted expectimax baseline is an NN
 /// search; `pairrow` refuses the expectimax row.
 const NnEvalRow = struct {
@@ -1093,6 +1139,49 @@ fn printDiag(diag: *const nn.Diag) void {
 }
 
 /// Max-tile half of the diagnostic: how many of the trained afterstates ever reach the deep tail.
+fn printMissionDiag(diag: *const nn.MissionDiag) void {
+    std.debug.print("mission diag: TD steps, mean |error|, and next-mission transitions\n", .{});
+    for (diag.stats, 0..) |s, mission| {
+        if (s.count == 0) continue;
+        const n: f64 = @floatFromInt(s.count);
+        const tile = @as(u64, 1) << @intCast(mission);
+        std.debug.print("mission {d} target {d}: steps={d} mean|err|={d:.4}\n", .{
+            mission,
+            tile,
+            s.count,
+            s.abs_err / n,
+        });
+    }
+    for (diag.transitions, 0..) |row, source| {
+        for (row, 0..) |count, dest| {
+            if (count == 0) continue;
+            if (dest == nn.mission_count) {
+                std.debug.print("mission transition {d} -> terminal: {d}\n", .{ source, count });
+            } else {
+                std.debug.print("mission transition {d} -> {d}: {d}\n", .{ source, dest, count });
+            }
+        }
+    }
+}
+
+fn printMissionProtection(mission: *const nn.MissionStaged, base: *const nn.Net) void {
+    var changed: usize = 0;
+    for (mission.nets, 0..) |net, level| {
+        const moved = !std.mem.eql(u8, std.mem.asBytes(&net), std.mem.asBytes(base));
+        if (moved) changed += 1;
+        std.debug.print("mission {d} target {d}: {s}\n", .{
+            level,
+            @as(u64, 1) << @intCast(level),
+            if (moved) "trained" else "protected",
+        });
+    }
+    std.debug.print("mission protection: {d}/{d} nets changed; {d} remained at the shared base\n", .{
+        changed,
+        nn.mission_count,
+        nn.mission_count - changed,
+    });
+}
+
 fn printTileDiag(diag: *const nn.Diag) void {
     const tile_names = [_][]const u8{ "<=256", "512", "1024", "2048", "4096", "8192+" };
     var total: u64 = 0;
@@ -1122,6 +1211,26 @@ fn loadDump(dump: *nn.Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8
         std.process.exit(1);
     }
     std.debug.print("dump {s}: {d} deep afterstates\n", .{ path, dump.len });
+}
+
+/// Mid-depth checkpoint pool for the shallow-start share. Same file format as `loadDump`, but the
+/// class is a range inside the file, not the whole buffer: a pool with no shallow entry is an error
+/// because the start share would silently fall back to openings.
+fn loadShallowDump(dump: *nn.Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) void {
+    dump.loadShallow(io, gpa, path) catch |err| {
+        std.debug.print("error: cannot read shallow dump {s}: {s}\n{s}", .{ path, @errorName(err), usage });
+        std.process.exit(1);
+    };
+    if (dump.shallow_count == 0) {
+        std.debug.print("error: shallow dump {s} holds no mid-depth checkpoints\n{s}", .{ path, usage });
+        std.process.exit(1);
+    }
+    std.debug.print("shallow dump {s}: {d} checkpoints\n", .{ path, dump.shallow_count });
+}
+
+fn parseShallowPercent(text: ?[]const u8) u8 {
+    const value = text orelse return 0;
+    return std.fmt.parseInt(u8, value, 10) catch 0;
 }
 
 fn parsePairLeafMode(arg: ?[]const u8) ?nn.Mode {
@@ -1201,6 +1310,9 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("GAME2048_THREADS")) |threads| {
         parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
     }
+    if (init.environ_map.get("GAME2048_BATCH_SIZE")) |size| {
+        nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
+    }
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
     const eval_seed: u64 = try cli.argOr(u64, args, 3, default_eval_seed);
@@ -1222,6 +1334,9 @@ pub fn main(init: std.process.Init) !void {
     const variant = @tagName(spec.variant);
     const use_par = spec.variant == .par or par_tail;
     const is_mstd = spec.variant == .mstd;
+    const is_mission = spec.variant == .mission;
+    const is_missionpair = spec.variant == .missionpair;
+    const is_mission_model = is_mission or is_missionpair;
     const is_death = spec.variant == .death;
     const is_oi = spec.variant == .oi;
     const is_oi16 = spec.variant == .oi16;
@@ -1229,7 +1344,7 @@ pub fn main(init: std.process.Init) !void {
     // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
     const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump;
     const is_ft2 = spec.variant == .ft2;
-    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix;
+    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix or is_mission;
     // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
     // reloads the raw weights plus the `<weights_path>.popart` statistics sidecar.
     const is_popart = spec.variant == .popart or spec.variant == .popartresume;
@@ -1269,6 +1384,7 @@ pub fn main(init: std.process.Init) !void {
     const uses_dump = spec.dump;
     const replay_k: usize = try cli.argOr(usize, args, 7, default_replay_k);
     const weights_path: []const u8 = try cli.argOr([]const u8, args, 8, default_weights_path);
+    const mission_base_path: []const u8 = init.environ_map.get("GAME2048_MISSION_BASE") orelse default_weights_path;
     const popart_path: ?[]const u8 = if (is_popart) try std.fmt.allocPrint(init.arena.allocator(), "{s}.popart", .{weights_path}) else null;
     const train_seed: u64 = try cli.argOr(u64, args, 9, default_train_seed);
     // Deep-position buffer. Index 10 must say "par" or "-" (see `parseParFlag`); index 11 is the
@@ -1311,6 +1427,22 @@ pub fn main(init: std.process.Init) !void {
     // the merge multiplier applies to every variant that reached a batched path; the builders never
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
+    // `GAME2048_SHALLOW_DUMP` is the mid-depth pool (`nn.Dump` is ~1 MB, too much for the stack): a
+    // `riskdump` run with `GAME2048_SHALLOW_RECORD=1` fills it, training reads it back with
+    // `GAME2048_SHALLOW_PERCENT`. Both pools live in one file because the classes are disjoint.
+    const shallow = try init.gpa.create(nn.Dump);
+    defer init.gpa.destroy(shallow);
+    shallow.* = .{};
+    const shallow_path = init.environ_map.get("GAME2048_SHALLOW_DUMP");
+    const shallow_record = shallow_path != null and init.environ_map.get("GAME2048_SHALLOW_RECORD") != null;
+    if (shallow_record) {
+        opts.shallow_dump_record = true;
+        opts.shallow_dump = shallow;
+    } else if (shallow_path) |path| {
+        loadShallowDump(shallow, init.io, init.gpa, path);
+        opts.shallow_dump = shallow;
+        opts.shallow_percent = parseShallowPercent(init.environ_map.get("GAME2048_SHALLOW_PERCENT"));
+    }
     // PopArt's EMA is cross-move state, so a merged `par` batch would race on it. Checked before
     // `validateOptions`, whose PopArt arm rejects a non-unit `batch_scale` with the generic usage.
     if (is_popart and use_par) {
@@ -1337,20 +1469,30 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
     }
+    if (is_mission and train_games > 0) {
+        const cwd = try std.process.currentPathAlloc(init.io, init.gpa);
+        defer init.gpa.free(cwd);
+        if (!try missionTrainingPathAllowed(init.gpa, cwd, train_games, weights_path, mission_base_path)) {
+            std.debug.print("mission training requires a candidate weights_path with a distinct filename\n{s}", .{usage});
+            return;
+        }
+    }
     // `dump` is the shared layout plus one slot: index 11 carries the dump path.
     // `par` runs may carry the batch_scale at index 12, after the `-` dump slot.
     // index 13 narrows the eval table to the rows a measurement needs (`0,2`). The variants that
     // own 13 for another parameter are marked `rows = false` in `variant_specs` (including `lam`/`rlam`,
     // whose current double-read is deliberately preserved).
-    const row_spec: ?[]const u8 = if (spec.rows and args.len > 13) args[13] else null;
+    const riskmix_par = spec.variant == .riskmix and use_par;
+    const row_spec: ?[]const u8 = if (spec.rows and args.len > 13 and !riskmix_par) args[13] else null;
     const max_args = maxArgs(spec, row_spec, use_par);
-    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or ((is_pairleaf or is_leaf or is_pairrow) and train_games != 0)) {
+    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null and !(is_mission and train_games == 0)) or ((is_pairleaf or is_leaf or is_pairrow or is_missionpair) and train_games != 0)) {
         std.debug.print("{s}", .{usage});
         return;
     }
     // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
-    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or opts.restart or opts.restart_percent > 0 or opts.distill != null)) {
+    const unsafe_nonrisk_restart = opts.restart or (opts.restart_percent > 0 and !opts.risk_restart);
+    if (use_par and (!parSupported(opts, is_mstd or is_mission) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
@@ -1376,18 +1518,36 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     }
-    if (is_ft2 or is_restart or is_tch) loadDump(&dump, init.io, init.gpa, dump_path.?);
+    if ((is_ft2 or is_restart or is_tch) and !(is_mission and train_games == 0)) {
+        loadDump(&dump, init.io, init.gpa, dump_path.?);
+        if (opts.risk_restart) std.debug.print("risk pool: 2048={d} 4096={d} 8192+={d} (restart {d}%)\n", .{
+            dump.risk_counts[0],
+            dump.risk_counts[1],
+            dump.risk_counts[2],
+            opts.restart_percent,
+        });
+    }
     if (is_dist or is_dson) loadTeachers(teachers, init.io, init.gpa, dump_path.?);
 
     var net: nn.Net = undefined;
-    // `nn.Staged` is 7 nets (~2 MB at the 128/32 default), too much for the stack.
+    var mission_base: nn.Net = undefined;
+    // Multi-net values are heap allocated: even the seven-net `mstd` case is ~2 MB at 128/32.
     const staged = try init.gpa.create(nn.Staged);
     defer init.gpa.destroy(staged);
+    var mission: ?*nn.MissionStaged = null;
+    if (is_mission_model) mission = try init.gpa.create(nn.MissionStaged);
+    defer if (mission) |value| init.gpa.destroy(value);
     const loaded = if (is_mstd)
         try startStaged(staged, init.io, init.gpa, train_games, train_seed, weights_path)
+    else if (is_mission_model)
+        try startMission(mission.?, &mission_base, init.io, init.gpa, train_games, weights_path, mission_base_path)
     else
         try startNet(&net, init.io, init.gpa, train_games, use_resume, train_seed, weights_path);
-    if (loaded) std.debug.print("loaded {s}\n", .{weights_path});
+    if (loaded and is_mission and train_games > 0) {
+        std.debug.print("cloned {d} mission nets from {s}\n", .{ nn.mission_count, mission_base_path });
+    } else if (loaded) {
+        std.debug.print("loaded {s}\n", .{weights_path});
+    }
     if (is_popart_resume) {
         try popart_state.load(init.io, init.gpa, popart_path.?);
         std.debug.print("loaded PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
@@ -1435,7 +1595,22 @@ pub fn main(init: std.process.Init) !void {
         var last_score: u64 = 0;
         var total_moves: u64 = 0;
         var diag: nn.Diag = .{};
-        if (is_mstd) {
+        var mission_diag: nn.MissionDiag = .{};
+        if (is_mission) {
+            for (0..train_games) |g| {
+                const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
+                const game = nn.trainGameMissionOpts(mission.?, rng.random(), learning_rate * (1 - 0.9 * frac), if (want_diag) &diag else null, if (want_diag) &mission_diag else null, opts);
+                last_score = game.score;
+                total_moves += game.moves;
+                if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
+                if (game.capped) return moveCap(g + 1, train_games, game.moves, opts.move_cap, weights_path);
+                if (!missionFinite(mission.?)) return diverged(g + 1, train_games, weights_path);
+                if ((g + 1) % 5000 == 0) {
+                    std.debug.print("train {d}/{d} last game score {d}\n", .{ g + 1, train_games, last_score });
+                    try mission.?.saveFile(init.io, init.gpa, weights_path);
+                }
+            }
+        } else if (is_mstd) {
             for (0..train_games) |g| {
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 const game = nn.trainGameStagedOpts(staged, rng.random(), learning_rate * (1 - 0.9 * frac), opts);
@@ -1496,7 +1671,7 @@ pub fn main(init: std.process.Init) !void {
         const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         const variant_label = label: {
             // `clip` has two ceilings, so the log names the one that ran.
-            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix) try std.fmt.allocPrint(init.arena.allocator(), "riskmix:{d}", .{opts.restart_percent}) else variant;
+            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix or is_mission) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{d}", .{ variant, opts.restart_percent }) else variant;
             break :label if (par_tail) try std.fmt.allocPrint(init.arena.allocator(), "{s}+par", .{base_label}) else base_label;
         };
         std.debug.print("trained {d} games, {d} moves in {d:.1} s (lr={d}, seed={d}, variant={s})\n", .{
@@ -1518,14 +1693,22 @@ pub fn main(init: std.process.Init) !void {
             popart_state.value_updates,
         });
         if (want_diag and !is_mstd) printDiag(&diag);
+        if (want_diag and is_mission) printMissionDiag(&mission_diag);
+        if (is_mission) printMissionProtection(mission.?, &mission_base);
         if (is_dist or is_dson) std.debug.print("distill: {d} teacher samples, {d} regression steps\n", .{ teachers.len, teachers.draws });
         if (is_dump) {
             const path = dump_path.?;
             try dump.save(init.io, init.gpa, path);
             std.debug.print("dump: {d} deep afterstates ({d} dropped) -> {s}\n", .{ dump.len, dump.dropped, path });
+            if (opts.shallow_dump_record) if (shallow_path) |shallow_file| {
+                try shallow.saveShallow(init.io, init.gpa, shallow_file);
+                std.debug.print("shallow dump: {d} checkpoints ({d} dropped) -> {s}\n", .{ shallow.shallow_count, shallow.shallow_dropped, shallow_file });
+            };
         }
         if (is_mstd) {
             try staged.saveFile(init.io, init.gpa, weights_path);
+        } else if (is_mission) {
+            try mission.?.saveFile(init.io, init.gpa, weights_path);
         } else {
             try nn.save(&net, init.io, weights_path);
             if (is_popart) try popart_state.save(init.io, popart_path.?);
@@ -1561,13 +1744,21 @@ pub fn main(init: std.process.Init) !void {
     // the box (#92), so the root pool is for the single-game path. An explicit
     // `GAME2048_ROOT_THREADS=1` still wins, so a measurement can turn the pool off for one game.
     if (games > 1) nn.root_pool_enabled = false;
-    // `mstd` evaluates through the staged value, everything else through the single net — unless
-    // the build asks for f32 weights, in which case the eval runs exactly what `solver.nnValue`
-    // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
+    // Multi-net models use the same selector in evaluation as in TD training. Release builds take
+    // the f32 path, matching `solver.nnValue` and including conversion cost only once before play.
     var net32: nn.Net32 = undefined;
+    const mission32: ?*nn.MissionStaged32 = if (comptime nn.f32_weights) if (is_mission_model)
+        try init.gpa.create(nn.MissionStaged32)
+    else
+        null else null;
+    defer if (mission32) |value| init.gpa.destroy(value);
+    if (mission32) |value| value.initFrom(mission.?);
     const eval_value: nn.Value = if (is_mstd)
         .{ .staged = staged }
-    else if (comptime nn.f32_weights) blk: {
+    else if (is_mission_model) blk: {
+        if (comptime nn.f32_weights) break :blk .{ .mission32 = mission32.? };
+        break :blk .{ .mission = mission.? };
+    } else if (comptime nn.f32_weights) blk: {
         net32 = nn.toF32(&net);
         break :blk .{ .f32 = &net32 };
     } else .{ .single = &net };
@@ -1580,7 +1771,21 @@ pub fn main(init: std.process.Init) !void {
     var net32_b: nn.Net32 = undefined;
     var pair_ens: nn.Pair = undefined;
     var pair_ens32: nn.Pair32 = undefined;
-    const pair_b_value: nn.Value = if (is_pairw or is_pairesn) blk: {
+    var pair_a_value: nn.Value = eval_value;
+    var pair_b_value: nn.Value = eval_value;
+    if (is_missionpair) {
+        if (args.len <= 11) {
+            std.debug.print("missionpair needs the shared control path after the `-` par slot\n{s}", .{usage});
+            return;
+        }
+        try nn.load(&net_b, init.io, init.gpa, args[11]);
+        if (comptime nn.f32_weights) {
+            net32_b = nn.toF32(&net_b);
+            pair_a_value = .{ .f32 = &net32_b };
+        } else {
+            pair_a_value = .{ .single = &net_b };
+        }
+    } else if (is_pairw or is_pairesn) {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
             std.debug.print("pairw needs the second weights path after the `-` par slot\n{s}", .{usage});
@@ -1591,16 +1796,17 @@ pub fn main(init: std.process.Init) !void {
             net32_b = nn.toF32(&net_b);
             if (is_pairesn) {
                 pair_ens32 = .{ .a = if (eval_value == .f32) eval_value.f32 else &net32_b, .b = &net32_b };
-                break :blk .{ .pair32 = &pair_ens32 };
+                pair_b_value = .{ .pair32 = &pair_ens32 };
+            } else {
+                pair_b_value = .{ .f32 = &net32_b };
             }
-            break :blk .{ .f32 = &net32_b };
-        }
-        if (is_pairesn) {
+        } else if (is_pairesn) {
             pair_ens = .{ .a = if (eval_value == .single) eval_value.single else &net, .b = &net_b };
-            break :blk .{ .pair = &pair_ens };
+            pair_b_value = .{ .pair = &pair_ens };
+        } else {
+            pair_b_value = .{ .single = &net_b };
         }
-        break :blk .{ .single = &net_b };
-    } else eval_value;
+    }
     var pair_spec_a: ?NnEvalRow = null;
     var pair_spec_b: ?NnEvalRow = null;
     var pair_name_a: []const u8 = "";
@@ -1639,7 +1845,7 @@ pub fn main(init: std.process.Init) !void {
             },
         };
     }
-    if (is_pair or is_pairw or is_pairleaf or is_pairrow or is_pairesn) {
+    if (is_pair or is_pairw or is_missionpair or is_pairleaf or is_pairrow or is_pairesn) {
         const pair_games = eval_games * seed_ranges;
         const spawns = try init.gpa.alloc(nn.Spawn, 20_000);
         defer init.gpa.free(spawns);
@@ -1655,6 +1861,8 @@ pub fn main(init: std.process.Init) !void {
         var b_score: u64 = 0;
         var a_leaves: u64 = 0;
         var b_leaves: u64 = 0;
+        var a_reach_4096: usize = 0;
+        var b_reach_4096: usize = 0;
         var a_reach_8192: usize = 0;
         var b_reach_8192: usize = 0;
         for (0..pair_games) |i| {
@@ -1664,16 +1872,16 @@ pub fn main(init: std.process.Init) !void {
             const pair_opts_a = if (is_pairrow) evaluationOptions(pair_spec_a.?.opts, extended_time) else opts;
             const pair_opts_b = if (is_pairrow) evaluationOptions(pair_spec_b.?.opts, extended_time) else if (is_pairleaf) evaluationOptions(.{ .omit_leaf_reward = true }, extended_time) else opts;
             const a = if (is_pairrow)
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_a.?.mode, &tape, pair_opts_a)
+                nn.playTapedValueOpts(pair_a_value, pair_rng.random(), pair_spec_a.?.mode, &tape, pair_opts_a)
             else
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_mode, &tape, pair_opts_a);
+                nn.playTapedValueOpts(pair_a_value, pair_rng.random(), pair_mode, &tape, pair_opts_a);
             const a_ns_i: u64 = @intCast(a_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds());
             if (a.timed_out) return evalTimeLimit(if (is_pairrow) pair_name_a else "A", i, a, extended_time);
             var replay = nn.Tape.initReplay(spawns[0..tape.len]);
             const b_start = std.Io.Clock.awake.now(init.io);
             const b = if (is_pairrow)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_b.?.mode, &replay, pair_opts_b)
-            else if (is_pairw or is_pairesn)
+            else if (is_pairw or is_missionpair or is_pairesn)
                 nn.playTapedValueOpts(pair_b_value, pair_rng.random(), .deep, &replay, pair_opts_b)
             else if (is_pairleaf)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), leaf_mode, &replay, pair_opts_b)
@@ -1690,6 +1898,8 @@ pub fn main(init: std.process.Init) !void {
             b_score += b.score;
             a_leaves += a.leaves;
             b_leaves += b.leaves;
+            if (a.max_tile >= 4096) a_reach_4096 += 1;
+            if (b.max_tile >= 4096) b_reach_4096 += 1;
             if (a.max_tile >= 8192) a_reach_8192 += 1;
             if (b.max_tile >= 8192) b_reach_8192 += 1;
             if (is_pairrow) {
@@ -1703,14 +1913,16 @@ pub fn main(init: std.process.Init) !void {
         const st = nn.pairStats(diffs);
         const elapsed = start_pair.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         std.debug.print("pair A vs B: games={d} mean diff={d:.1} ± {d:.1} (stderr) better={d} worse={d} elapsed={d:.1} s\n", .{ st.games, st.mean, st.stderr, st.better, st.worse, @as(f64, @floatFromInt(elapsed)) / 1e9 });
-        if (is_pairrow) {
+        if (is_pairrow or is_pairw or is_missionpair or is_pairesn) {
             const n: f64 = @floatFromInt(pair_games);
             const a_ms = @as(f64, @floatFromInt(a_ns)) / 1e6 / @as(f64, @floatFromInt(a_moves));
             const b_ms = @as(f64, @floatFromInt(b_ns)) / 1e6 / @as(f64, @floatFromInt(b_moves));
             const a_lpm = @as(f64, @floatFromInt(a_leaves)) / @as(f64, @floatFromInt(a_moves));
             const b_lpm = @as(f64, @floatFromInt(b_leaves)) / @as(f64, @floatFromInt(b_moves));
-            std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, pair_games, a_lpm, a_ms });
-            std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, pair_games, b_lpm, b_ms });
+            const label_a = if (is_pairrow) pair_name_a else if (is_missionpair) "shared" else "weights_path";
+            const label_b = if (is_pairrow) pair_name_b else if (is_missionpair) "mission" else "candidate";
+            std.debug.print("pair A={s}: avg={d:.1} reach4096={d}/{d} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ label_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_4096, pair_games, a_reach_8192, pair_games, a_lpm, a_ms });
+            std.debug.print("pair B={s}: avg={d:.1} reach4096={d}/{d} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ label_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_4096, pair_games, b_reach_8192, pair_games, b_lpm, b_ms });
         }
         return;
     }
@@ -1878,10 +2090,17 @@ test "train seed argument (position 9) is optional and defaults to 1" {
     try std.testing.expectError(error.InvalidCharacter, cli.argOr(u64, &[_][]const u8{ "nn", "0", "20", "2000", "0.003", "-", "base", "30", "x.bin", "x" }, 9, default_train_seed));
 }
 
-/// `mstd` keeps seven nets, so the divergence check has to look at every stage.
+/// Multi-net variants need a finite check over every independently trained member.
 fn stagedFinite(staged: *const nn.Staged) bool {
     for (0..nn.stage_count) |k| {
         if (!nn.weightsFinite(&staged.nets[k])) return false;
+    }
+    return true;
+}
+
+fn missionFinite(mission: *const nn.MissionStaged) bool {
+    for (0..nn.mission_count) |k| {
+        if (!nn.weightsFinite(&mission.nets[k])) return false;
     }
     return true;
 }
@@ -1949,8 +2168,10 @@ test "omitted train seed trains seed 1 and matches the recorded checksum" {
     const net_default = trainSeedWeights(try cli.argOr(u64, &no_args, 9, default_train_seed), 5);
     const net_seed1 = trainSeedWeights(1, 5);
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_seed1), std.mem.asBytes(&net_default));
-    // re-recorded at : the shipped width changed (64/32 -> 128/32), so the same 5 games land elsewhere
-    try std.testing.expectEqual(@as(u32, 3379822721), std.hash.Crc32.hash(std.mem.asBytes(&net_default)));
+    // SIMD changes floating-point association by one ulp, so each arithmetic recipe has its own
+    // checksum. Both values still preserve the trained-model policy and score checks.
+    const checksum: u32 = if (nn.simd_enabled) 718558385 else 3379822721;
+    try std.testing.expectEqual(checksum, std.hash.Crc32.hash(std.mem.asBytes(&net_default)));
 }
 
 test "different train seeds produce different weights" {
@@ -2022,6 +2243,15 @@ test "PopArt training cannot overwrite shipped weights (#289)" {
     try std.testing.expect(try popartTrainingPathAllowed(std.testing.allocator, cwd, false, 1, default_weights_path));
 }
 
+test "mission training cannot overwrite shipped or source weights (#397)" {
+    const cwd = "/repo";
+    try std.testing.expect(!(try missionTrainingPathAllowed(std.testing.allocator, cwd, 1, default_weights_path, "/tmp/base.bin")));
+    try std.testing.expect(!(try missionTrainingPathAllowed(std.testing.allocator, cwd, 1, "/other/repo/ai/solver/nn_weights.bin", "/tmp/base.bin")));
+    try std.testing.expect(!(try missionTrainingPathAllowed(std.testing.allocator, cwd, 1, "/tmp/base.bin", "/tmp/base.bin")));
+    try std.testing.expect(try missionTrainingPathAllowed(std.testing.allocator, cwd, 0, default_weights_path, "/tmp/base.bin"));
+    try std.testing.expect(try missionTrainingPathAllowed(std.testing.allocator, cwd, 1, "/tmp/mission.bin", "/tmp/base.bin"));
+}
+
 test "usage text lists the nstep variant" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "nstep   (#84") != null);
 }
@@ -2040,6 +2270,14 @@ test "par flag is off without arg 10 and on with the literal par" {
     // "-" is the explicit "no par" placeholder that uses to reach the dump path
     const dash = [_][]const u8{ "nn", "2000", "20", "2000", "0.003", "-", "dump", "30", "x.bin", "3", "-", "x.dmp" };
     try std.testing.expect(!try parseParFlag(&dash));
+}
+
+test "parallel training batch size honors the configured cap" {
+    const old = nn.train_batch_size_limit;
+    defer nn.train_batch_size_limit = old;
+    nn.train_batch_size_limit = 4;
+    try std.testing.expect(nn.trainBatchSize() <= 4);
+    try std.testing.expect(nn.trainBatchSize() >= 1);
 }
 
 test "omitted batch_scale is the sqrt rule, '-' is the old mean (#203)" {
@@ -2328,14 +2566,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",     "backward",  "replay",    "tnet",      "priority", "midgame", "midmix",    "sym",
-        "symlam",   "symbatch",  "rsym",      "rtgt",      "td1t",     "explore", "explore20", "open8",
-        "nstep",    "death",     "t2",        "p2",        "tp2",      "d2",      "d3",        "dumpp2",
-        "tch",      "tchadd",    "dist",      "dson",      "oi",       "oi16",    "resume",    "mstd",
-        "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",   "riskmix25", "riskmix",
-        "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",   "pairesn",   "pairleaf",
-        "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",    "popart",    "popartresume",
-        "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",    "backward",     "replay",   "tnet",      "priority",  "midgame",   "midmix",    "sym",
+        "symlam",  "symbatch",     "rsym",     "rtgt",      "td1t",      "explore",   "explore20", "open8",
+        "nstep",   "death",        "t2",       "p2",        "tp2",       "d2",        "d3",        "dumpp2",
+        "tch",     "tchadd",       "dist",     "dson",      "oi",        "oi16",      "resume",    "mstd",
+        "mission", "dump",         "riskdump", "ft2",       "restart",   "mix10",     "mix25",     "riskmix25",
+        "riskmix", "adam",         "tailw",    "clamp",     "shape",     "clip",      "pairw",     "missionpair",
+        "pairesn", "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",       "rlam",
+        "popart",  "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2354,7 +2592,7 @@ test "variant table resume and dump sets match the old hand lists (#314)" {
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
+        "mission", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2378,7 +2616,7 @@ test "variant table resume and dump sets match the old hand lists (#314)" {
 
 test "variant table rows flag matches the old row_spec exclusion (#314)" {
     const no_rows = [_][]const u8{
-        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "pair", "pairleaf", "pairrow", "pairesn",
+        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "missionpair", "pair", "pairleaf", "pairrow", "pairesn",
     };
     var no_rows_count: usize = 0;
     for (variant_specs) |spec| {
@@ -2429,6 +2667,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "resume", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "resumep2", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "mstd", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
+        .{ .name = "mission", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "dump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskdump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "ft2", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
@@ -2436,13 +2675,14 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "mix10", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "mix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskmix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
-        .{ .name = "riskmix", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
+        .{ .name = "riskmix", .no_rows = 13, .no_rows_par = 14, .rows = 14 },
         .{ .name = "adam", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "tailw", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clamp", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "shape", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clip", .no_rows = 15, .no_rows_par = 15, .rows = null },
         .{ .name = "pairw", .no_rows = 12, .no_rows_par = 13, .rows = null },
+        .{ .name = "missionpair", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairleaf", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairesn", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairrow", .no_rows = 13, .no_rows_par = 13, .rows = null },
@@ -2501,6 +2741,15 @@ test "riskmix reads an explicit restart percentage" {
     try std.testing.expectEqual(@as(u8, 100), try parseRestartPercent(&edge_args));
     edge_args[12] = "101";
     try std.testing.expectError(error.InvalidRestartPercent, parseRestartPercent(&edge_args));
+}
+
+test "riskmix reads percentage after parallel batch scale" {
+    const args = [_][]const u8{
+        "nn", "100", "0", "0", "0.0003", "1", "riskmix", "30", "weights", "1", "par", "dump", "2.8284271247461903", "40",
+    };
+    try std.testing.expectEqual(@as(u8, 40), try parseRestartPercent(&args));
+    const spec = findVariant("riskmix").?;
+    try std.testing.expectEqual(@as(usize, 14), maxArgs(spec, null, true));
 }
 
 test "an unknown variant keeps the old parse order and usage path (#314)" {
@@ -2607,6 +2856,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "resume", .opts = .{} },
         .{ .name = "resumep2", .opts = .{ .selfplay = .deep2 } },
         .{ .name = "mstd", .opts = .{} },
+        .{ .name = "mission", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "dump", .opts = .{ .dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "riskdump", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "ft2", .opts = .{ .deep_mix = true, .dump = &fixture.dump, .deep_every = 1 } },
@@ -2621,6 +2871,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "shape", .opts = .{ .shape_c = 1 } },
         .{ .name = "clip", .opts = .{ .grad_clip = default_clip_cap } },
         .{ .name = "pairw", .opts = .{} },
+        .{ .name = "missionpair", .opts = .{} },
         .{ .name = "pairleaf", .opts = .{} },
         .{ .name = "pairesn", .opts = .{} },
         .{ .name = "pairrow", .opts = .{} },

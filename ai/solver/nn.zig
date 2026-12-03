@@ -22,6 +22,7 @@ pub const h2_size: u32 = width.h2;
 /// training / deep-search regression test starts with `if (!slow_tests) return error.SkipZigTest;`
 /// so it runs only in CI (`gate.sh all`). Re-exported by `solver` for the targets that import it.
 pub const slow_tests = width.slow_tests;
+pub const simd_enabled = width.simd;
 /// Hand-engineered global board features: 0 (the default build) keeps the 256 one-hot inputs and the current
 /// weights file; `zig build nn -Dfeat=6` adds the first `feature_count` of `feature_all` as extra input rows
 /// (`Net.wf`), so the net need not learn empty-count/monotonicity from scratch.
@@ -233,14 +234,14 @@ fn accumulateRowsSimd(dst: []f64, src: []const f64) void {
     while (i < dst.len) : (i += 1) dst[i] += src[i];
 }
 
-/// f64x4 dot product: the vector lanes keep their own partial sums, the tail is scalar.
+/// f64x8 dot product: compiler-lowered to two hardware vector ops while halving loop overhead.
 fn dotSimd(a: []const f64, b: []const f64) f64 {
-    const V = @Vector(4, f64);
+    const V = @Vector(8, f64);
     var acc: V = @splat(0);
     var i: usize = 0;
-    while (i + 4 <= a.len) : (i += 4) {
-        const x: V = a[i..][0..4].*;
-        const y: V = b[i..][0..4].*;
+    while (i + 8 <= a.len) : (i += 8) {
+        const x: V = a[i..][0..8].*;
+        const y: V = b[i..][0..8].*;
         acc += x * y;
     }
     var sum: f64 = @reduce(.Add, acc);
@@ -250,8 +251,10 @@ fn dotSimd(a: []const f64, b: []const f64) f64 {
 
 /// Afterstate value estimate (scalar, unit-scale). Fills `cache` for a following `train`.
 pub fn forward(net: *const Net, board: Board, cache: *Cache) f64 {
-    const mode: ForwardMode = if (width.simd) .simd else .scalar;
-    return forwardImpl(net, board, cache, mode, mode);
+    return if (width.simd)
+        forwardImpl(net, board, cache, .leaf, .simd)
+    else
+        forwardImpl(net, board, cache, .scalar, .scalar);
 }
 
 /// How the first layer's row add and the second layer's dot are computed.
@@ -294,18 +297,23 @@ fn dotLeaf(a: []const f64, b: []const f64) f64 {
 
 /// The leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator, so
 /// the chunk is four 4-long chains instead of one 16-long chain of dependent adds.
-fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64) void {
-    const V = @Vector(4, f64);
+fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64, a1: *[h1_size]f64) void {
+    const V = @Vector(16, f64);
     const rows_per_lane = core.BoardCellCount / 4;
-    for (0..h1_size / 4) |chunk| {
-        const c = chunk * 4;
-        var acc: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+    for (0..h1_size / 16) |chunk| {
+        const c = chunk * 16;
+        var acc: [4]V = .{ net.b1[c..][0..16].*, @splat(0), @splat(0), @splat(0) };
         inline for (0..rows_per_lane) |k| {
             inline for (0..4) |lane| {
-                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..4].*);
+                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..16].*);
             }
         }
-        z1[c..][0..4].* = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        z1[c..][0..16].* = z;
+        a1[c..][0..16].* = if (comptime leaky == 0)
+            @max(z, @as(V, @splat(0)))
+        else
+            @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
     }
 }
 
@@ -315,7 +323,7 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         cache.rows[cell] = cell * levels + levelOf(value);
     }
     switch (rows_mode) {
-        .leaf => layer1Leaf(net, &cache.rows, &cache.z1),
+        .leaf => layer1Leaf(net, &cache.rows, &cache.z1, &cache.a1),
         .scalar, .simd => {
             cache.z1 = net.b1;
             for (cache.rows) |row| {
@@ -331,10 +339,36 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         cache.feat = features(board);
         for (cache.feat, 0..) |f, k| {
             if (f == 0) continue;
-            for (0..h1_size) |i| cache.z1[i] += net.wf[k][i] * f;
+            if (comptime width.simd) {
+                const V = @Vector(4, f64);
+                const scale: V = @splat(f);
+                var i: usize = 0;
+                while (i + 4 <= h1_size) : (i += 4) {
+                    const z: V = cache.z1[i..][0..4].*;
+                    const weight: V = net.wf[k][i..][0..4].*;
+                    cache.z1[i..][0..4].* = z + weight * scale;
+                }
+            } else {
+                for (0..h1_size) |i| cache.z1[i] += net.wf[k][i] * f;
+            }
         }
     }
-    for (0..h1_size) |i| cache.a1[i] = act(cache.z1[i]);
+    if (comptime width.simd) {
+        if (comptime rows_mode != .leaf or feature_count != 0) {
+            const V = @Vector(4, f64);
+            var i: usize = 0;
+            while (i + 4 <= h1_size) : (i += 4) {
+                const z: V = cache.z1[i..][0..4].*;
+                const a: V = if (comptime leaky == 0)
+                    @max(z, @as(V, @splat(0)))
+                else
+                    @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
+                cache.a1[i..][0..4].* = a;
+            }
+        }
+    } else {
+        for (0..h1_size) |i| cache.a1[i] = act(cache.z1[i]);
+    }
 
     var out = net.b3;
     for (0..h2_size) |j| {
@@ -348,8 +382,9 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         }
         cache.z2[j] = z;
         cache.a2[j] = act(z);
-        out += net.w3[j] * cache.a2[j];
+        if (comptime dot_mode == .scalar) out += net.w3[j] * cache.a2[j];
     }
+    if (comptime dot_mode != .scalar) out += dotSimd(&net.w3, &cache.a2);
     cache.out = out;
     return out;
 }
@@ -370,19 +405,121 @@ fn capStep(delta: f64, cap: f64) f64 {
 pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
     const d = cache.out - target;
     var dz2: [h2_size]f64 = undefined;
-    var da1 = std.mem.zeroes([h1_size]f64);
+    var da1: [h1_size]f64 = undefined;
+    if (comptime width.simd) {
+        const V = @Vector(8, f64);
+        const dvec: V = @splat(d);
+        var i: usize = 0;
+        while (i + 8 <= h2_size) : (i += 8) {
+            const z: V = cache.z2[i..][0..8].*;
+            const weight: V = net.w3[i..][0..8].*;
+            const upstream = dvec * weight;
+            dz2[i..][0..8].* = if (comptime leaky == 0)
+                @select(f64, z > @as(V, @splat(0)), upstream, @as(V, @splat(0)))
+            else
+                @select(f64, z > @as(V, @splat(0)), upstream, upstream * @as(V, @splat(leaky)));
+        }
+    } else {
+        for (0..h2_size) |j| dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
+    }
     for (0..h2_size) |j| {
-        dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
-        for (0..h1_size) |i| da1[i] += net.w2[j][i] * dz2[j];
+        if (comptime width.simd) {
+            const V = @Vector(8, f64);
+            const scale: V = @splat(dz2[j]);
+            const rate: V = @splat(lr * dz2[j]);
+            var i: usize = 0;
+            while (i + 8 <= h1_size) : (i += 8) {
+                const weight: V = net.w2[j][i..][0..8].*;
+                const activation: V = cache.a1[i..][0..8].*;
+                if (j == 0) {
+                    da1[i..][0..8].* = weight * scale;
+                } else {
+                    const acc: V = da1[i..][0..8].*;
+                    da1[i..][0..8].* = acc + weight * scale;
+                }
+                if (step_clip <= 0) net.w2[j][i..][0..8].* = weight - rate * activation;
+            }
+        } else {
+            if (j == 0) {
+                for (0..h1_size) |i| da1[i] = net.w2[j][i] * dz2[j];
+            } else {
+                for (0..h1_size) |i| da1[i] += net.w2[j][i] * dz2[j];
+            }
+        }
     }
 
     net.b3 -= capStep(lr * d, step_clip);
+    if (comptime width.simd) {
+        if (step_clip <= 0) {
+            const V = @Vector(8, f64);
+            const rate: V = @splat(lr * d);
+            const lr_vec: V = @splat(lr);
+            var j: usize = 0;
+            while (j + 8 <= h2_size) : (j += 8) {
+                const w3: V = net.w3[j..][0..8].*;
+                const b2: V = net.b2[j..][0..8].*;
+                const a2: V = cache.a2[j..][0..8].*;
+                const grad2: V = dz2[j..][0..8].*;
+                net.w3[j..][0..8].* = w3 - rate * a2;
+                net.b2[j..][0..8].* = b2 - lr_vec * grad2;
+            }
+        }
+    }
     for (0..h2_size) |j| {
-        net.w3[j] -= capStep(lr * d * cache.a2[j], step_clip);
-        net.b2[j] -= capStep(lr * dz2[j], step_clip);
-        for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
+        if (comptime width.simd) {
+            if (step_clip > 0) {
+                net.w3[j] -= capStep(lr * d * cache.a2[j], step_clip);
+                net.b2[j] -= capStep(lr * dz2[j], step_clip);
+                for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
+            }
+        } else {
+            net.w3[j] -= capStep(lr * d * cache.a2[j], step_clip);
+            net.b2[j] -= capStep(lr * dz2[j], step_clip);
+            for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
+        }
     }
 
+    if (comptime width.simd) {
+        if (step_clip <= 0) {
+            const V = @Vector(8, f64);
+            var step: [h1_size]f64 = undefined;
+            const lr_vec: V = @splat(lr);
+            var i: usize = 0;
+            while (i + 8 <= h1_size) : (i += 8) {
+                const z: V = cache.z1[i..][0..8].*;
+                const grad: V = da1[i..][0..8].*;
+                const active_grad: V = if (comptime leaky == 0)
+                    @select(f64, z > @as(V, @splat(0)), grad, @as(V, @splat(0)))
+                else
+                    @select(f64, z > @as(V, @splat(0)), grad, grad * @as(V, @splat(leaky)));
+                const delta = lr_vec * active_grad;
+                step[i..][0..8].* = delta;
+                const bias: V = net.b1[i..][0..8].*;
+                net.b1[i..][0..8].* = bias - delta;
+            }
+            i = 0;
+            for (cache.rows) |row| {
+                i = 0;
+                while (i + 8 <= h1_size) : (i += 8) {
+                    const weight: V = net.w1[row][i..][0..8].*;
+                    const delta: V = step[i..][0..8].*;
+                    net.w1[row][i..][0..8].* = weight - delta;
+                }
+            }
+            if (comptime feature_count > 0) {
+                for (0..feature_count) |k| if (cache.feat[k] != 0) {
+                    const scale: V = @splat(cache.feat[k]);
+                    i = 0;
+                    while (i + 8 <= h1_size) : (i += 8) {
+                        const weight: V = net.wf[k][i..][0..8].*;
+                        const delta: V = step[i..][0..8].*;
+                        net.wf[k][i..][0..8].* = weight - delta * scale;
+                    }
+                };
+            }
+            return;
+        }
+    }
     for (0..h1_size) |i| {
         const dz1 = actGrad(cache.z1[i], da1[i]);
         net.b1[i] -= capStep(lr * dz1, step_clip);
@@ -540,6 +677,37 @@ pub fn applyAdam(net: *Net, g: *const Net, state: *Adam, lr: f64) void {
 /// Boundaries: 0..2, 3..4, 5..6, 7..8, 9..10, 11..12, 13..16 empties.
 pub const stage_count: usize = 7;
 
+/// One mission per next tile level. A mission is the highest active support in the board's tile
+/// ladder: reserve one largest tile as the completed anchor, then look at the next occupied level.
+/// A single support tile asks for another tile of the same level; two or more can already merge,
+/// so the mission is the level above. If the largest level itself has a pair, it is immediately
+/// mergeable and becomes the support rather than an anchor. The 16th input level is the cap used by
+/// the network, so every mission is in the input's representable range.
+pub const mission_count: usize = levels;
+
+pub fn missionOf(board: Board) usize {
+    var counts: [mission_count]usize = @splat(0);
+    var max_level: usize = 0;
+    for (board) |row| for (row) |tile| if (tile != 0) {
+        const level = levelOf(tile);
+        counts[level] += 1;
+        max_level = @max(max_level, level);
+    };
+    if (max_level == 0) return 0;
+    if (counts[max_level] >= 2) return @min(max_level + 1, mission_count - 1);
+
+    var support = max_level;
+    while (support > 0) {
+        support -= 1;
+        if (counts[support] == 0) continue;
+        return if (counts[support] >= 2)
+            @min(support + 1, mission_count - 1)
+        else
+            support;
+    }
+    return max_level;
+}
+
 pub fn stageOfEmpties(empties: usize) usize {
     return switch (empties) {
         0...2 => 0,
@@ -565,7 +733,16 @@ pub const Pair = struct { a: *const Net, b: *const Net };
 /// force a load into f64.
 pub const Pair32 = struct { a: *const Net32, b: *const Net32 };
 
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
+pub const Value = union(enum) {
+    single: *const Net,
+    staged: *const Staged,
+    mission: *const MissionStaged,
+    quantized: *const Quantized,
+    f32: *const Net32,
+    mission32: *const MissionStaged32,
+    pair: *const Pair,
+    pair32: *const Pair32,
+};
 
 threadlocal var pair_cache_a: Cache = undefined;
 threadlocal var pair_cache_b: Cache = undefined;
@@ -576,8 +753,10 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
     return switch (value) {
         .single => |net| forward(net, board, cache),
         .staged => |staged| staged.forward(board),
+        .mission => |mission| mission.forward(board),
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
+        .mission32 => |mission| mission.forward(board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardF32(p.a, board) + forwardF32(p.b, board)),
     };
@@ -648,6 +827,62 @@ pub const Staged = struct {
     }
 };
 
+/// Mission-conditioned TD value: one full MLP per `missionOf` result. All nets begin as exact
+/// copies of the same trained `Net`, but only the afterstate's mission is updated. The bootstrap is
+/// evaluated by the next afterstate's mission, so a mission-boundary value jump remains visible in
+/// the TD error instead of being hidden inside a shared parameter set.
+pub const MissionStaged = struct {
+    nets: [mission_count]Net,
+
+    pub fn initFrom(self: *MissionStaged, base: *const Net) void {
+        for (&self.nets) |*net| net.* = base.*;
+    }
+
+    pub fn stageOf(board: Board) usize {
+        return missionOf(board);
+    }
+
+    pub fn forward(self: *const MissionStaged, board: Board) f64 {
+        var cache: Cache = .{};
+        return netForward(&self.nets[stageOf(board)], board, &cache);
+    }
+
+    pub fn train(self: *MissionStaged, after: Board, next: ?Board, reward: f64, lr: f64) f64 {
+        const stage = stageOf(after);
+        var cache: Cache = .{};
+        const v = netForward(&self.nets[stage], after, &cache);
+        const target = reward + if (next) |n| self.forward(n) else 0;
+        netTrain(&self.nets[stage], &cache, target, lr);
+        return target - v;
+    }
+
+    pub fn saveFile(self: *const MissionStaged, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try gpa.alloc(u8, mission_file_len);
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        blob.writeHeader(&w, mission_file_magic, file_version);
+        for (0..mission_count) |k| writeWeights(&w, &self.nets[k]);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+
+    pub fn loadFile(self: *MissionStaged, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(mission_file_len + 1));
+        defer gpa.free(bytes);
+        try self.parseMission(bytes);
+    }
+
+    fn parseMission(self: *MissionStaged, bytes: []const u8) !void {
+        if (bytes.len != mission_file_len) return error.WrongWeightFileSize;
+        var r = blob.Reader.init(bytes);
+        try blob.readHeader(&r, mission_file_magic, file_version, .{
+            .magic = error.BadWeightMagic,
+            .version = error.UnsupportedWeightVersion,
+            .endian = error.WrongWeightEndianness,
+        });
+        for (0..mission_count) |k| self.nets[k] = try readWeights(&r);
+    }
+};
+
 /// Dihedral symmetry: 8 cell-index permutations, rotations 0..3 then their mirrors 4..7.
 /// `symmetryMap(k, cell)` is the cell that `cell` moves to under transform `k` (k = 0 is identity).
 pub const symmetry_count = 8;
@@ -693,7 +928,7 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
         var next = state;
         const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
-        var cache: Cache = .{};
+        var cache: Cache = undefined;
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         picks[n] = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         n += 1;
@@ -714,7 +949,7 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
         var next = state;
         const moved = next.slideTrusted(d);
         if (!moved.changed) continue;
-        var cache: Cache = .{};
+        var cache: Cache = undefined;
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
         const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
@@ -2743,6 +2978,24 @@ pub const Diag = struct {
     }
 };
 
+/// Per-mission TD diagnostics. The final transition column is game over; all other columns are
+/// the mission selected on the following afterstate. This makes a value discontinuity at a mission
+/// boundary visible without coupling the trainer to score or max-tile buckets.
+pub const MissionDiag = struct {
+    pub const Stat = struct { count: u64 = 0, abs_err: f64 = 0 };
+
+    stats: [mission_count]Stat = @splat(.{}),
+    transitions: [mission_count][mission_count + 1]u64 = @splat(@splat(0)),
+
+    pub fn push(self: *MissionDiag, after: Board, next: ?Board, err: f64) void {
+        const source = missionOf(after);
+        const dest = if (next) |board| missionOf(board) else mission_count;
+        self.stats[source].count += 1;
+        self.stats[source].abs_err += @abs(err);
+        self.transitions[source][dest] += 1;
+    }
+};
+
 /// Thin alias so the existing `nn.countEmpty` callers (training diagnostics, replay buckets) keep
 /// compiling; the scan itself is the core board predicate.
 /// Tiles of 1024 or more on the board: one row of the ladder that `phase_h4b` wants to see before it
@@ -2930,6 +3183,14 @@ pub const Options = struct {
     /// Percentage of games started from `dump`; the rest keep the ordinary on-policy opening.
     /// Zero is bit-identical to the historical path; 100 has the same start source as `restart`.
     restart_percent: u8 = 0,
+    /// Keep mid-depth checkpoints (see `isShallowStart`) in this buffer instead of a risk checkpoint.
+    shallow_dump_record: bool = false,
+    /// Second buffer for the shallow class; written by `shallow_dump_record`, read by `shallow_percent`.
+    shallow_dump: ?*Dump = null,
+    /// Percentage of games started on a drawn shallow checkpoint. Disjoint from `restart_percent`
+    /// (one draw splits `[0, restart_percent)` risk, then `shallow_percent` shallow, rest opening),
+    /// and zero draws nothing, so every existing variant stays bit-identical.
+    shallow_percent: u8 = 0,
     /// Average every search leaf (`Search.leaf`) over the 8 dihedral transforms of the board instead of
     /// one forward pass: less evaluation noise at 8x the leaf cost. The 1-ply modes (`.greedy`/`.chance`)
     /// have no `Search` and are unchanged.
@@ -3011,7 +3272,7 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
 /// bound on one game, not an update, so it is carried over.
@@ -3028,6 +3289,8 @@ fn expectedSpawnIsPlainTd1(opts: Options) bool {
 
 pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.restart_percent > 100) return error.RestartPercentOutOfRange;
+    if (@as(u16, opts.restart_percent) + opts.shallow_percent > 100) return error.RestartPercentOutOfRange;
+    if (opts.shallow_percent > 0 and opts.shallow_dump == null) return error.ShallowStartNeedsDump;
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
     if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
@@ -3036,6 +3299,7 @@ pub fn validateOptions(opts: Options) OptionsError!void {
         opts.target_net != null or opts.death or opts.teacher != null or
         opts.distill != null or opts.distill_only or opts.deep_mix or opts.dump_record or opts.risk_dump_record or
         opts.restart or opts.risk_restart or opts.rsym or opts.rtgt or opts.transpose_updates or opts.lambda > 0 or
+        opts.shallow_dump_record or opts.shallow_percent > 0 or
         opts.target != .td1 or opts.selfplay != .greedy1)
         return error.ShapeRequiresPlainTd1;
 }
@@ -3174,6 +3438,41 @@ fn riskBucket(board: Board) ?usize {
     return 2;
 }
 
+/// Mid-depth checkpoint class for the fast-start experiments: past the opening, not yet low-space.
+/// A 40% deep start skips this whole band, so a minority of starts here is the cheaper half of the
+/// same shortcut: the max tile is one or two merges below the risk classes and the board still has
+/// room to play, which is where a deep start is most likely to teach the wrong shape.
+pub const shallow_min_empties: usize = 9;
+pub const shallow_max_empties: usize = 13;
+pub const shallow_min_tile: core.Tile = 512;
+pub const shallow_max_tile: core.Tile = 1024;
+/// 4096 mid-depth checkpoints: a 40% start share over one training run draws ~1300 of them, with
+/// replacement, so the pool only needs to cover the band, not every board in it.
+pub const shallow_cap: usize = dump_cap / 16;
+/// The band just above `shallow`: one or two merges deeper, still with room to play. Boards here are
+/// only reachable with 7..8 empties (fewer empties means low-space, which is the risk pool's job).
+pub const mid_min_empties: usize = 7;
+pub const mid_max_empties: usize = 8;
+pub const mid_max_tile: core.Tile = 2048;
+pub const mid_cap: usize = shallow_cap;
+pub const shallow_magic = "2048-SHW";
+/// `u32` mid count in front of the entries and a `u64` dropped counter after them.
+const mid_trailer_len = 4 + 8;
+
+fn isMidStart(board: Board) bool {
+    const max = core.maxTile(board);
+    if (max < shallow_min_tile or max > mid_max_tile) return false;
+    const empties = countEmpty(board);
+    return empties >= mid_min_empties and empties <= mid_max_empties;
+}
+
+fn isShallowStart(board: Board) bool {
+    const max = core.maxTile(board);
+    if (max < shallow_min_tile or max > shallow_max_tile) return false;
+    const empties = countEmpty(board);
+    return empties >= shallow_min_empties and empties <= shallow_max_empties;
+}
+
 /// One board as `Dump` and `Teachers` store it: row-major log2 per cell, 0 for empty. Tiles are powers
 /// of two, so `decodeBoard` restores the board exactly.
 fn encodeBoard(board: Board) [dump_entry_len]u8 {
@@ -3202,8 +3501,19 @@ pub const Dump = struct {
     dropped: u64 = 0,
     /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
     risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
+    /// Mid-depth checkpoints (see `isShallowStart`), in their own array so the risk pool above keeps
+    /// exactly the entries it would have had without a shallow pool (`drawRisk` ranks over `entries`).
+    shallow_entries: [shallow_cap][dump_entry_len]u8 = undefined,
+    shallow_count: usize = 0,
+    /// Mid-depth boards seen after the shallow cap filled; they are dropped like `dropped` above.
+    shallow_dropped: u64 = 0,
+    /// The deeper half of the mid-depth band (see `isMidStart`), in its own array so neither half
+    /// crowds out the other.
+    mid_entries: [mid_cap][dump_entry_len]u8 = undefined,
+    mid_count: usize = 0,
+    mid_dropped: u64 = 0,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
-    draws: u64 = 0,
+    draws: std.atomic.Value(u64) = .init(0),
 
     /// Record `board` when its max tile reached `dump_min_tile`; shallower boards are ignored.
     pub fn offer(self: *Dump, board: Board) void {
@@ -3226,6 +3536,27 @@ pub const Dump = struct {
         self.risk_counts[bucket] += 1;
     }
 
+    /// Keep one mid-depth checkpoint per board of that class, to a fixed cap, in a separate array.
+    /// Both halves of the band go through here; each has its own slots.
+    pub fn offerShallow(self: *Dump, board: Board) void {
+        if (isMidStart(board)) {
+            if (self.mid_count == mid_cap) {
+                self.mid_dropped += 1;
+                return;
+            }
+            self.mid_entries[self.mid_count] = encodeBoard(board);
+            self.mid_count += 1;
+            return;
+        }
+        if (!isShallowStart(board)) return;
+        if (self.shallow_count == shallow_cap) {
+            self.shallow_dropped += 1;
+            return;
+        }
+        self.shallow_entries[self.shallow_count] = encodeBoard(board);
+        self.shallow_count += 1;
+    }
+
     pub fn append(self: *Dump, board: Board) void {
         std.debug.assert(self.len < dump_cap);
         self.entries[self.len] = encodeBoard(board);
@@ -3241,7 +3572,7 @@ pub const Dump = struct {
     /// Uniform on purpose: lost with |TD error| and midgame resampling of existing data.
     pub fn draw(self: *Dump, rng: std.Random) Board {
         std.debug.assert(self.len > 0);
-        self.draws += 1;
+        _ = self.draws.fetchAdd(1, .monotonic);
         return self.boardAt(rng.uintLessThan(usize, self.len));
     }
 
@@ -3261,12 +3592,72 @@ pub const Dump = struct {
             const board = self.boardAt(i);
             if (riskBucket(board) != bucket) continue;
             if (rank == 0) {
-                self.draws += 1;
+                _ = self.draws.fetchAdd(1, .monotonic);
                 return board;
             }
             rank -= 1;
         }
         unreachable;
+    }
+
+    /// Uniform draw of one stored mid-depth checkpoint over both halves of the band, counted like
+    /// `drawRisk`. The share of each half is the share of the pool, so a run can lean deeper by
+    /// recording more of those boards.
+    pub fn drawShallow(self: *Dump, rng: std.Random) Board {
+        const total = self.shallow_count + self.mid_count;
+        std.debug.assert(total > 0);
+        _ = self.draws.fetchAdd(1, .monotonic);
+        const index = rng.uintLessThan(usize, total);
+        if (index < self.shallow_count) return decodeBoard(&self.shallow_entries[index]);
+        return decodeBoard(&self.mid_entries[index - self.shallow_count]);
+    }
+
+    /// The shallow pool as its own file, so a run can carry a risk pool and a mid-depth pool without
+    /// either pool's contents depending on the other.
+    pub fn saveShallow(self: *const Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try gpa.alloc(u8, dump_header_len + (self.shallow_count + self.mid_count) * dump_entry_len + mid_trailer_len);
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        w.raw(shallow_magic);
+        w.writeU32(@intCast(self.shallow_count));
+        w.raw(std.mem.sliceAsBytes(self.shallow_entries[0..self.shallow_count]));
+        w.writeU32(@intCast(self.mid_count));
+        w.raw(std.mem.sliceAsBytes(self.mid_entries[0..self.mid_count]));
+        w.writeU64(self.mid_dropped);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+
+    pub fn parseShallow(self: *Dump, bytes: []const u8) !void {
+        self.shallow_count = 0;
+        self.shallow_dropped = 0;
+        self.mid_count = 0;
+        self.mid_dropped = 0;
+        if (bytes.len < dump_header_len) return error.DumpTooShort;
+        var r = blob.Reader.init(bytes);
+        if (!std.mem.eql(u8, try r.take(shallow_magic.len), shallow_magic)) return error.BadDumpMagic;
+        const count = try r.readU32();
+        if (count > shallow_cap) return error.DumpTooLarge;
+        const shallow_len = dump_header_len + @as(usize, count) * dump_entry_len;
+        // A pool recorded before the band had a deeper half is still a valid pool: shallow only.
+        if (bytes.len == shallow_len) {
+            try r.raw(std.mem.sliceAsBytes(self.shallow_entries[0..count]));
+            self.shallow_count = count;
+            return;
+        }
+        try r.raw(std.mem.sliceAsBytes(self.shallow_entries[0..count]));
+        self.shallow_count = count;
+        const mid = try r.readU32();
+        if (mid > mid_cap) return error.DumpTooLarge;
+        if (bytes.len != shallow_len + 4 + @as(usize, mid) * dump_entry_len + 8) return error.WrongDumpFileSize;
+        try r.raw(std.mem.sliceAsBytes(self.mid_entries[0..mid]));
+        self.mid_count = mid;
+        self.mid_dropped = try r.readU64();
+    }
+
+    pub fn loadShallow(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + (shallow_cap + mid_cap) * dump_entry_len + mid_trailer_len + 1));
+        defer gpa.free(bytes);
+        try self.parseShallow(bytes);
     }
 
     fn encodeInto(self: *const Dump, bytes: []u8) void {
@@ -3287,6 +3678,7 @@ pub const Dump = struct {
         self.len = 0;
         self.dropped = 0;
         self.risk_counts = .{ 0, 0, 0 };
+        self.draws.store(0, .monotonic);
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(dump_magic.len), dump_magic)) return error.BadDumpMagic;
@@ -3828,7 +4220,24 @@ fn shouldRestart(percent: u8, draw: u8) bool {
     return percent != 0 and (percent >= 100 or draw < percent);
 }
 
+fn shallowStartState(rng: std.Random, buffer: *Dump) GameState {
+    var state = GameState{ .board = buffer.drawShallow(rng), .score = 0 };
+    _ = state.spawnRandomTile(rng);
+    return state;
+}
+
+/// One draw per game splits the start classes, so `restart_percent` stays the risk share even when a
+/// shallow share is added: `[0, restart_percent)` risk, `[restart_percent, restart_percent +
+/// shallow_percent)` shallow, the rest an ordinary opening.
+fn mixedStartState(rng: std.Random, opts: Options) GameState {
+    const draw: u8 = @intCast(rng.uintLessThan(u8, 100));
+    if (opts.restart or shouldRestart(opts.restart_percent, draw)) return restartState(rng, opts.dump.?, opts.risk_restart);
+    if (@as(u16, draw) < @as(u16, opts.restart_percent) + opts.shallow_percent) return shallowStartState(rng, opts.shallow_dump.?);
+    return GameState.gameStart(rng);
+}
+
 fn trainingStartState(rng: std.Random, opts: Options) GameState {
+    if (opts.shallow_percent > 0) return mixedStartState(rng, opts);
     if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
         opts.restart_percent,
         if (opts.restart_percent >= 100) 0 else @intCast(rng.uintLessThan(u8, 100)),
@@ -3842,17 +4251,21 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
     const vfn: Value = .{ .single = net };
     var state = trainingStartState(rng, opts);
     var pending: ?Pick = null;
-    var cache: Cache = .{};
+    var cache: Cache = undefined;
     var dist_tick: u32 = 0;
     var moves: u32 = 0;
-    var trace: Net = std.mem.zeroes(Net);
+    var trace: Net = undefined;
+    if (opts.lambda > 0) trace = std.mem.zeroes(Net);
     while (true) {
         // See `Options.move_cap`: stop before the search, and before the pending step's update.
         if (opts.move_cap > 0 and moves >= opts.move_cap) {
             if (diag) |d| d.finish();
             return .{ .score = state.score, .moves = moves, .capped = true };
         }
-        if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+        // Checking a monotonic clock on every move is expensive relative to the small 1-ply
+        // network evaluation. Timeout limits are safety bounds, not move-exact accounting: check
+        // at move zero (preserving a zero limit) and once per 64 moves thereafter.
+        if (moves % 64 == 0 and gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             if (diag) |d| d.finish();
             return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
         }
@@ -3878,6 +4291,7 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
         if (opts.dump_record) if (opts.dump) |buffer| {
             if (opts.risk_dump_record) buffer.offerRisk(pick.after) else buffer.offer(pick.after);
         };
+        if (opts.shallow_dump_record) if (opts.shallow_dump) |buffer| buffer.offerShallow(pick.after);
         if (pending) |p| {
             if (!opts.distill_only) {
                 // `state` is still the post-spawn board the pending step led into (this move has not been
@@ -4036,10 +4450,58 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
     return .{ .score = state.score, .moves = moves };
 }
 
-/// Games per parallel training batch: min(cpu count, max_threads), at least 1.
+/// Mission-conditioned counterpart of the serial per-move trainer. It deliberately uses the same
+/// 1-ply move rule, TD(0) timing and mixed-start machinery as the shared control; only value routing
+/// differs. `diag` retains the existing empty/max-tile table while `mission_diag` records the source
+/// mission and every boundary (or terminal) transition.
+pub fn trainGameMissionOpts(
+    mission: *MissionStaged,
+    rng: std.Random,
+    lr: f64,
+    diag: ?*Diag,
+    mission_diag: ?*MissionDiag,
+    opts: Options,
+) GameResult {
+    const start = gameStartTime(opts.game_time_limit_ns);
+    const value: Value = .{ .mission = mission };
+    var state = trainingStartState(rng, opts);
+    var pending: ?Pick = null;
+    var moves: u32 = 0;
+    while (true) {
+        if (opts.move_cap > 0 and moves >= opts.move_cap) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true, .max_tile = core.maxTile(state.board) };
+        }
+        if (moves % 64 == 0 and gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
+        }
+        const pick = pickMoveValue(value, state, opts.death) orelse break;
+        moves += 1;
+        if (pending) |p| {
+            const err = mission.train(p.after, pick.after, p.reward, lr);
+            if (diag) |d| d.push(p.after, @abs(err), pick.value - p.value);
+            if (mission_diag) |d| d.push(p.after, pick.after, err);
+        }
+        pending = pick;
+        _ = state.move(pick.dir, rng);
+    }
+    if (pending) |p| {
+        const err = mission.train(p.after, null, p.reward, lr);
+        if (diag) |d| d.push(p.after, @abs(err), -p.value);
+        if (mission_diag) |d| d.push(p.after, null, err);
+    }
+    if (diag) |d| d.finish();
+    return .{ .score = state.score, .moves = moves, .max_tile = core.maxTile(state.board) };
+}
+
+/// Optional harness cap for parallel training batches; production defaults to the historical 8.
+pub var train_batch_size_limit: usize = 8;
+
+/// Games per parallel training batch: min(cpu count, configured cap, max_threads), at least 1.
 pub fn trainBatchSize() usize {
     const cpus = std.Thread.getCpuCount() catch 1;
-    return @max(1, @min(cpus, parallel.max_threads));
+    return @max(1, @min(cpus, @min(train_batch_size_limit, parallel.max_threads)));
 }
 
 /// Seed for training game `index`; depends only on the game index, not on thread count or batch layout.
@@ -4047,7 +4509,7 @@ pub fn trainingSeed(seed: u64, index: usize) u64 {
     return seed +% @as(u64, @intCast(index));
 }
 
-const BatchGameCtx = struct { net: Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
+const BatchGameCtx = struct { net: *const Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
 
 const BatchGame = struct {
     net: Net,
@@ -4061,7 +4523,7 @@ const BatchGame = struct {
 
 fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
     const game = ctx.first_game + i;
-    var result: BatchGame = .{ .net = ctx.net, .score = 0, .moves = 0 };
+    var result: BatchGame = .{ .net = ctx.net.*, .score = 0, .moves = 0 };
     var rng = std.Random.DefaultPrng.init(trainingSeed(ctx.seed, game));
     const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, ctx.opts);
     result.score = trained.score;
@@ -4133,7 +4595,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     // caps that single step. Capping inside the games would cap 8 sub-steps instead of one.
     thread_opts.step_clip = 0;
     parallel.map(BatchGame, units[0..games], BatchGameCtx{
-        .net = net.*,
+        .net = net,
         .seed = seed,
         .first_game = first_game,
         .lr = lr,
@@ -4173,11 +4635,28 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     };
     if (timed_out_game != null) return outcome;
 
+    const out_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
+    if (opts.adam == null and opts.grad_clip <= 0 and opts.step_clip <= 0) {
+        const first = std.mem.bytesAsSlice(f64, std.mem.asBytes(&units[0].net));
+        const n: f64 = @floatFromInt(games);
+        const scale = opts.batch_scale / n;
+        for (out_w, 0..) |*o, k| {
+            const start = o.*;
+            var delta = first[k] - start;
+            for (units[1..games]) |*u| {
+                const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
+                delta += after[k] - start;
+            }
+            o.* = start + delta * scale;
+        }
+        if (diag) |d| for (units[0..games]) |u| mergeDiag(d, &u.diag);
+        return outcome;
+    }
     const start = net.*;
     const start_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(&start));
-    const out_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
-    for (out_w) |*w| w.* = 0;
-    for (units[0..games]) |*u| {
+    const first = std.mem.bytesAsSlice(f64, std.mem.asBytes(&units[0].net));
+    for (out_w, first, start_w) |*o, v, s| o.* = v - s;
+    for (units[1..games]) |*u| {
         const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
         for (out_w, after, start_w) |*o, v, s| o.* += v - s;
     }
@@ -4243,6 +4722,11 @@ pub const file_len = header_len + @sizeOf(Net);
 /// Staged weight file: the same header with its own 8-byte magic and `stage_count` weight blocks.
 pub const staged_file_magic = "2048-MS\x00";
 pub const staged_file_len = header_len + @sizeOf(Net) * stage_count;
+
+/// Mission weight file: distinct from both single-net and empty-stage files so callers cannot
+/// accidentally feed a mission container to a shared-net evaluator.
+pub const mission_file_magic = "2048-MN\x00";
+pub const mission_file_len = header_len + @sizeOf(Net) * mission_count;
 
 fn writeWeights(w: *blob.Writer, net: *const Net) void {
     for (std.mem.bytesAsSlice(f64, std.mem.asBytes(net))) |weight| w.writeF64(weight);
@@ -4544,6 +5028,18 @@ pub const Net32 = extern struct {
 };
 
 /// Narrow the trained f64 weights once, at conversion time.
+pub const MissionStaged32 = struct {
+    nets: [mission_count]Net32,
+
+    pub fn initFrom(self: *MissionStaged32, mission: *const MissionStaged) void {
+        for (0..mission_count) |k| self.nets[k] = toF32(&mission.nets[k]);
+    }
+
+    pub fn forward(self: *const MissionStaged32, board: Board) f64 {
+        return forwardF32(&self.nets[missionOf(board)], board);
+    }
+};
+
 pub fn toF32(net: *const Net) Net32 {
     var out: Net32 = std.mem.zeroes(Net32);
     for (0..input_count) |r| for (0..h1_size) |i| {
@@ -6154,7 +6650,9 @@ test "search2 target does not double count the last reward (#158)" {
         if (!moved.slide(d).changed) continue;
         best_after = @max(best_after, valueOf(&weights, moved.board));
     }
-    try std.testing.expectEqual(best_after, boot_search.bootValue(state, 0, 1));
+    // the assertion is about rewards, not bits: the max over four `valueOf` calls and the search's
+    // own forward accumulate in different orders, so compare to 1e-12
+    try std.testing.expectApproxEqAbs(best_after, boot_search.bootValue(state, 0, 1), 1e-12);
 }
 
 test "search2 target and deep2 pick price with the current weights, not the shared cache (#228)" {
@@ -6817,6 +7315,214 @@ test "risk Dump accepts reachable low-space 2048 4096 and 8192 checkpoints" {
     try std.testing.expectEqual([_]bool{ true, true, true }, seen);
 }
 
+/// A board with `empties` empty cells and `max` in the last cell, for the shallow-class tests.
+fn shallowFixture(empties: usize, max: core.Tile) Board {
+    var board: Board = @splat(@splat(2));
+    for (0..empties) |cell| board[cell / core.BoardSize][cell % core.BoardSize] = 0;
+    board[core.BoardSize - 1][core.BoardSize - 1] = max;
+    return board;
+}
+
+test "shallow class is max tile 512..1024 with 9..=13 empties" {
+    try std.testing.expect(isShallowStart(shallowFixture(12, 512)));
+    try std.testing.expect(isShallowStart(shallowFixture(9, 1024)));
+    try std.testing.expect(isShallowStart(shallowFixture(13, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(8, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(14, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(12, 2048)));
+    try std.testing.expect(!isShallowStart(shallowFixture(12, 256)));
+    var opening_rng = std.Random.DefaultPrng.init(1);
+    try std.testing.expect(!isShallowStart(GameState.gameStart(opening_rng.random()).board));
+}
+
+test "shallow Dump draws only its own class and stays disjoint from the risk pool" {
+    var dump: Dump = .{};
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 2048;
+    risk_board[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    const shallow_board = shallowFixture(12, 1024);
+    dump.offerRisk(risk_board);
+    dump.offerShallow(shallow_board);
+    dump.offerShallow(risk_board);
+    try std.testing.expectEqual(@as(usize, 1), dump.shallow_count);
+    try std.testing.expectEqual([_]usize{ 1, 0, 0 }, dump.risk_counts);
+
+    var prng = std.Random.DefaultPrng.init(4100);
+    for (0..64) |_| {
+        const drawn = dump.drawShallow(prng.random());
+        try std.testing.expect(isShallowStart(drawn));
+        try std.testing.expectEqual(shallow_board, drawn);
+    }
+    for (0..64) |_| try std.testing.expectEqual(risk_board, dump.drawRisk(prng.random()));
+    try std.testing.expectEqual(@as(u64, 128), dump.draws.load(.monotonic));
+}
+
+test "shallow pool round trips in its own file and rejects the risk dump" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/shallow.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const risk_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/risk.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(risk_path);
+
+    var dump: Dump = .{};
+    const a = shallowFixture(12, 512);
+    const b = shallowFixture(9, 1024);
+    dump.offerShallow(a);
+    dump.offerShallow(b);
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 4096;
+    risk_board[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    dump.offerRisk(risk_board);
+    try std.testing.expectEqual(@as(usize, 2), dump.shallow_count);
+    try std.testing.expectEqual(@as(usize, 1), dump.len);
+    try dump.saveShallow(io, std.testing.allocator, path);
+    try dump.save(io, std.testing.allocator, risk_path);
+
+    var loaded: Dump = .{};
+    try loaded.loadShallow(io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(usize, 2), loaded.shallow_count);
+    try std.testing.expectEqual(a, decodeBoard(&loaded.shallow_entries[0]));
+    try std.testing.expectEqual(b, decodeBoard(&loaded.shallow_entries[1]));
+    // The risk pool is untouched by the shallow file: it still parses as its own buffer.
+    var risk_loaded: Dump = .{};
+    try risk_loaded.load(io, std.testing.allocator, risk_path);
+    try std.testing.expectEqual(@as(usize, 1), risk_loaded.len);
+    try std.testing.expectEqual([_]usize{ 0, 1, 0 }, risk_loaded.risk_counts);
+    try std.testing.expectError(error.BadDumpMagic, loaded.loadShallow(io, std.testing.allocator, risk_path));
+}
+
+test "mid class is max tile 512..2048 with 7..=8 empties and never overlaps shallow" {
+    try std.testing.expect(isMidStart(shallowFixture(7, 512)));
+    try std.testing.expect(isMidStart(shallowFixture(8, 1024)));
+    try std.testing.expect(isMidStart(shallowFixture(8, 2048)));
+    try std.testing.expect(!isMidStart(shallowFixture(6, 1024)));
+    try std.testing.expect(!isMidStart(shallowFixture(9, 1024)));
+    try std.testing.expect(!isMidStart(shallowFixture(8, 4096)));
+    try std.testing.expect(!isMidStart(shallowFixture(8, 256)));
+    for (0..16) |empties| {
+        const board = shallowFixture(empties, 1024);
+        try std.testing.expect(!(isMidStart(board) and isShallowStart(board)));
+    }
+}
+
+test "mid checkpoints get their own slots and mix into the shallow draw" {
+    var dump: Dump = .{};
+    const shallow_board = shallowFixture(12, 1024);
+    const deeper_board = shallowFixture(8, 2048);
+    dump.offerShallow(shallow_board);
+    dump.offerShallow(deeper_board);
+    try std.testing.expectEqual(@as(usize, 1), dump.shallow_count);
+    try std.testing.expectEqual(@as(usize, 1), dump.mid_count);
+    try std.testing.expectEqual(deeper_board, decodeBoard(&dump.mid_entries[0]));
+
+    var prng = std.Random.DefaultPrng.init(4200);
+    var shallow_hits: usize = 0;
+    var mid_hits: usize = 0;
+    for (0..64) |_| {
+        const drawn = dump.drawShallow(prng.random());
+        if (isMidStart(drawn)) mid_hits += 1 else shallow_hits += 1;
+        try std.testing.expect(isMidStart(drawn) or isShallowStart(drawn));
+    }
+    try std.testing.expect(shallow_hits > 0 and mid_hits > 0);
+    try std.testing.expectEqual(@as(u64, 64), dump.draws.load(.monotonic));
+}
+
+test "shallow file round trips both halves and still reads a shallow-only file" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/both.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const old_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/old.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(old_path);
+
+    var dump: Dump = .{};
+    const a = shallowFixture(12, 512);
+    const b = shallowFixture(8, 2048);
+    dump.offerShallow(a);
+    dump.offerShallow(b);
+    try dump.saveShallow(io, std.testing.allocator, path);
+
+    var loaded: Dump = .{};
+    try loaded.loadShallow(io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(usize, 1), loaded.shallow_count);
+    try std.testing.expectEqual(@as(usize, 1), loaded.mid_count);
+    try std.testing.expectEqual(a, decodeBoard(&loaded.shallow_entries[0]));
+    try std.testing.expectEqual(b, decodeBoard(&loaded.mid_entries[0]));
+
+    // A file written before the deeper half existed still loads, with no mid entries.
+    var shallow_only: Dump = .{};
+    shallow_only.offerShallow(a);
+    var old_bytes: [dump_header_len + dump_entry_len]u8 = undefined;
+    var w = blob.Writer.init(&old_bytes);
+    w.raw(shallow_magic);
+    w.writeU32(1);
+    w.raw(std.mem.sliceAsBytes(shallow_only.shallow_entries[0..1]));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = old_path, .data = &old_bytes });
+    var old_loaded: Dump = .{};
+    try old_loaded.loadShallow(io, std.testing.allocator, old_path);
+    try std.testing.expectEqual(@as(usize, 1), old_loaded.shallow_count);
+    try std.testing.expectEqual(@as(usize, 0), old_loaded.mid_count);
+}
+
+test "shallow starts are opt-in and the off path keeps the rng stream" {
+    var buffer: Dump = .{};
+    buffer.offerShallow(shallowFixture(12, 1024));
+    const plain: Options = .{};
+    const off: Options = .{ .shallow_dump = &buffer };
+    const on: Options = .{ .shallow_dump = &buffer, .shallow_percent = 100 };
+
+    var base = std.Random.DefaultPrng.init(77);
+    var disabled = std.Random.DefaultPrng.init(77);
+    var shallow_rng = std.Random.DefaultPrng.init(77);
+    for (0..32) |_| {
+        const expected = trainingStartState(base.random(), plain);
+        const dropped = trainingStartState(disabled.random(), off);
+        try std.testing.expectEqual(expected.board, dropped.board);
+        try std.testing.expectEqual(expected.score, dropped.score);
+        // One spawn never raises the max tile, so a shallow start stays below 2048 but is not an opening.
+        const started = trainingStartState(shallow_rng.random(), on);
+        const max = core.maxTile(started.board);
+        try std.testing.expect(max >= 512 and max < 2048);
+    }
+}
+
+test "mixed starts split one draw into risk then shallow then opening" {
+    var buffer: Dump = .{};
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 2048;
+    risk_board[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    buffer.offerRisk(risk_board);
+    buffer.offerShallow(shallowFixture(12, 1024));
+    const opts: Options = .{ .dump = &buffer, .risk_restart = true, .restart_percent = 40, .shallow_dump = &buffer, .shallow_percent = 20 };
+    const games = 4000;
+    var risk: usize = 0;
+    var shallow: usize = 0;
+    var opening: usize = 0;
+    var prng = std.Random.DefaultPrng.init(4242);
+    for (0..games) |_| {
+        const max = core.maxTile(trainingStartState(prng.random(), opts).board);
+        if (max >= 2048) {
+            risk += 1;
+        } else if (max >= 512) {
+            shallow += 1;
+        } else {
+            opening += 1;
+        }
+    }
+    try std.testing.expectEqual(games, risk + shallow + opening);
+    // 40 / 20 / 40 percent of 4000 draws; allow +-3 games of binomial noise.
+    try std.testing.expect(@abs(@as(i64, @intCast(risk)) - 1600) < 120);
+    try std.testing.expect(@abs(@as(i64, @intCast(shallow)) - 800) < 120);
+    try std.testing.expect(@abs(@as(i64, @intCast(opening)) - 1600) < 120);
+}
+
 test "Dump writes the header and log2 cells, and load reads them back byte for byte" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -7012,7 +7718,7 @@ test "ft2 mixes one deep draw per self-play step and is deterministic" {
     _ = try trainGameOpts(&plain_net, rng_plain.random(), 0.001, null, .{});
 
     // one deep draw per self-play step, and no draw at all without the dump: 50% self-play / 50% deep
-    try std.testing.expectEqual(@as(u64, game.moves) * 2, dump.draws);
+    try std.testing.expectEqual(@as(u64, game.moves) * 2, dump.draws.load(.monotonic));
     // same seed -> same games and byte-identical weights
     try std.testing.expectEqual(game.moves, again.moves);
     try std.testing.expectEqual(game.score, again.score);
@@ -7033,7 +7739,7 @@ test "restart starts on a stored deep board with one fresh spawn, deterministica
     const b = restartState(rng_b.random(), &dump, false);
     try std.testing.expectEqual(@as(u32, 0), a.score); // the dump has no score, only deltas matter
     try std.testing.expectEqual(a.board, b.board); // same seed -> same spawn
-    try std.testing.expectEqual(@as(u64, 2), dump.draws);
+    try std.testing.expectEqual(@as(u64, 2), dump.draws.load(.monotonic));
     // exactly one spawn on top of the stored board
     try std.testing.expectEqual(dump_min_tile, core.maxTile(a.board));
     var tiles: usize = 0;
@@ -8434,6 +9140,31 @@ test "scaleInit multiplies the initial weights by the scale (#107)" {
     try std.testing.expect(optimistic.b1[0] == plain.b1[0]);
 }
 
+test "missionOf follows the active tile-building target, not the largest anchor" {
+    var at_2048: Board = std.mem.zeroes(Board);
+    at_2048[0][0] = 2048;
+    at_2048[0][1] = 1024;
+    var at_4096: Board = std.mem.zeroes(Board);
+    at_4096[0][0] = 4096;
+    at_4096[0][1] = 1024;
+
+    // Both boards need another 1024. A larger completed anchor is irrelevant to that mission.
+    try std.testing.expectEqual(@as(usize, 10), missionOf(at_2048));
+    try std.testing.expectEqual(missionOf(at_2048), missionOf(at_4096));
+
+    // With a pair of support tiles the next result is the level above them (here: 2048).
+    at_2048[0][2] = 1024;
+    at_4096[0][2] = 1024;
+    try std.testing.expectEqual(@as(usize, 11), missionOf(at_2048));
+    try std.testing.expectEqual(missionOf(at_2048), missionOf(at_4096));
+
+    // The same pair rule applies when it is the largest tile itself.
+    var pair_of_max: Board = std.mem.zeroes(Board);
+    pair_of_max[0][0] = 4096;
+    pair_of_max[0][1] = 4096;
+    try std.testing.expectEqual(@as(usize, 13), missionOf(pair_of_max));
+}
+
 test "stageOfEmpties maps empty-cell counts to the 7 stages" {
     const cases = [_]struct { empties: usize, stage: usize }{
         .{ .empties = 0, .stage = 0 },
@@ -8465,6 +9196,119 @@ fn heapStaged(allocator: std.mem.Allocator, rng: std.Random) !*Staged {
     return self;
 }
 
+fn heapNet(allocator: std.mem.Allocator) !*Net {
+    const self = try allocator.create(Net);
+    @memset(std.mem.asBytes(self), 0);
+    return self;
+}
+
+fn heapMission(allocator: std.mem.Allocator, base: *const Net) !*MissionStaged {
+    const self = try allocator.create(MissionStaged);
+    self.initFrom(base);
+    return self;
+}
+
+fn boardForMission(anchor: core.Tile, support: core.Tile, support_pairs: usize) Board {
+    var board: Board = std.mem.zeroes(Board);
+    board[0][0] = anchor;
+    board[0][1] = support;
+    for (0..support_pairs -| 1) |k| board[k / 4 + 1][k % 4] = support;
+    return board;
+}
+
+test "MissionStaged clones one base net into every mission and routes by target" {
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    for (mission.nets) |net| try std.testing.expectEqualSlices(u8, std.mem.asBytes(base), std.mem.asBytes(&net));
+
+    const board = boardForMission(4096, 1024, 1);
+    try std.testing.expectEqual(@as(usize, 10), missionOf(board));
+    const before = mission.forward(board);
+    mission.nets[10].b3 += 1;
+    try std.testing.expectApproxEqAbs(before + 1, mission.forward(board), 1e-12);
+}
+
+test "MissionStaged.train updates only the source mission and bootstraps the next mission" {
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    const pristine = try std.testing.allocator.create(MissionStaged);
+    defer std.testing.allocator.destroy(pristine);
+    pristine.* = mission.*;
+
+    const after = boardForMission(2048, 1024, 1); // target 1024 -> mission 10
+    const next = boardForMission(4096, 1024, 2); // pair 1024 -> target 2048, mission 11
+    const before = mission.forward(after);
+    const err = mission.train(after, next, 0.5, 0.01);
+    const target = 0.5 + pristine.forward(next);
+    try std.testing.expectApproxEqAbs(target - before, err, 1e-12);
+    for (mission.nets, pristine.nets, 0..) |a, b, k| {
+        const changed = !std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+        try std.testing.expectEqual(k == 10, changed);
+    }
+}
+
+test "mission f32 evaluation and search use the same mission selector" {
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    const narrow = try std.testing.allocator.create(MissionStaged32);
+    defer std.testing.allocator.destroy(narrow);
+    narrow.initFrom(mission);
+    const board = boardForMission(4096, 1024, 1);
+    var cache: Cache = .{};
+    const f64_value = valueAt(.{ .mission = mission }, board, &cache);
+    const f32_value = valueAt(.{ .mission32 = narrow }, board, &cache);
+    try std.testing.expectApproxEqAbs(f64_value, f32_value, 1e-4);
+
+    var state = GameState.initEmpty();
+    state.board = board;
+    state.board[3][3] = 2;
+    try std.testing.expect(bestMoveValue(.{ .mission32 = narrow }, state, .greedy) != null);
+}
+
+test "MissionDiag counts source errors and cross-mission transitions" {
+    var diag: MissionDiag = .{};
+    const after = boardForMission(2048, 1024, 1);
+    const next = boardForMission(4096, 1024, 2);
+    diag.push(after, next, -0.25);
+    diag.push(after, null, 0.5);
+    try std.testing.expectEqual(@as(u64, 2), diag.stats[10].count);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), diag.stats[10].abs_err, 1e-12);
+    try std.testing.expectEqual(@as(u64, 1), diag.transitions[10][11]);
+    try std.testing.expectEqual(@as(u64, 1), diag.transitions[10][mission_count]);
+}
+
+test "mission weights round trip with a distinct file magic" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/mission.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    mission.nets[9].b3 += 0.25;
+    try mission.saveFile(io, std.testing.allocator, path);
+
+    const loaded = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(loaded);
+    try loaded.loadFile(io, std.testing.allocator, path);
+    for (mission.nets, loaded.nets) |a, b| try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(mission_file_len + 1));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("2048-MN\x00", bytes[0..8]);
+    try std.testing.expectError(error.WrongWeightFileSize, parse(bytes));
+}
+
 test "Staged.forward reads the net of the board's own stage" {
     var prng = std.Random.DefaultPrng.init(11);
     const staged = try heapStaged(std.testing.allocator, prng.random());
@@ -8473,10 +9317,11 @@ test "Staged.forward reads the net of the board's own stage" {
     const dense = boardWithEmpties(1); // stage 0
     const full_before = staged.forward(full);
     const dense_before = staged.forward(dense);
-    // b3 is added straight to the output, so bumping one stage's b3 shifts exactly that stage's values
+    // b3 is added straight to the output, so bumping one stage's b3 shifts only that stage.
+    // SIMD lane reduction can differ from scalar addition by one ulp, so test the contract, not bits.
     staged.nets[0].b3 += 1;
-    try std.testing.expectEqual(full_before, staged.forward(full));
-    try std.testing.expectEqual(dense_before + 1, staged.forward(dense));
+    try std.testing.expectApproxEqAbs(full_before, staged.forward(full), 1e-12);
+    try std.testing.expectApproxEqAbs(dense_before + 1, staged.forward(dense), 1e-12);
 }
 
 test "Staged.train updates only the destination afterstate's stage" {
