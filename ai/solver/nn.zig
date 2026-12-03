@@ -406,8 +406,23 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     const d = cache.out - target;
     var dz2: [h2_size]f64 = undefined;
     var da1: [h1_size]f64 = undefined;
+    if (comptime width.simd) {
+        const V = @Vector(8, f64);
+        const dvec: V = @splat(d);
+        var i: usize = 0;
+        while (i + 8 <= h2_size) : (i += 8) {
+            const z: V = cache.z2[i..][0..8].*;
+            const weight: V = net.w3[i..][0..8].*;
+            const upstream = dvec * weight;
+            dz2[i..][0..8].* = if (comptime leaky == 0)
+                @select(f64, z > @as(V, @splat(0)), upstream, @as(V, @splat(0)))
+            else
+                @select(f64, z > @as(V, @splat(0)), upstream, upstream * @as(V, @splat(leaky)));
+        }
+    } else {
+        for (0..h2_size) |j| dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
+    }
     for (0..h2_size) |j| {
-        dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
         if (comptime width.simd) {
             const V = @Vector(8, f64);
             const scale: V = @splat(dz2[j]);
@@ -434,14 +449,32 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     }
 
     net.b3 -= capStep(lr * d, step_clip);
+    if (comptime width.simd) {
+        if (step_clip <= 0) {
+            const V = @Vector(8, f64);
+            const rate: V = @splat(lr * d);
+            const lr_vec: V = @splat(lr);
+            var j: usize = 0;
+            while (j + 8 <= h2_size) : (j += 8) {
+                const w3: V = net.w3[j..][0..8].*;
+                const b2: V = net.b2[j..][0..8].*;
+                const a2: V = cache.a2[j..][0..8].*;
+                const grad2: V = dz2[j..][0..8].*;
+                net.w3[j..][0..8].* = w3 - rate * a2;
+                net.b2[j..][0..8].* = b2 - lr_vec * grad2;
+            }
+        }
+    }
     for (0..h2_size) |j| {
-        net.w3[j] -= capStep(lr * d * cache.a2[j], step_clip);
-        net.b2[j] -= capStep(lr * dz2[j], step_clip);
         if (comptime width.simd) {
             if (step_clip > 0) {
+                net.w3[j] -= capStep(lr * d * cache.a2[j], step_clip);
+                net.b2[j] -= capStep(lr * dz2[j], step_clip);
                 for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
             }
         } else {
+            net.w3[j] -= capStep(lr * d * cache.a2[j], step_clip);
+            net.b2[j] -= capStep(lr * dz2[j], step_clip);
             for (0..h1_size) |i| net.w2[j][i] -= capStep(lr * dz2[j] * cache.a1[i], step_clip);
         }
     }
