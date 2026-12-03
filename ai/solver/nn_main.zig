@@ -1127,6 +1127,26 @@ fn loadDump(dump: *nn.Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8
     std.debug.print("dump {s}: {d} deep afterstates\n", .{ path, dump.len });
 }
 
+/// Mid-depth checkpoint pool for the shallow-start share. Same file format as `loadDump`, but the
+/// class is a range inside the file, not the whole buffer: a pool with no shallow entry is an error
+/// because the start share would silently fall back to openings.
+fn loadShallowDump(dump: *nn.Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) void {
+    dump.loadShallow(io, gpa, path) catch |err| {
+        std.debug.print("error: cannot read shallow dump {s}: {s}\n{s}", .{ path, @errorName(err), usage });
+        std.process.exit(1);
+    };
+    if (dump.shallow_count == 0) {
+        std.debug.print("error: shallow dump {s} holds no mid-depth checkpoints\n{s}", .{ path, usage });
+        std.process.exit(1);
+    }
+    std.debug.print("shallow dump {s}: {d} checkpoints\n", .{ path, dump.shallow_count });
+}
+
+fn parseShallowPercent(text: ?[]const u8) u8 {
+    const value = text orelse return 0;
+    return std.fmt.parseInt(u8, value, 10) catch 0;
+}
+
 fn parsePairLeafMode(arg: ?[]const u8) ?nn.Mode {
     const mode = arg orelse return .deep;
     if (std.mem.eql(u8, mode, "deep")) return .deep;
@@ -1317,6 +1337,22 @@ pub fn main(init: std.process.Init) !void {
     // the merge multiplier applies to every variant that reached a batched path; the builders never
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
+    // `GAME2048_SHALLOW_DUMP` is the mid-depth pool (`nn.Dump` is ~1 MB, too much for the stack): a
+    // `riskdump` run with `GAME2048_SHALLOW_RECORD=1` fills it, training reads it back with
+    // `GAME2048_SHALLOW_PERCENT`. Both pools live in one file because the classes are disjoint.
+    const shallow = try init.gpa.create(nn.Dump);
+    defer init.gpa.destroy(shallow);
+    shallow.* = .{};
+    const shallow_path = init.environ_map.get("GAME2048_SHALLOW_DUMP");
+    const shallow_record = shallow_path != null and init.environ_map.get("GAME2048_SHALLOW_RECORD") != null;
+    if (shallow_record) {
+        opts.shallow_dump_record = true;
+        opts.shallow_dump = shallow;
+    } else if (shallow_path) |path| {
+        loadShallowDump(shallow, init.io, init.gpa, path);
+        opts.shallow_dump = shallow;
+        opts.shallow_percent = parseShallowPercent(init.environ_map.get("GAME2048_SHALLOW_PERCENT"));
+    }
     // PopArt's EMA is cross-move state, so a merged `par` batch would race on it. Checked before
     // `validateOptions`, whose PopArt arm rejects a non-unit `batch_scale` with the generic usage.
     if (is_popart and use_par) {
@@ -1531,6 +1567,10 @@ pub fn main(init: std.process.Init) !void {
             const path = dump_path.?;
             try dump.save(init.io, init.gpa, path);
             std.debug.print("dump: {d} deep afterstates ({d} dropped) -> {s}\n", .{ dump.len, dump.dropped, path });
+            if (opts.shallow_dump_record) if (shallow_path) |shallow_file| {
+                try shallow.saveShallow(init.io, init.gpa, shallow_file);
+                std.debug.print("shallow dump: {d} checkpoints ({d} dropped) -> {s}\n", .{ shallow.shallow_count, shallow.shallow_dropped, shallow_file });
+            };
         }
         if (is_mstd) {
             try staged.saveFile(init.io, init.gpa, weights_path);

@@ -3067,6 +3067,14 @@ pub const Options = struct {
     /// Percentage of games started from `dump`; the rest keep the ordinary on-policy opening.
     /// Zero is bit-identical to the historical path; 100 has the same start source as `restart`.
     restart_percent: u8 = 0,
+    /// Keep mid-depth checkpoints (see `isShallowStart`) in this buffer instead of a risk checkpoint.
+    shallow_dump_record: bool = false,
+    /// Second buffer for the shallow class; written by `shallow_dump_record`, read by `shallow_percent`.
+    shallow_dump: ?*Dump = null,
+    /// Percentage of games started on a drawn shallow checkpoint. Disjoint from `restart_percent`
+    /// (one draw splits `[0, restart_percent)` risk, then `shallow_percent` shallow, rest opening),
+    /// and zero draws nothing, so every existing variant stays bit-identical.
+    shallow_percent: u8 = 0,
     /// Average every search leaf (`Search.leaf`) over the 8 dihedral transforms of the board instead of
     /// one forward pass: less evaluation noise at 8x the leaf cost. The 1-ply modes (`.greedy`/`.chance`)
     /// have no `Search` and are unchanged.
@@ -3148,7 +3156,7 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
 /// bound on one game, not an update, so it is carried over.
@@ -3165,6 +3173,8 @@ fn expectedSpawnIsPlainTd1(opts: Options) bool {
 
 pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.restart_percent > 100) return error.RestartPercentOutOfRange;
+    if (@as(u16, opts.restart_percent) + opts.shallow_percent > 100) return error.RestartPercentOutOfRange;
+    if (opts.shallow_percent > 0 and opts.shallow_dump == null) return error.ShallowStartNeedsDump;
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
     if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
@@ -3173,6 +3183,7 @@ pub fn validateOptions(opts: Options) OptionsError!void {
         opts.target_net != null or opts.death or opts.teacher != null or
         opts.distill != null or opts.distill_only or opts.deep_mix or opts.dump_record or opts.risk_dump_record or
         opts.restart or opts.risk_restart or opts.rsym or opts.rtgt or opts.transpose_updates or opts.lambda > 0 or
+        opts.shallow_dump_record or opts.shallow_percent > 0 or
         opts.target != .td1 or opts.selfplay != .greedy1)
         return error.ShapeRequiresPlainTd1;
 }
@@ -3311,6 +3322,26 @@ fn riskBucket(board: Board) ?usize {
     return 2;
 }
 
+/// Mid-depth checkpoint class for the fast-start experiments: past the opening, not yet low-space.
+/// A 40% deep start skips this whole band, so a minority of starts here is the cheaper half of the
+/// same shortcut: the max tile is one or two merges below the risk classes and the board still has
+/// room to play, which is where a deep start is most likely to teach the wrong shape.
+pub const shallow_min_empties: usize = 9;
+pub const shallow_max_empties: usize = 13;
+pub const shallow_min_tile: core.Tile = 512;
+pub const shallow_max_tile: core.Tile = 1024;
+/// 4096 mid-depth checkpoints: a 40% start share over one training run draws ~1300 of them, with
+/// replacement, so the pool only needs to cover the band, not every board in it.
+pub const shallow_cap: usize = dump_cap / 16;
+pub const shallow_magic = "2048-SHW";
+
+fn isShallowStart(board: Board) bool {
+    const max = core.maxTile(board);
+    if (max < shallow_min_tile or max > shallow_max_tile) return false;
+    const empties = countEmpty(board);
+    return empties >= shallow_min_empties and empties <= shallow_max_empties;
+}
+
 /// One board as `Dump` and `Teachers` store it: row-major log2 per cell, 0 for empty. Tiles are powers
 /// of two, so `decodeBoard` restores the board exactly.
 fn encodeBoard(board: Board) [dump_entry_len]u8 {
@@ -3339,6 +3370,12 @@ pub const Dump = struct {
     dropped: u64 = 0,
     /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
     risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
+    /// Mid-depth checkpoints (see `isShallowStart`), in their own array so the risk pool above keeps
+    /// exactly the entries it would have had without a shallow pool (`drawRisk` ranks over `entries`).
+    shallow_entries: [shallow_cap][dump_entry_len]u8 = undefined,
+    shallow_count: usize = 0,
+    /// Mid-depth boards seen after the shallow cap filled; they are dropped like `dropped` above.
+    shallow_dropped: u64 = 0,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
 
@@ -3361,6 +3398,17 @@ pub const Dump = struct {
         }
         self.append(board);
         self.risk_counts[bucket] += 1;
+    }
+
+    /// Keep one mid-depth checkpoint per board of that class, to a fixed cap, in a separate array.
+    pub fn offerShallow(self: *Dump, board: Board) void {
+        if (!isShallowStart(board)) return;
+        if (self.shallow_count == shallow_cap) {
+            self.shallow_dropped += 1;
+            return;
+        }
+        self.shallow_entries[self.shallow_count] = encodeBoard(board);
+        self.shallow_count += 1;
     }
 
     pub fn append(self: *Dump, board: Board) void {
@@ -3404,6 +3452,44 @@ pub const Dump = struct {
             rank -= 1;
         }
         unreachable;
+    }
+
+    /// Uniform draw of one stored mid-depth checkpoint, counted like `drawRisk`.
+    pub fn drawShallow(self: *Dump, rng: std.Random) Board {
+        std.debug.assert(self.shallow_count > 0);
+        _ = self.draws.fetchAdd(1, .monotonic);
+        return decodeBoard(&self.shallow_entries[rng.uintLessThan(usize, self.shallow_count)]);
+    }
+
+    /// The shallow pool as its own file, so a run can carry a risk pool and a mid-depth pool without
+    /// either pool's contents depending on the other.
+    pub fn saveShallow(self: *const Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try gpa.alloc(u8, dump_header_len + self.shallow_count * dump_entry_len);
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        w.raw(shallow_magic);
+        w.writeU32(@intCast(self.shallow_count));
+        w.raw(std.mem.sliceAsBytes(self.shallow_entries[0..self.shallow_count]));
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+
+    pub fn parseShallow(self: *Dump, bytes: []const u8) !void {
+        self.shallow_count = 0;
+        self.shallow_dropped = 0;
+        if (bytes.len < dump_header_len) return error.DumpTooShort;
+        var r = blob.Reader.init(bytes);
+        if (!std.mem.eql(u8, try r.take(shallow_magic.len), shallow_magic)) return error.BadDumpMagic;
+        const count = try r.readU32();
+        if (count > shallow_cap) return error.DumpTooLarge;
+        if (bytes.len != dump_header_len + @as(usize, count) * dump_entry_len) return error.WrongDumpFileSize;
+        try r.raw(std.mem.sliceAsBytes(self.shallow_entries[0..count]));
+        self.shallow_count = count;
+    }
+
+    pub fn loadShallow(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + shallow_cap * dump_entry_len + 1));
+        defer gpa.free(bytes);
+        try self.parseShallow(bytes);
     }
 
     fn encodeInto(self: *const Dump, bytes: []u8) void {
@@ -3966,7 +4052,24 @@ fn shouldRestart(percent: u8, draw: u8) bool {
     return percent != 0 and (percent >= 100 or draw < percent);
 }
 
+fn shallowStartState(rng: std.Random, buffer: *Dump) GameState {
+    var state = GameState{ .board = buffer.drawShallow(rng), .score = 0 };
+    _ = state.spawnRandomTile(rng);
+    return state;
+}
+
+/// One draw per game splits the start classes, so `restart_percent` stays the risk share even when a
+/// shallow share is added: `[0, restart_percent)` risk, `[restart_percent, restart_percent +
+/// shallow_percent)` shallow, the rest an ordinary opening.
+fn mixedStartState(rng: std.Random, opts: Options) GameState {
+    const draw: u8 = @intCast(rng.uintLessThan(u8, 100));
+    if (opts.restart or shouldRestart(opts.restart_percent, draw)) return restartState(rng, opts.dump.?, opts.risk_restart);
+    if (@as(u16, draw) < @as(u16, opts.restart_percent) + opts.shallow_percent) return shallowStartState(rng, opts.shallow_dump.?);
+    return GameState.gameStart(rng);
+}
+
 fn trainingStartState(rng: std.Random, opts: Options) GameState {
+    if (opts.shallow_percent > 0) return mixedStartState(rng, opts);
     if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
         opts.restart_percent,
         if (opts.restart_percent >= 100) 0 else @intCast(rng.uintLessThan(u8, 100)),
@@ -4020,6 +4123,7 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
         if (opts.dump_record) if (opts.dump) |buffer| {
             if (opts.risk_dump_record) buffer.offerRisk(pick.after) else buffer.offer(pick.after);
         };
+        if (opts.shallow_dump_record) if (opts.shallow_dump) |buffer| buffer.offerShallow(pick.after);
         if (pending) |p| {
             if (!opts.distill_only) {
                 // `state` is still the post-spawn board the pending step led into (this move has not been
@@ -6977,6 +7081,138 @@ test "risk Dump accepts reachable low-space 2048 4096 and 8192 checkpoints" {
         seen[riskBucket(board).?] = true;
     }
     try std.testing.expectEqual([_]bool{ true, true, true }, seen);
+}
+
+/// A board with `empties` empty cells and `max` in the last cell, for the shallow-class tests.
+fn shallowFixture(empties: usize, max: core.Tile) Board {
+    var board: Board = @splat(@splat(2));
+    for (0..empties) |cell| board[cell / core.BoardSize][cell % core.BoardSize] = 0;
+    board[core.BoardSize - 1][core.BoardSize - 1] = max;
+    return board;
+}
+
+test "shallow class is max tile 512..1024 with 9..=13 empties" {
+    try std.testing.expect(isShallowStart(shallowFixture(12, 512)));
+    try std.testing.expect(isShallowStart(shallowFixture(9, 1024)));
+    try std.testing.expect(isShallowStart(shallowFixture(13, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(8, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(14, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(12, 2048)));
+    try std.testing.expect(!isShallowStart(shallowFixture(12, 256)));
+    var opening_rng = std.Random.DefaultPrng.init(1);
+    try std.testing.expect(!isShallowStart(GameState.gameStart(opening_rng.random()).board));
+}
+
+test "shallow Dump draws only its own class and stays disjoint from the risk pool" {
+    var dump: Dump = .{};
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 2048;
+    risk_board[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    const shallow_board = shallowFixture(12, 1024);
+    dump.offerRisk(risk_board);
+    dump.offerShallow(shallow_board);
+    dump.offerShallow(risk_board);
+    try std.testing.expectEqual(@as(usize, 1), dump.shallow_count);
+    try std.testing.expectEqual([_]usize{ 1, 0, 0 }, dump.risk_counts);
+
+    var prng = std.Random.DefaultPrng.init(4100);
+    for (0..64) |_| {
+        const drawn = dump.drawShallow(prng.random());
+        try std.testing.expect(isShallowStart(drawn));
+        try std.testing.expectEqual(shallow_board, drawn);
+    }
+    for (0..64) |_| try std.testing.expectEqual(risk_board, dump.drawRisk(prng.random()));
+    try std.testing.expectEqual(@as(u64, 128), dump.draws.load(.monotonic));
+}
+
+test "shallow pool round trips in its own file and rejects the risk dump" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/shallow.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const risk_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/risk.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(risk_path);
+
+    var dump: Dump = .{};
+    const a = shallowFixture(12, 512);
+    const b = shallowFixture(9, 1024);
+    dump.offerShallow(a);
+    dump.offerShallow(b);
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 4096;
+    risk_board[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    dump.offerRisk(risk_board);
+    try std.testing.expectEqual(@as(usize, 2), dump.shallow_count);
+    try std.testing.expectEqual(@as(usize, 1), dump.len);
+    try dump.saveShallow(io, std.testing.allocator, path);
+    try dump.save(io, std.testing.allocator, risk_path);
+
+    var loaded: Dump = .{};
+    try loaded.loadShallow(io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(usize, 2), loaded.shallow_count);
+    try std.testing.expectEqual(a, decodeBoard(&loaded.shallow_entries[0]));
+    try std.testing.expectEqual(b, decodeBoard(&loaded.shallow_entries[1]));
+    // The risk pool is untouched by the shallow file: it still parses as its own buffer.
+    var risk_loaded: Dump = .{};
+    try risk_loaded.load(io, std.testing.allocator, risk_path);
+    try std.testing.expectEqual(@as(usize, 1), risk_loaded.len);
+    try std.testing.expectEqual([_]usize{ 0, 1, 0 }, risk_loaded.risk_counts);
+    try std.testing.expectError(error.BadDumpMagic, loaded.loadShallow(io, std.testing.allocator, risk_path));
+}
+
+test "shallow starts are opt-in and the off path keeps the rng stream" {
+    var buffer: Dump = .{};
+    buffer.offerShallow(shallowFixture(12, 1024));
+    const plain: Options = .{};
+    const off: Options = .{ .shallow_dump = &buffer };
+    const on: Options = .{ .shallow_dump = &buffer, .shallow_percent = 100 };
+
+    var base = std.Random.DefaultPrng.init(77);
+    var disabled = std.Random.DefaultPrng.init(77);
+    var shallow_rng = std.Random.DefaultPrng.init(77);
+    for (0..32) |_| {
+        const expected = trainingStartState(base.random(), plain);
+        const dropped = trainingStartState(disabled.random(), off);
+        try std.testing.expectEqual(expected.board, dropped.board);
+        try std.testing.expectEqual(expected.score, dropped.score);
+        // One spawn never raises the max tile, so a shallow start stays below 2048 but is not an opening.
+        const started = trainingStartState(shallow_rng.random(), on);
+        const max = core.maxTile(started.board);
+        try std.testing.expect(max >= 512 and max < 2048);
+    }
+}
+
+test "mixed starts split one draw into risk then shallow then opening" {
+    var buffer: Dump = .{};
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 2048;
+    risk_board[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    buffer.offerRisk(risk_board);
+    buffer.offerShallow(shallowFixture(12, 1024));
+    const opts: Options = .{ .dump = &buffer, .risk_restart = true, .restart_percent = 40, .shallow_dump = &buffer, .shallow_percent = 20 };
+    const games = 4000;
+    var risk: usize = 0;
+    var shallow: usize = 0;
+    var opening: usize = 0;
+    var prng = std.Random.DefaultPrng.init(4242);
+    for (0..games) |_| {
+        const max = core.maxTile(trainingStartState(prng.random(), opts).board);
+        if (max >= 2048) {
+            risk += 1;
+        } else if (max >= 512) {
+            shallow += 1;
+        } else {
+            opening += 1;
+        }
+    }
+    try std.testing.expectEqual(games, risk + shallow + opening);
+    // 40 / 20 / 40 percent of 4000 draws; allow +-3 games of binomial noise.
+    try std.testing.expect(@abs(@as(i64, @intCast(risk)) - 1600) < 120);
+    try std.testing.expect(@abs(@as(i64, @intCast(shallow)) - 800) < 120);
+    try std.testing.expect(@abs(@as(i64, @intCast(opening)) - 1600) < 120);
 }
 
 test "Dump writes the header and log2 cells, and load reads them back byte for byte" {
