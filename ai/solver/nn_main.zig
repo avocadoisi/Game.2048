@@ -1207,6 +1207,9 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("GAME2048_BATCH_SIZE")) |size| {
         nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
     }
+    if (init.environ_map.get("GAME2048_RISK_8192_WEIGHT")) |weight| {
+        nn.risk_bucket_weights[2] = std.fmt.parseInt(u8, weight, 10) catch 1;
+    }
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
     const eval_seed: u64 = try cli.argOr(u64, args, 3, default_eval_seed);
