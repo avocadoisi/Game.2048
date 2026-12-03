@@ -6420,7 +6420,9 @@ test "search2 target does not double count the last reward (#158)" {
         if (!moved.slide(d).changed) continue;
         best_after = @max(best_after, valueOf(&weights, moved.board));
     }
-    try std.testing.expectEqual(best_after, boot_search.bootValue(state, 0, 1));
+    // the assertion is about rewards, not bits: the max over four `valueOf` calls and the search's
+    // own forward accumulate in different orders, so compare to 1e-12
+    try std.testing.expectApproxEqAbs(best_after, boot_search.bootValue(state, 0, 1), 1e-12);
 }
 
 test "search2 target and deep2 pick price with the current weights, not the shared cache (#228)" {
