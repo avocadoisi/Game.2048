@@ -7,8 +7,8 @@ x=/tmp/game2048-fma-full.bin
 r=/tmp/game2048-simd-fused-3250.bin
 d=/tmp/game2048-risk-v1.dmp
 [[ -f "$x" && -f "$r" && -f "$d" ]]
-zig build nn -Doptimize=ReleaseFast -- 0 5 21900 0 4 riskmix 30 "$r" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-fma-full-reference-quality.log
-zig build nn -Doptimize=ReleaseFast -- 0 5 21900 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-fma-full-candidate-quality.log
+zig build nn -Doptimize=ReleaseFast -- 0 5 22000 0 4 riskmix 30 "$r" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-fma-full-reference-quality.log
+zig build nn -Doptimize=ReleaseFast -- 0 5 22000 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-fma-full-candidate-quality.log
 python3 - /tmp/game2048-fma-full-reference-quality.log /tmp/game2048-fma-full-candidate-quality.log <<'PY'
 import re,sys
 def rows(path):
