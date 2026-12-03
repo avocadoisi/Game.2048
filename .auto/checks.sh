@@ -9,7 +9,7 @@ d=/tmp/game2048-risk-v1.dmp
 [[ -f "$x" && -f "$r" && -f "$d" ]]
 for kind in reference candidate; do
   w=$r; [[ $kind == candidate ]] && w=$x
-  zig build nn -Doptimize=ReleaseFast -- 0 5 22100 0 4 riskmix 30 "$w" 1 - "$d" 40 2 2>&1 | tee "/tmp/game2048-full-backprop-fma-${kind}.log"
+  zig build nn -Doptimize=ReleaseFast -- 0 10 22200 0 4 riskmix 30 "$w" 1 - "$d" 40 2 2>&1 | tee "/tmp/game2048-full-backprop-fma-${kind}.log"
 done
 python3 - /tmp/game2048-full-backprop-fma-reference.log /tmp/game2048-full-backprop-fma-candidate.log <<'PY'
 import re,sys
