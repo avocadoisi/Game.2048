@@ -4102,3 +4102,38 @@ control −2 を超えて下回れば不採用）。
 **判定**: 3,250 games / riskmix40 / batch 6 / merged scale 2 / `-Dnn-simd` を維持する。
 batch 幅を広げる方向は、scale を step 数に合わせて補正しても 2 つ目の独立 holdout で
 reach8192 が落ちるため、wall だけの gain では採用しない。risk start 比率も 40% が上限である。
+
+## 2026-12-03: 中間 depth (max 512/1024) start を deep starts に混ぜる
+
+riskmix40 は 60% の通常開始と 40% の低空き 2048/4096/8192+ 開始で、max tile 512/1024 の
+中間帯だけを学習分布から外している。この帯は通常開始から 200 moves 前後かけて通るので、
+その区間を実 board から始めれば同じ calibration をはるかに安く得られる、という仮説。
+
+- **pool**: `isShallowStart` = max tile 512..1024 かつ空き 9..13。greedy self-play の
+  afterstate から 4,096 個を専用 file (`2048-SHW`) に保存する。risk pool とは別配列・別 file
+  にしてあるので、risk 側の抽選順と内容は shallow を足しても変わらない。
+  `GAME2048_SHALLOW_DUMP=... GAME2048_SHALLOW_RECORD=1` の 1 pass で両方作れる。
+- **start 抽選**: 1 game につき `rng.uintLessThan(u8, 100)` を 1 回引き、
+  `[0, restart_percent)` が risk、`[restart_percent, restart_percent + shallow_percent)` が
+  shallow、残りが通常開始。shallow 0 のときは抽選自体をしないので、既存 variant の rng stream は
+  従来と bit 単位で同じ（tests: `shallow starts are opt-in and the off path keeps the rng stream`,
+  `mixed starts split one draw into risk then shallow then opening`）。
+
+3,250 games / batch 6 / merged scale 2 / lr 0.0003 / seed 1 / `-Dnn-simd`、risk 40% 固定で
+shallow を 20% 加えた比較（control と candidate は同一 run で学習、評価は生成された model）。
+
+| arm | moves | wall (3 回交互の中央値) | score (160 games × 3 holdout) | reach4096 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| riskmix40 control | 7,131,307 | 16.0 s | 145,585.3 (avg) | 476/480 | 424/480 |
+| + shallow 20% | 6,901,760 | 15.9 s | 147,193.8 (avg) | 478/480 | 425/480 |
+
+holdout は 25600..25759 / 25800..25959 / 26000..26159 の 3 本で、それぞれ
+ratio 0.985304 / 1.030091 / 1.018457。1 本目だけ reach8192 が 2 game 下がったが、2・3 本目で
+上回り、480 games 合計では score +1.10%、reach4096 +2、reach8192 +1 といずれも control 以上。
+100-game screen でも moves 220,725→211,771（−4.1%）だった。
+
+**判定**: 学習 moves は **−3.22%**、生成 model の score と到達率は 480 games で control 以上なので
+採用する。ただし wall は 16.0→15.9 s で **noise 内**であり、「学習時間が短くなった」とは
+言えない。時間短縮を主張するには、mechanism 側（start 分布）ではなく kernel 側の改善が要る。
+なお risk 比率は 40% のままで、non-opening の合計は 60% に増えている。risk を増やす方向は
+45% で score cliff、50% で reach4096 退化だったが、shallow はその制約を受けない。
