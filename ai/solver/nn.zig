@@ -3983,7 +3983,8 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
     var cache: Cache = undefined;
     var dist_tick: u32 = 0;
     var moves: u32 = 0;
-    var trace: Net = std.mem.zeroes(Net);
+    var trace: Net = undefined;
+    if (opts.lambda > 0) trace = std.mem.zeroes(Net);
     while (true) {
         // See `Options.move_cap`: stop before the search, and before the pending step's update.
         if (opts.move_cap > 0 and moves >= opts.move_cap) {
