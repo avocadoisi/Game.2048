@@ -3385,26 +3385,14 @@ pub const Dump = struct {
     /// Draw one occupied stage first, then one real board uniformly inside that stage.
     pub fn drawRisk(self: *Dump, rng: std.Random) Board {
         var occupied: [risk_bucket_count]usize = undefined;
-        var weights: [risk_bucket_count]usize = undefined;
         var n: usize = 0;
-        var total: usize = 0;
         for (self.risk_counts, 0..) |count, bucket| {
-            if (count == 0 or risk_bucket_weights[bucket] == 0) continue;
+            if (count == 0) continue;
             occupied[n] = bucket;
-            weights[n] = risk_bucket_weights[bucket];
             n += 1;
-            total += weights[n - 1];
         }
         std.debug.assert(n > 0);
-        var token = rng.uintLessThan(usize, total);
-        var bucket = occupied[0];
-        for (0..n) |i| {
-            if (token < weights[i]) {
-                bucket = occupied[i];
-                break;
-            }
-            token -= weights[i];
-        }
+        const bucket = occupied[rng.uintLessThan(usize, n)];
         var rank = rng.uintLessThan(usize, self.risk_counts[bucket]);
         for (0..self.len) |i| {
             const board = self.boardAt(i);
@@ -4192,8 +4180,6 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
 
 /// Optional harness cap for parallel training batches; production defaults to the historical 8.
 pub var train_batch_size_limit: usize = 8;
-
-pub var risk_bucket_weights: [risk_bucket_count]u8 = .{ 1, 1, 1 };
 
 /// Games per parallel training batch: min(cpu count, configured cap, max_threads), at least 1.
 pub fn trainBatchSize() usize {
