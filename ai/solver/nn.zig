@@ -242,7 +242,7 @@ fn dotSimd(a: []const f64, b: []const f64) f64 {
     while (i + 8 <= a.len) : (i += 8) {
         const x: V = a[i..][0..8].*;
         const y: V = b[i..][0..8].*;
-        acc = @mulAdd(V, x, y, acc);
+        acc += x * y;
     }
     var sum: f64 = @reduce(.Add, acc);
     while (i < a.len) : (i += 1) sum += a[i] * b[i];
