@@ -4,7 +4,7 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 zig build test-nn -Dslow-tests=false -Dnn-simd
 zig build test-nn-main -Dslow-tests=false
 c=/tmp/game2048-risk40-balanced-1k.bin
-x=/tmp/game2048-risk40-8192bias-screen.bin
+x=/tmp/game2048-risk40-2048bias-screen.bin
 d=/tmp/game2048-risk-v1.dmp
 [[ -f "$c" && -f "$x" && -f "$d" ]]
 run_eval() {
@@ -12,7 +12,7 @@ run_eval() {
   zig build nn -Doptimize=ReleaseFast -- 0 5 23200 0 4 riskmix 30 "$w" 1 - "$d" 40 2 2>&1 | tee "$out"
 }
 run_eval "$c" /tmp/game2048-risk40-balanced-quality.log
-run_eval "$x" /tmp/game2048-risk40-8192bias-quality.log
+run_eval "$x" /tmp/game2048-risk40-2048bias-quality.log
 python3 - <<'PY'
 import re
 
@@ -22,7 +22,7 @@ def stats(path):
             int(re.search(r'reach4096=(\d+)', row).group(1)),
             int(re.search(r'reach8192=(\d+)', row).group(1)))
 c = stats('/tmp/game2048-risk40-balanced-quality.log')
-x = stats('/tmp/game2048-risk40-8192bias-quality.log')
+x = stats('/tmp/game2048-risk40-2048bias-quality.log')
 print('quality control=', c, 'candidate=', x, 'ratio=', x[0] / c[0])
 assert x[0] / c[0] >= 0.97
 assert x[1] >= c[1] - 2 and x[2] >= c[2] - 2
