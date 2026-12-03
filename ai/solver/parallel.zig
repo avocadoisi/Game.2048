@@ -8,17 +8,6 @@ pub const max_threads = 8;
 /// left alone it is `max_threads`, which is what a single interactive run wants.
 pub var thread_limit: usize = max_threads;
 
-fn cpuCount() usize {
-    const global = struct {
-        var cached: std.atomic.Value(usize) = .init(0);
-    };
-    const cached = global.cached.load(.unordered);
-    if (cached > 0) return cached;
-    const count = std.Thread.getCpuCount() catch 1;
-    global.cached.store(count, .unordered);
-    return count;
-}
-
 /// Fills `out[i] = play(ctx, i)` for every i, split into contiguous chunks over threads.
 /// `play` must depend only on `(ctx, i)` (e.g. seed a PRNG from i), so the result is the same for any thread count.
 /// If a thread cannot be spawned, its chunk runs on the calling thread instead.
@@ -30,7 +19,8 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
         }
     };
     const n = out.len;
-    const threads = @max(1, @min(cpuCount(), thread_limit, max_threads, n));
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const threads = @max(1, @min(cpus, thread_limit, max_threads, n));
     if (threads == 1) return Work.run(ctx, out, 0);
 
     var handles: [max_threads]std.Thread = undefined;
