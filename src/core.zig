@@ -389,21 +389,24 @@ pub const GameState = struct {
     }
 
     pub fn spawnRandomTile(self: *GameState, rng: anytype) bool {
-        var empties: [BoardCellCount]Position = undefined;
         var empty_count: usize = 0;
-
-        for (0..BoardSize) |row| {
-            for (0..BoardSize) |col| {
-                if (self.board[row][col] == 0) {
-                    empties[empty_count] = .{ .row = row, .col = col };
-                    empty_count += 1;
-                }
-            }
-        }
-
+        for (self.board) |row| for (row) |value| {
+            if (value == 0) empty_count += 1;
+        };
         if (empty_count == 0) return false;
 
-        const pos = empties[rng.uintLessThan(usize, empty_count)];
+        var rank = rng.uintLessThan(usize, empty_count);
+        var pos: Position = undefined;
+        found: for (self.board, 0..) |row, row_index| {
+            for (row, 0..) |value, col| {
+                if (value != 0) continue;
+                if (rank == 0) {
+                    pos = .{ .row = row_index, .col = col };
+                    break :found;
+                }
+                rank -= 1;
+            }
+        }
         const value: Tile = if (rng.uintLessThan(u8, 10) == 0) 4 else 2;
         self.board[pos.row][pos.col] = value;
         return true;
