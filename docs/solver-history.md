@@ -3936,3 +3936,66 @@ unit tests は通ったため実装不備ではなく、同じ初期値から始
 score も改善しない。効率を判定するときは学習量だけでなく、生成された model の normal-start
 score と 2048 / 4096 / 8192 transition を同じ評価に含める。後で stage 分離を再試行する場合も、
 同一 value scale を保つ bootstrap 設計を先に作る必要がある。
+
+## 2026-12-04: 8192 / 空き 1 terminal checkpoint だけの学習効率（#399）
+
+#397 の balanced 2048/4096/8192+ を 100% start にすると 5,000 games は
+12,799,987→5,327,695 moves / 309.4→104.2 s となったが、wall の削減は 66.3% に止まり、
+依頼された「score −10% 以内で wall −80%」には届かなかった。次に architecture や update は
+変えず、実対局で採れた 8192 / 8192+ checkpoint のうち、空き 1 の terminal subset だけを
+start 分布として使う route を測った。`riskmix 100` に渡す dump は通常の `2048-DMP` なので、
+load / draw / spawn / TD の経路は balanced riskmix と同じである。
+
+source pool は #397 と同じ 1,000-game `riskdump`（2048/4096/8192+ を各 21,845、空き 1–6）。
+`max >= 8192` かつ空き 1 だけを選ぶと 65,535 件から **1,393** 件である。開始前の
+lr=0 horizon screen では 100 games が 53,843 moves（538.4 moves/game）。空き 1–3 の 10,695 件は
+69,614 moves（696.1/game）だったため、90% terminal + 10% opening では 80% 削減に届かない。
+効率目標を優先する候補を **100% terminal / 空き 1** に確定した。
+
+lr 0.0003 / seed 1 の 100-game screen は 44,313 moves / 0.8 s で、同じ historical serial
+screen の 191,881 moves / 3.2 s から moves **−76.9%**、wall **−75%**。生成 model を
+shipped base と 20 games paired した score は candidate 139,931.4、base 136,135.8 で
+candidate +3,795.6 だった（`pairw` 表示 B−A = −3,795.6±6,816.1、9 better / 11 worse だが
+screen に崩壊はない）。
+
+5,000-game full は次の通り。control は 2026-12-02 の同じ出荷 net / lr 0.0003 / seed 1 /
+通常開始 5,000-game result、candidate は 1,393 件の terminal pool から 100% start した。
+
+| arm | learning moves | wall | delta |
+| --- | ---: | ---: | ---: |
+| ordinary-start control | 12,799,987 | 309.4 s | — |
+| 8192 / empty1 100% | **2,816,682** | **52.2 s** | moves **−78.0%** / wall **−83.1%** |
+
+通常開始 9000..9039 の 2-ply same-spawn paired 40 games では candidate score 137,103.9、
+shipped base 127,222.0、candidate advantage **+9,881.9±6,520.0**（20 better / 20 worse）。
+同じ seed の non-paired 40 games では次の通りで、score は target の 90% floor を超えた。
+
+| policy | avg score | reach4096 | reach8192 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shipped base | 145,775.8 | 40/40 | 37/40 | 829.6 | 0.08 |
+| terminal-only trained | **143,146.0** | **39/40** | **33/40** | 829.3 | 0.08 |
+
+non-paired score ratio は **0.981960**（−1.8%）、inference cost は同じ net layout なので変わらず、
+paired quality と score floor は通った。ただし reach4096 が 1、reach8192 が 4 退化しており、
+moves 削減も user の 80% wall target とは別指標で 78.0% に留まる。`docs/measurement.md` の
+reach 非退化 gate を外すため、default / shipped policy には採用しない。
+
+**判定**: 実対局の terminal checkpoint だけへの start 分布変更でも、wall を 83% 減らしながら
+score をほぼ維持できることは確認した。序盤崩壊は起きず、探索速度も変わらない。一方で
+8192 到達を 37/40→33/40 失ったため、これは「強さを保った採用 recipe」ではなく、
+**10% score budget の中で wall 80% を狙う opt-in fast-training 証拠**として残す。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue399-risk-source.bin
+zig build nn -Doptimize=ReleaseFast -- 1000 0 9000 0 1 riskdump 30 /tmp/issue399-risk-source.bin 1 - /tmp/issue399-risk.dmp
+python3 scripts/filter_nn_dump.py /tmp/issue399-risk.dmp /tmp/issue399-terminal.dmp \
+  --min-tile 8192 --min-empties 1 --max-empties 1
+cp ai/solver/nn_weights.bin /tmp/issue399-terminal5000.bin
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue399-terminal5000.bin 1 - /tmp/issue399-terminal.dmp 100
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- 0 20 9000 0 2 pairw 30 /tmp/issue399-terminal5000.bin 1 - ai/solver/nn_weights.bin
+```
+
+抽出 script は `scripts/filter_nn_dump.py`、binary size / magic / class filter は
+`scripts/filter_nn_dump_test.py` で固定する。
