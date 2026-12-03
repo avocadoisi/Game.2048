@@ -147,10 +147,10 @@ pub fn scaleInit(net: *Net, k: f64) void {
 /// Activations kept from one forward pass; needed by `train`.
 pub const Cache = struct {
     rows: [core.BoardCellCount]usize = undefined,
-    z1: [h1_size]f64 = undefined,
-    a1: [h1_size]f64 = undefined,
-    z2: [h2_size]f64 = undefined,
-    a2: [h2_size]f64 = undefined,
+    z1: [h1_size]f64 align(64) = undefined,
+    a1: [h1_size]f64 align(64) = undefined,
+    z2: [h2_size]f64 align(64) = undefined,
+    a2: [h2_size]f64 align(64) = undefined,
     out: f64 = 0,
     /// The global features of the same board (empty array unless the build sets `-Dfeat`).
     feat: [feature_count]f64 = undefined,
