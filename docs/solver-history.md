@@ -4137,3 +4137,9 @@ ratio 0.985304 / 1.030091 / 1.018457。1 本目だけ reach8192 が 2 game 下�
 言えない。時間短縮を主張するには、mechanism 側（start 分布）ではなく kernel 側の改善が要る。
 なお risk 比率は 40% のままで、non-opening の合計は 60% に増えている。risk を増やす方向は
 45% で score cliff、50% で reach4096 退化だったが、shallow はその制約を受けない。
+
+**shallow 比率の上限**: shallow を 35%（risk 40% 固定、non-opening 75%）にすると、100-game
+screen の生成 model が holdout 26200..26239 で score 133,974.8 vs 139,216.8（ratio **0.962346**）
+となり 0.97 gate に届かなかった（到達率は reach4096 38 vs 39、reach8192 34 vs 33 で同等）。
+20% は通り 35% は落ちるので、shallow の採用値は 20% とする。境界をさらに 1% 刻みで詰めるのは
+holdout ノイズに対する当てはめになるため行わない。
