@@ -819,7 +819,6 @@ const Pick = struct {
     after: Board,
     reward: f64,
     value: f64,
-    score_delta: u32 = 0,
 };
 
 /// One legal move drawn uniformly: the exploration half of `Options.explore`. The pick's `value` is
@@ -833,7 +832,7 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
         if (!moved.changed) continue;
         var cache: Cache = undefined;
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
-        picks[n] = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache), .score_delta = moved.score_delta };
+        picks[n] = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         n += 1;
     }
     if (n == 0) return null;
@@ -854,7 +853,7 @@ fn pickMoveValue(vfn: Value, state: GameState, death: bool) ?Pick {
         if (!moved.changed) continue;
         var cache: Cache = undefined;
         const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
-        const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache), .score_delta = moved.score_delta };
+        const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = valueAt(vfn, next.board, &cache) };
         if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
     }
     return best;
@@ -2207,7 +2206,6 @@ fn pickTeacherValue(vfn: Value, state: GameState, mode: Mode, cache: *ValueCache
             .after = next.board,
             .reward = rewardOf(moved.score_delta, state.board, next.board),
             .value = search.chance(next, depth.ply, 1),
-            .score_delta = moved.score_delta,
         };
         const value = pick.reward + pick.value;
         if (best == null or value > best_value) {
@@ -4015,9 +4013,7 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
             if (randomPick(vfn, state, rng, opts.death)) |p| pick = p;
             moves += 1;
             pending = null;
-            state.board = pick.after;
-            state.score += pick.score_delta;
-            _ = state.spawnRandomTile(rng);
+            _ = state.move(pick.dir, rng);
             continue;
         }
         moves += 1;
@@ -4047,9 +4043,7 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
                 distStep(net, rng, buffer, if (opts.distill_lr > 0) opts.distill_lr else lr, &cache);
             }
         };
-        state.board = pick.after;
-        state.score += pick.score_delta;
-        _ = state.spawnRandomTile(rng);
+        _ = state.move(pick.dir, rng);
     }
     if (pending) |p| {
         if (!opts.distill_only) {
