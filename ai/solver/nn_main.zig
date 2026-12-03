@@ -1458,14 +1458,9 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         } else if (use_par) {
-            const late_batch_size = nn.trainBatchSize();
-            const early_batch_size = if (init.environ_map.get("GAME2048_BATCH_EARLY_SIZE")) |value|
-                @max(1, @min(std.fmt.parseInt(usize, value, 10) catch late_batch_size, parallel.max_threads))
-            else
-                late_batch_size;
+            const batch_size = nn.trainBatchSize();
             var g: usize = 0;
-            while (g < train_games) {
-                const batch_size = if (g * 2 < train_games) early_batch_size else late_batch_size;
+            while (g < train_games) : (g += @min(batch_size, train_games - g)) {
                 const games = @min(batch_size, train_games - g);
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - 0.9 * frac), if (want_diag) &diag else null, opts);
@@ -1488,7 +1483,6 @@ pub fn main(init: std.process.Init) !void {
                     std.debug.print("train {d}/{d} last game score {d}\n", .{ g + games, train_games, last_score });
                     try nn.save(&net, init.io, weights_path); // checkpoint
                 }
-                g += games;
             }
         } else {
             for (0..train_games) |g| {
