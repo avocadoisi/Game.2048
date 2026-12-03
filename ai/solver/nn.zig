@@ -4274,8 +4274,9 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     const start = net.*;
     const start_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(&start));
     const out_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
-    for (out_w) |*w| w.* = 0;
-    for (units[0..games]) |*u| {
+    const first = std.mem.bytesAsSlice(f64, std.mem.asBytes(&units[0].net));
+    for (out_w, first, start_w) |*o, v, s| o.* = v - s;
+    for (units[1..games]) |*u| {
         const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
         for (out_w, after, start_w) |*o, v, s| o.* += v - s;
     }
