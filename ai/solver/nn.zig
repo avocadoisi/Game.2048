@@ -158,7 +158,9 @@ pub const Cache = struct {
 
 pub fn levelOf(value: core.Tile) usize {
     if (value == 0) return 0;
-    return @min(levels - 1, std.math.log2_int(core.Tile, value));
+    // Legal tiles are powers of two, so the trailing-zero index is exactly log2(value).
+    // It avoids the integer-log2 floor machinery on this hot encoding path.
+    return @min(levels - 1, @ctz(value));
 }
 
 /// The global features of `board`, in `feature_all` order, each in 0..1.
