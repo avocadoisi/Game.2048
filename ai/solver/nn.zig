@@ -407,14 +407,14 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     var dz2: [h2_size]f64 = undefined;
     var da1: [h1_size]f64 = undefined;
     if (comptime width.simd) {
-        const V = @Vector(16, f64);
+        const V = @Vector(8, f64);
         const dvec: V = @splat(d);
         var i: usize = 0;
-        while (i + 16 <= h2_size) : (i += 16) {
-            const z: V = cache.z2[i..][0..16].*;
-            const weight: V = net.w3[i..][0..16].*;
+        while (i + 8 <= h2_size) : (i += 8) {
+            const z: V = cache.z2[i..][0..8].*;
+            const weight: V = net.w3[i..][0..8].*;
             const upstream = dvec * weight;
-            dz2[i..][0..16].* = if (comptime leaky == 0)
+            dz2[i..][0..8].* = if (comptime leaky == 0)
                 @select(f64, z > @as(V, @splat(0)), upstream, @as(V, @splat(0)))
             else
                 @select(f64, z > @as(V, @splat(0)), upstream, upstream * @as(V, @splat(leaky)));
@@ -424,20 +424,20 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     }
     for (0..h2_size) |j| {
         if (comptime width.simd) {
-            const V = @Vector(16, f64);
+            const V = @Vector(8, f64);
             const scale: V = @splat(dz2[j]);
             const rate: V = @splat(lr * dz2[j]);
             var i: usize = 0;
-            while (i + 16 <= h1_size) : (i += 16) {
-                const weight: V = net.w2[j][i..][0..16].*;
-                const activation: V = cache.a1[i..][0..16].*;
+            while (i + 8 <= h1_size) : (i += 8) {
+                const weight: V = net.w2[j][i..][0..8].*;
+                const activation: V = cache.a1[i..][0..8].*;
                 if (j == 0) {
-                    da1[i..][0..16].* = weight * scale;
+                    da1[i..][0..8].* = weight * scale;
                 } else {
-                    const acc: V = da1[i..][0..16].*;
-                    da1[i..][0..16].* = acc + weight * scale;
+                    const acc: V = da1[i..][0..8].*;
+                    da1[i..][0..8].* = acc + weight * scale;
                 }
-                if (step_clip <= 0) net.w2[j][i..][0..16].* = weight - rate * activation;
+                if (step_clip <= 0) net.w2[j][i..][0..8].* = weight - rate * activation;
             }
         } else {
             if (j == 0) {
@@ -451,17 +451,17 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     net.b3 -= capStep(lr * d, step_clip);
     if (comptime width.simd) {
         if (step_clip <= 0) {
-            const V = @Vector(16, f64);
+            const V = @Vector(8, f64);
             const rate: V = @splat(lr * d);
             const lr_vec: V = @splat(lr);
             var j: usize = 0;
-            while (j + 16 <= h2_size) : (j += 16) {
-                const w3: V = net.w3[j..][0..16].*;
-                const b2: V = net.b2[j..][0..16].*;
-                const a2: V = cache.a2[j..][0..16].*;
-                const grad2: V = dz2[j..][0..16].*;
-                net.w3[j..][0..16].* = w3 - rate * a2;
-                net.b2[j..][0..16].* = b2 - lr_vec * grad2;
+            while (j + 8 <= h2_size) : (j += 8) {
+                const w3: V = net.w3[j..][0..8].*;
+                const b2: V = net.b2[j..][0..8].*;
+                const a2: V = cache.a2[j..][0..8].*;
+                const grad2: V = dz2[j..][0..8].*;
+                net.w3[j..][0..8].* = w3 - rate * a2;
+                net.b2[j..][0..8].* = b2 - lr_vec * grad2;
             }
         }
     }
@@ -481,39 +481,39 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
 
     if (comptime width.simd) {
         if (step_clip <= 0) {
-            const V = @Vector(16, f64);
+            const V = @Vector(8, f64);
             var step: [h1_size]f64 = undefined;
             const lr_vec: V = @splat(lr);
             var i: usize = 0;
-            while (i + 16 <= h1_size) : (i += 16) {
-                const z: V = cache.z1[i..][0..16].*;
-                const grad: V = da1[i..][0..16].*;
+            while (i + 8 <= h1_size) : (i += 8) {
+                const z: V = cache.z1[i..][0..8].*;
+                const grad: V = da1[i..][0..8].*;
                 const active_grad: V = if (comptime leaky == 0)
                     @select(f64, z > @as(V, @splat(0)), grad, @as(V, @splat(0)))
                 else
                     @select(f64, z > @as(V, @splat(0)), grad, grad * @as(V, @splat(leaky)));
                 const delta = lr_vec * active_grad;
-                step[i..][0..16].* = delta;
-                const bias: V = net.b1[i..][0..16].*;
-                net.b1[i..][0..16].* = bias - delta;
+                step[i..][0..8].* = delta;
+                const bias: V = net.b1[i..][0..8].*;
+                net.b1[i..][0..8].* = bias - delta;
             }
             i = 0;
             for (cache.rows) |row| {
                 i = 0;
-                while (i + 16 <= h1_size) : (i += 16) {
-                    const weight: V = net.w1[row][i..][0..16].*;
-                    const delta: V = step[i..][0..16].*;
-                    net.w1[row][i..][0..16].* = weight - delta;
+                while (i + 8 <= h1_size) : (i += 8) {
+                    const weight: V = net.w1[row][i..][0..8].*;
+                    const delta: V = step[i..][0..8].*;
+                    net.w1[row][i..][0..8].* = weight - delta;
                 }
             }
             if (comptime feature_count > 0) {
                 for (0..feature_count) |k| if (cache.feat[k] != 0) {
                     const scale: V = @splat(cache.feat[k]);
                     i = 0;
-                    while (i + 16 <= h1_size) : (i += 16) {
-                        const weight: V = net.wf[k][i..][0..16].*;
-                        const delta: V = step[i..][0..16].*;
-                        net.wf[k][i..][0..16].* = weight - delta * scale;
+                    while (i + 8 <= h1_size) : (i += 8) {
+                        const weight: V = net.wf[k][i..][0..8].*;
+                        const delta: V = step[i..][0..8].*;
+                        net.wf[k][i..][0..8].* = weight - delta * scale;
                     }
                 };
             }
