@@ -8,11 +8,13 @@ s=/tmp/game2048-shallow-v1.dmp
 c=/tmp/game2048-wt-control.bin
 x=/tmp/game2048-wt-shallow.bin
 [[ -f "$d" && -f "$s" ]]
-cp ai/solver/nn_weights.bin "$c"
-cp ai/solver/nn_weights.bin "$x"
+rm -f "$c" "$x"
 : > /tmp/game2048-wt-control.log
 : > /tmp/game2048-wt-shallow.log
 for i in 1 2 3; do
+  # `nn` continues from an existing weights_path, so every timed run starts from the shipped net.
+  cp ai/solver/nn_weights.bin "$c"
+  cp ai/solver/nn_weights.bin "$x"
   GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0.0003 1 riskmix 30 "$c" 1 par "$d" 2 40 2>&1 | grep 'trained 3250 games,' | sed -E 's/.* in ([0-9.]+) s .*/\1/' >> /tmp/game2048-wt-control.log
   GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$s" GAME2048_SHALLOW_PERCENT=20 \
     zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2 40 2>&1 | grep 'trained 3250 games,' | sed -E 's/.* in ([0-9.]+) s .*/\1/' >> /tmp/game2048-wt-shallow.log
