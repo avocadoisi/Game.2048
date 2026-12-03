@@ -4194,7 +4194,7 @@ pub fn trainingSeed(seed: u64, index: usize) u64 {
 const BatchGameCtx = struct { net: *const Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
 
 const BatchGame = struct {
-    net: Net align(64),
+    net: Net,
     score: u32,
     moves: u32,
     capped: bool = false,
