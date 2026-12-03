@@ -840,8 +840,20 @@ fn randomPick(vfn: Value, state: GameState, rng: std.Random, death: bool) ?Pick 
 }
 
 /// Best legal move by reward + V(afterstate); null when no move changes the board.
+/// The training hot path is single-net only, so specialize the leaf call instead of dispatching the
+/// `Value` union for every legal move. Keep `pickMoveValue` for staged/quantized/paired evaluation.
 fn pickMove(net: *const Net, state: GameState, death: bool) ?Pick {
-    return pickMoveValue(.{ .single = net }, state, death);
+    var best: ?Pick = null;
+    for ([_]Direction{ .up, .left, .down, .right }) |d| {
+        var next = state;
+        const moved = next.slideTrusted(d);
+        if (!moved.changed) continue;
+        var cache: Cache = undefined;
+        const reward = if (death) -1 / reward_scale else rewardOf(moved.score_delta, state.board, next.board);
+        const pick: Pick = .{ .dir = d, .after = next.board, .reward = reward, .value = forward(net, next.board, &cache) };
+        if (best == null or pick.reward + pick.value > best.?.reward + best.?.value) best = pick;
+    }
+    return best;
 }
 
 /// `pickMove` for a single or staged value function.
