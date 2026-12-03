@@ -409,20 +409,20 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     for (0..h2_size) |j| {
         dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
         if (comptime width.simd) {
-            const V = @Vector(4, f64);
+            const V = @Vector(8, f64);
             const scale: V = @splat(dz2[j]);
             const rate: V = @splat(lr * dz2[j]);
             var i: usize = 0;
-            while (i + 4 <= h1_size) : (i += 4) {
-                const weight: V = net.w2[j][i..][0..4].*;
-                const activation: V = cache.a1[i..][0..4].*;
+            while (i + 8 <= h1_size) : (i += 8) {
+                const weight: V = net.w2[j][i..][0..8].*;
+                const activation: V = cache.a1[i..][0..8].*;
                 if (j == 0) {
-                    da1[i..][0..4].* = weight * scale;
+                    da1[i..][0..8].* = weight * scale;
                 } else {
-                    const acc: V = da1[i..][0..4].*;
-                    da1[i..][0..4].* = acc + weight * scale;
+                    const acc: V = da1[i..][0..8].*;
+                    da1[i..][0..8].* = acc + weight * scale;
                 }
-                if (step_clip <= 0) net.w2[j][i..][0..4].* = weight - rate * activation;
+                if (step_clip <= 0) net.w2[j][i..][0..8].* = weight - rate * activation;
             }
         } else {
             if (j == 0) {
