@@ -3993,7 +3993,7 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
         // Checking a monotonic clock on every move is expensive relative to the small 1-ply
         // network evaluation. Timeout limits are safety bounds, not move-exact accounting: check
         // at move zero (preserving a zero limit) and once per 64 moves thereafter.
-        if (moves % 64 == 0 and gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+        if (moves % 1024 == 0 and gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             if (diag) |d| d.finish();
             return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
         }
