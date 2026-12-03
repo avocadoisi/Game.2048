@@ -2,11 +2,13 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 d=/tmp/game2048-risk-v1.dmp
-x=/tmp/game2048-outfuse-1k.bin
-[[ -f "$d" && -f /tmp/game2048-time64-1k.bin ]]
-cp ai/solver/nn_weights.bin "$x"
-GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2 40 2>&1 | tee /tmp/game2048-outfuse-1k.log
-line=$(grep 'trained 1000 games,' /tmp/game2048-outfuse-1k.log | tail -1)
-moves=$(printf '%s' "$line" | sed -E 's/.*trained 1000 games, ([0-9]+) moves.*/\1/')
+c=/tmp/game2048-risk6-screen.bin
+x=/tmp/game2048-risk4-screen.bin
+[[ -f "$d" ]]
+for f in "$c" "$x"; do cp ai/solver/nn_weights.bin "$f"; done
+GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 100 0 9000 0.0003 1 riskmix 30 "$c" 1 par "$d" 2 40 2>&1 | tee /tmp/game2048-risk6-screen.log
+GAME2048_BATCH_SIZE=6 GAME2048_RISK_MAX_EMPTIES=4 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 100 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2 40 2>&1 | tee /tmp/game2048-risk4-screen.log
+line=$(grep 'trained 100 games,' /tmp/game2048-risk4-screen.log | tail -1)
+moves=$(printf '%s' "$line" | sed -E 's/.*trained 100 games, ([0-9]+) moves.*/\1/')
 seconds=$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
-printf 'METRIC training_seconds=%s\nMETRIC training_moves=%s\n' "$seconds" "$moves"
+printf 'METRIC training_moves=%s\nMETRIC training_seconds=%s\n' "$moves" "$seconds"
