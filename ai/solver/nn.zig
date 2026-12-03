@@ -298,19 +298,19 @@ fn dotLeaf(a: []const f64, b: []const f64) f64 {
 /// The leaf's first layer: the 16 one-hot rows summed chunk-wise, four rows per accumulator, so
 /// the chunk is four 4-long chains instead of one 16-long chain of dependent adds.
 fn layer1Leaf(net: *const Net, rows: *const [core.BoardCellCount]usize, z1: *[h1_size]f64, a1: *[h1_size]f64) void {
-    const V = @Vector(8, f64);
+    const V = @Vector(16, f64);
     const rows_per_lane = core.BoardCellCount / 4;
-    for (0..h1_size / 8) |chunk| {
-        const c = chunk * 8;
-        var acc: [4]V = .{ net.b1[c..][0..8].*, @splat(0), @splat(0), @splat(0) };
+    for (0..h1_size / 16) |chunk| {
+        const c = chunk * 16;
+        var acc: [4]V = .{ net.b1[c..][0..16].*, @splat(0), @splat(0), @splat(0) };
         inline for (0..rows_per_lane) |k| {
             inline for (0..4) |lane| {
-                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..8].*);
+                acc[lane] += @as(V, net.w1[rows[k + rows_per_lane * lane]][c..][0..16].*);
             }
         }
         const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
-        z1[c..][0..8].* = z;
-        a1[c..][0..8].* = if (comptime leaky == 0)
+        z1[c..][0..16].* = z;
+        a1[c..][0..16].* = if (comptime leaky == 0)
             @max(z, @as(V, @splat(0)))
         else
             @select(f64, z > @as(V, @splat(0)), z, z * @as(V, @splat(leaky)));
