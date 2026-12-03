@@ -426,7 +426,7 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         if (comptime width.simd) {
             const V = @Vector(8, f64);
             const scale: V = @splat(dz2[j]);
-            const rate: V = @splat(lr * dz2[j]);
+            const negative_rate: V = @splat(-lr * dz2[j]);
             var i: usize = 0;
             while (i + 8 <= h1_size) : (i += 8) {
                 const weight: V = net.w2[j][i..][0..8].*;
@@ -435,9 +435,9 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
                     da1[i..][0..8].* = weight * scale;
                 } else {
                     const acc: V = da1[i..][0..8].*;
-                    da1[i..][0..8].* = acc + weight * scale;
+                    da1[i..][0..8].* = @mulAdd(V, weight, scale, acc);
                 }
-                if (step_clip <= 0) net.w2[j][i..][0..8].* = weight - rate * activation;
+                if (step_clip <= 0) net.w2[j][i..][0..8].* = @mulAdd(V, negative_rate, activation, weight);
             }
         } else {
             if (j == 0) {
@@ -452,16 +452,16 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     if (comptime width.simd) {
         if (step_clip <= 0) {
             const V = @Vector(8, f64);
-            const rate: V = @splat(lr * d);
-            const lr_vec: V = @splat(lr);
+            const negative_rate: V = @splat(-lr * d);
+            const negative_lr: V = @splat(-lr);
             var j: usize = 0;
             while (j + 8 <= h2_size) : (j += 8) {
                 const w3: V = net.w3[j..][0..8].*;
                 const b2: V = net.b2[j..][0..8].*;
                 const a2: V = cache.a2[j..][0..8].*;
                 const grad2: V = dz2[j..][0..8].*;
-                net.w3[j..][0..8].* = w3 - rate * a2;
-                net.b2[j..][0..8].* = b2 - lr_vec * grad2;
+                net.w3[j..][0..8].* = @mulAdd(V, negative_rate, a2, w3);
+                net.b2[j..][0..8].* = @mulAdd(V, negative_lr, grad2, b2);
             }
         }
     }
