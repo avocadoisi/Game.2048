@@ -3333,7 +3333,22 @@ pub const shallow_max_tile: core.Tile = 1024;
 /// 4096 mid-depth checkpoints: a 40% start share over one training run draws ~1300 of them, with
 /// replacement, so the pool only needs to cover the band, not every board in it.
 pub const shallow_cap: usize = dump_cap / 16;
+/// The band just above `shallow`: one or two merges deeper, still with room to play. Boards here are
+/// only reachable with 7..8 empties (fewer empties means low-space, which is the risk pool's job).
+pub const mid_min_empties: usize = 7;
+pub const mid_max_empties: usize = 8;
+pub const mid_max_tile: core.Tile = 2048;
+pub const mid_cap: usize = shallow_cap;
 pub const shallow_magic = "2048-SHW";
+/// `u32` mid count in front of the entries and a `u64` dropped counter after them.
+const mid_trailer_len = 4 + 8;
+
+fn isMidStart(board: Board) bool {
+    const max = core.maxTile(board);
+    if (max < shallow_min_tile or max > mid_max_tile) return false;
+    const empties = countEmpty(board);
+    return empties >= mid_min_empties and empties <= mid_max_empties;
+}
 
 fn isShallowStart(board: Board) bool {
     const max = core.maxTile(board);
@@ -3376,6 +3391,11 @@ pub const Dump = struct {
     shallow_count: usize = 0,
     /// Mid-depth boards seen after the shallow cap filled; they are dropped like `dropped` above.
     shallow_dropped: u64 = 0,
+    /// The deeper half of the mid-depth band (see `isMidStart`), in its own array so neither half
+    /// crowds out the other.
+    mid_entries: [mid_cap][dump_entry_len]u8 = undefined,
+    mid_count: usize = 0,
+    mid_dropped: u64 = 0,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
 
@@ -3401,7 +3421,17 @@ pub const Dump = struct {
     }
 
     /// Keep one mid-depth checkpoint per board of that class, to a fixed cap, in a separate array.
+    /// Both halves of the band go through here; each has its own slots.
     pub fn offerShallow(self: *Dump, board: Board) void {
+        if (isMidStart(board)) {
+            if (self.mid_count == mid_cap) {
+                self.mid_dropped += 1;
+                return;
+            }
+            self.mid_entries[self.mid_count] = encodeBoard(board);
+            self.mid_count += 1;
+            return;
+        }
         if (!isShallowStart(board)) return;
         if (self.shallow_count == shallow_cap) {
             self.shallow_dropped += 1;
@@ -3454,40 +3484,62 @@ pub const Dump = struct {
         unreachable;
     }
 
-    /// Uniform draw of one stored mid-depth checkpoint, counted like `drawRisk`.
+    /// Uniform draw of one stored mid-depth checkpoint over both halves of the band, counted like
+    /// `drawRisk`. The share of each half is the share of the pool, so a run can lean deeper by
+    /// recording more of those boards.
     pub fn drawShallow(self: *Dump, rng: std.Random) Board {
-        std.debug.assert(self.shallow_count > 0);
+        const total = self.shallow_count + self.mid_count;
+        std.debug.assert(total > 0);
         _ = self.draws.fetchAdd(1, .monotonic);
-        return decodeBoard(&self.shallow_entries[rng.uintLessThan(usize, self.shallow_count)]);
+        const index = rng.uintLessThan(usize, total);
+        if (index < self.shallow_count) return decodeBoard(&self.shallow_entries[index]);
+        return decodeBoard(&self.mid_entries[index - self.shallow_count]);
     }
 
     /// The shallow pool as its own file, so a run can carry a risk pool and a mid-depth pool without
     /// either pool's contents depending on the other.
     pub fn saveShallow(self: *const Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
-        const bytes = try gpa.alloc(u8, dump_header_len + self.shallow_count * dump_entry_len);
+        const bytes = try gpa.alloc(u8, dump_header_len + (self.shallow_count + self.mid_count) * dump_entry_len + mid_trailer_len);
         defer gpa.free(bytes);
         var w = blob.Writer.init(bytes);
         w.raw(shallow_magic);
         w.writeU32(@intCast(self.shallow_count));
         w.raw(std.mem.sliceAsBytes(self.shallow_entries[0..self.shallow_count]));
+        w.writeU32(@intCast(self.mid_count));
+        w.raw(std.mem.sliceAsBytes(self.mid_entries[0..self.mid_count]));
+        w.writeU64(self.mid_dropped);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
     }
 
     pub fn parseShallow(self: *Dump, bytes: []const u8) !void {
         self.shallow_count = 0;
         self.shallow_dropped = 0;
+        self.mid_count = 0;
+        self.mid_dropped = 0;
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(shallow_magic.len), shallow_magic)) return error.BadDumpMagic;
         const count = try r.readU32();
         if (count > shallow_cap) return error.DumpTooLarge;
-        if (bytes.len != dump_header_len + @as(usize, count) * dump_entry_len) return error.WrongDumpFileSize;
+        const shallow_len = dump_header_len + @as(usize, count) * dump_entry_len;
+        // A pool recorded before the band had a deeper half is still a valid pool: shallow only.
+        if (bytes.len == shallow_len) {
+            try r.raw(std.mem.sliceAsBytes(self.shallow_entries[0..count]));
+            self.shallow_count = count;
+            return;
+        }
         try r.raw(std.mem.sliceAsBytes(self.shallow_entries[0..count]));
         self.shallow_count = count;
+        const mid = try r.readU32();
+        if (mid > mid_cap) return error.DumpTooLarge;
+        if (bytes.len != shallow_len + 4 + @as(usize, mid) * dump_entry_len + 8) return error.WrongDumpFileSize;
+        try r.raw(std.mem.sliceAsBytes(self.mid_entries[0..mid]));
+        self.mid_count = mid;
+        self.mid_dropped = try r.readU64();
     }
 
     pub fn loadShallow(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + shallow_cap * dump_entry_len + 1));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + (shallow_cap + mid_cap) * dump_entry_len + mid_trailer_len + 1));
         defer gpa.free(bytes);
         try self.parseShallow(bytes);
     }
@@ -7163,6 +7215,82 @@ test "shallow pool round trips in its own file and rejects the risk dump" {
     try std.testing.expectEqual(@as(usize, 1), risk_loaded.len);
     try std.testing.expectEqual([_]usize{ 0, 1, 0 }, risk_loaded.risk_counts);
     try std.testing.expectError(error.BadDumpMagic, loaded.loadShallow(io, std.testing.allocator, risk_path));
+}
+
+test "mid class is max tile 512..2048 with 7..=8 empties and never overlaps shallow" {
+    try std.testing.expect(isMidStart(shallowFixture(7, 512)));
+    try std.testing.expect(isMidStart(shallowFixture(8, 1024)));
+    try std.testing.expect(isMidStart(shallowFixture(8, 2048)));
+    try std.testing.expect(!isMidStart(shallowFixture(6, 1024)));
+    try std.testing.expect(!isMidStart(shallowFixture(9, 1024)));
+    try std.testing.expect(!isMidStart(shallowFixture(8, 4096)));
+    try std.testing.expect(!isMidStart(shallowFixture(8, 256)));
+    for (0..16) |empties| {
+        const board = shallowFixture(empties, 1024);
+        try std.testing.expect(!(isMidStart(board) and isShallowStart(board)));
+    }
+}
+
+test "mid checkpoints get their own slots and mix into the shallow draw" {
+    var dump: Dump = .{};
+    const shallow_board = shallowFixture(12, 1024);
+    const deeper_board = shallowFixture(8, 2048);
+    dump.offerShallow(shallow_board);
+    dump.offerShallow(deeper_board);
+    try std.testing.expectEqual(@as(usize, 1), dump.shallow_count);
+    try std.testing.expectEqual(@as(usize, 1), dump.mid_count);
+    try std.testing.expectEqual(deeper_board, decodeBoard(&dump.mid_entries[0]));
+
+    var prng = std.Random.DefaultPrng.init(4200);
+    var shallow_hits: usize = 0;
+    var mid_hits: usize = 0;
+    for (0..64) |_| {
+        const drawn = dump.drawShallow(prng.random());
+        if (isMidStart(drawn)) mid_hits += 1 else shallow_hits += 1;
+        try std.testing.expect(isMidStart(drawn) or isShallowStart(drawn));
+    }
+    try std.testing.expect(shallow_hits > 0 and mid_hits > 0);
+    try std.testing.expectEqual(@as(u64, 64), dump.draws.load(.monotonic));
+}
+
+test "shallow file round trips both halves and still reads a shallow-only file" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/both.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    const old_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/old.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(old_path);
+
+    var dump: Dump = .{};
+    const a = shallowFixture(12, 512);
+    const b = shallowFixture(8, 2048);
+    dump.offerShallow(a);
+    dump.offerShallow(b);
+    try dump.saveShallow(io, std.testing.allocator, path);
+
+    var loaded: Dump = .{};
+    try loaded.loadShallow(io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(usize, 1), loaded.shallow_count);
+    try std.testing.expectEqual(@as(usize, 1), loaded.mid_count);
+    try std.testing.expectEqual(a, decodeBoard(&loaded.shallow_entries[0]));
+    try std.testing.expectEqual(b, decodeBoard(&loaded.mid_entries[0]));
+
+    // A file written before the deeper half existed still loads, with no mid entries.
+    var shallow_only: Dump = .{};
+    shallow_only.offerShallow(a);
+    var old_bytes: [dump_header_len + dump_entry_len]u8 = undefined;
+    var w = blob.Writer.init(&old_bytes);
+    w.raw(shallow_magic);
+    w.writeU32(1);
+    w.raw(std.mem.sliceAsBytes(shallow_only.shallow_entries[0..1]));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = old_path, .data = &old_bytes });
+    var old_loaded: Dump = .{};
+    try old_loaded.loadShallow(io, std.testing.allocator, old_path);
+    try std.testing.expectEqual(@as(usize, 1), old_loaded.shallow_count);
+    try std.testing.expectEqual(@as(usize, 0), old_loaded.mid_count);
 }
 
 test "shallow starts are opt-in and the off path keeps the rng stream" {
