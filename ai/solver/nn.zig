@@ -3339,6 +3339,11 @@ pub const Dump = struct {
     dropped: u64 = 0,
     /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
     risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
+    /// Packed entry indices grouped by risk bucket. u16 is exact because dump_cap is 2^16;
+    /// loaded dumps build this once, so parallel draws avoid rescanning every encoded board.
+    risk_indices: [dump_cap]u16 = undefined,
+    risk_offsets: [risk_bucket_count + 1]usize = .{ 0, 0, 0, 0 },
+    risk_index_ready: bool = false,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
 
@@ -3367,6 +3372,23 @@ pub const Dump = struct {
         std.debug.assert(self.len < dump_cap);
         self.entries[self.len] = encodeBoard(board);
         self.len += 1;
+        self.risk_index_ready = false;
+    }
+
+    fn buildRiskIndex(self: *Dump) void {
+        var offset: usize = 0;
+        for (self.risk_counts, 0..) |count, bucket| {
+            self.risk_offsets[bucket] = offset;
+            offset += count;
+        }
+        self.risk_offsets[risk_bucket_count] = offset;
+        var cursor = self.risk_offsets[0..risk_bucket_count].*;
+        for (0..self.len) |i| {
+            const bucket = riskBucket(self.boardAt(i)) orelse continue;
+            self.risk_indices[cursor[bucket]] = @intCast(i);
+            cursor[bucket] += 1;
+        }
+        self.risk_index_ready = true;
     }
 
     /// The `index`-th stored afterstate, decoded back to tiles.
@@ -3394,6 +3416,11 @@ pub const Dump = struct {
         std.debug.assert(n > 0);
         const bucket = occupied[rng.uintLessThan(usize, n)];
         var rank = rng.uintLessThan(usize, self.risk_counts[bucket]);
+        if (self.risk_index_ready) {
+            const index = self.risk_offsets[bucket] + rank;
+            _ = self.draws.fetchAdd(1, .monotonic);
+            return self.boardAt(self.risk_indices[index]);
+        }
         for (0..self.len) |i| {
             const board = self.boardAt(i);
             if (riskBucket(board) != bucket) continue;
@@ -3436,6 +3463,7 @@ pub const Dump = struct {
         for (0..count) |i| if (riskBucket(self.boardAt(i))) |bucket| {
             self.risk_counts[bucket] += 1;
         };
+        self.buildRiskIndex();
     }
 
     pub fn load(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
