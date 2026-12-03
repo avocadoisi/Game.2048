@@ -3326,10 +3326,10 @@ fn riskBucket(board: Board) ?usize {
 /// A 40% deep start skips this whole band, so a minority of starts here is the cheaper half of the
 /// same shortcut: the max tile is one or two merges below the risk classes and the board still has
 /// room to play, which is where a deep start is most likely to teach the wrong shape.
-pub const shallow_min_empties: usize = 7;
+pub const shallow_min_empties: usize = 9;
 pub const shallow_max_empties: usize = 13;
 pub const shallow_min_tile: core.Tile = 512;
-pub const shallow_max_tile: core.Tile = 2048;
+pub const shallow_max_tile: core.Tile = 1024;
 /// 4096 mid-depth checkpoints: a 40% start share over one training run draws ~1300 of them, with
 /// replacement, so the pool only needs to cover the band, not every board in it.
 pub const shallow_cap: usize = dump_cap / 16;
@@ -7093,13 +7093,13 @@ fn shallowFixture(empties: usize, max: core.Tile) Board {
     return board;
 }
 
-test "shallow class is max tile 512..2048 with 7..=13 empties" {
+test "shallow class is max tile 512..1024 with 9..=13 empties" {
     try std.testing.expect(isShallowStart(shallowFixture(12, 512)));
-    try std.testing.expect(isShallowStart(shallowFixture(7, 1024)));
-    try std.testing.expect(isShallowStart(shallowFixture(13, 2048)));
-    try std.testing.expect(!isShallowStart(shallowFixture(6, 1024)));
+    try std.testing.expect(isShallowStart(shallowFixture(9, 1024)));
+    try std.testing.expect(isShallowStart(shallowFixture(13, 1024)));
+    try std.testing.expect(!isShallowStart(shallowFixture(8, 1024)));
     try std.testing.expect(!isShallowStart(shallowFixture(14, 1024)));
-    try std.testing.expect(!isShallowStart(shallowFixture(12, 4096)));
+    try std.testing.expect(!isShallowStart(shallowFixture(12, 2048)));
     try std.testing.expect(!isShallowStart(shallowFixture(12, 256)));
     var opening_rng = std.Random.DefaultPrng.init(1);
     try std.testing.expect(!isShallowStart(GameState.gameStart(opening_rng.random()).board));

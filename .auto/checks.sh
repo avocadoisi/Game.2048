@@ -13,7 +13,8 @@ if [[ ! -f "$n" ]]; then
   exit 0
 fi
 for bin in "$o" "$n"; do
-  zig build nn -Doptimize=ReleaseFast -- 0 20 26600 0 2 riskmix 30 "$bin" 1 - "$d" 1 2 2>&1 | tee "/tmp/game2048-mid-$(basename "$bin" .bin).log"
+  tag=$(basename "$bin" .bin)
+  zig build nn -Doptimize=ReleaseFast -- 0 20 26600 0 2 riskmix 30 "$bin" 1 - "$d" 1 2 2>&1 | tee "/tmp/game2048-mid-$tag.log"
 done
 python3 - <<'PY'
 import re
@@ -22,8 +23,8 @@ def read(p):
     return (float(re.search(r'avg score=([0-9.]+)', line).group(1)),
             int(re.search(r'reach4096=(\d+)', line).group(1)),
             int(re.search(r'reach8192=(\d+)', line).group(1)))
-o = read('/tmp/game2048-mid-mid-old.log')
-n = read('/tmp/game2048-mid-mid-new.log')
+o = read('/tmp/game2048-mid-game2048-mid-old.log')
+n = read('/tmp/game2048-mid-game2048-mid-new.log')
 print('narrow', o[0], o[1], o[2])
 print('wide  ', n[0], n[1], n[2])
 ratio = n[0] / o[0]
