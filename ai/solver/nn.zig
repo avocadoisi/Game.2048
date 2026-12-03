@@ -4217,6 +4217,79 @@ fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
     return result;
 }
 
+const BatchPoolJob = struct {
+    ctx: BatchGameCtx,
+    units: []BatchGame,
+};
+
+var batch_pool_started = false;
+var batch_pool_workers: u8 = 0;
+var batch_pool_ready: std.atomic.Value(u8) = .init(0);
+var batch_pool_job: std.atomic.Value(usize) = .init(0);
+var batch_pool_epoch: std.atomic.Value(u32) = .init(0);
+var batch_pool_done: std.atomic.Value(u32) = .init(0);
+
+fn batchPoolWorker(id: usize) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var seen = batch_pool_epoch.load(.acquire);
+    const bit: u8 = @as(u8, 1) << @intCast(id - 1);
+    _ = batch_pool_ready.fetchOr(bit, .release);
+    while (true) {
+        while (batch_pool_epoch.load(.acquire) == seen)
+            io.futexWaitUncancelable(u32, &batch_pool_epoch.raw, seen);
+        seen = batch_pool_epoch.load(.acquire);
+        const address = batch_pool_job.load(.acquire);
+        const job: *const BatchPoolJob = @ptrFromInt(address);
+        if (id < job.units.len) {
+            job.units[id] = runBatchGame(job.ctx, id);
+            _ = batch_pool_done.fetchAdd(1, .release);
+            io.futexWake(u32, &batch_pool_done.raw, 1);
+        }
+    }
+}
+
+fn startBatchPool() void {
+    if (batch_pool_started) return;
+    batch_pool_started = true;
+    if (comptime builtin.target.os.tag == .freestanding or builtin.single_threaded) return;
+    var mask: u8 = 0;
+    inline for (1..parallel.max_threads) |id| {
+        if (std.Thread.spawn(.{}, batchPoolWorker, .{id})) |thread| {
+            thread.detach();
+            const bit: u8 = @as(u8, 1) << @intCast(id - 1);
+            while ((batch_pool_ready.load(.acquire) & bit) == 0) std.Thread.yield() catch {};
+            mask |= bit;
+        } else |_| {}
+    }
+    batch_pool_workers = mask;
+}
+
+fn runBatchPool(ctx: BatchGameCtx, units: []BatchGame) void {
+    if (comptime builtin.target.os.tag == .freestanding or builtin.single_threaded) {
+        parallel.map(BatchGame, units, ctx, runBatchGame);
+        return;
+    }
+    startBatchPool();
+    var job: BatchPoolJob = .{ .ctx = ctx, .units = units };
+    batch_pool_done.store(0, .monotonic);
+    batch_pool_job.store(@intFromPtr(&job), .release);
+    _ = batch_pool_epoch.fetchAdd(1, .release);
+    std.Io.Threaded.global_single_threaded.io().futexWake(u32, &batch_pool_epoch.raw, std.math.maxInt(u32));
+
+    units[0] = runBatchGame(ctx, 0);
+    var waiting: u32 = 0;
+    for (1..units.len) |id| {
+        const bit: u8 = @as(u8, 1) << @intCast(id - 1);
+        if ((batch_pool_workers & bit) != 0) waiting += 1 else units[id] = runBatchGame(ctx, id);
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    while (true) {
+        const done = batch_pool_done.load(.acquire);
+        if (done >= waiting) break;
+        io.futexWaitUncancelable(u32, &batch_pool_done.raw, done);
+    }
+}
+
 /// What a batch reports back to the CLI: the score of the last game (the historical return of
 /// `trainBatch`/`trainBatchOpts`) plus the moves the whole batch played. The moves are what the serial
 /// loop adds to `total_moves`; without them the `par` path printed `0 moves`, which read as
@@ -4277,14 +4350,14 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     // a batch applies one step: the per-game nets accumulate the gradient, and the merge below
     // caps that single step. Capping inside the games would cap 8 sub-steps instead of one.
     thread_opts.step_clip = 0;
-    parallel.map(BatchGame, units[0..games], BatchGameCtx{
+    runBatchPool(BatchGameCtx{
         .net = net,
         .seed = seed,
         .first_game = first_game,
         .lr = lr,
         .want_diag = diag != null,
         .opts = thread_opts,
-    }, runBatchGame);
+    }, units[0..games]);
 
     var moves: u64 = 0;
     var capped_game: ?usize = null;
