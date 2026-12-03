@@ -9,8 +9,8 @@ s=/tmp/game2048-shallow-v1.dmp
 c=/tmp/game2048-full-control.bin
 x=/tmp/game2048-full-shallow20.bin
 [[ -f "$c" && -f "$x" && -f "$d" && -f "$s" ]]
-zig build nn -Doptimize=ReleaseFast -- 0 40 25600 0 4 riskmix 30 "$c" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-control-quality.log
-zig build nn -Doptimize=ReleaseFast -- 0 40 25600 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-shallow-quality.log
+zig build nn -Doptimize=ReleaseFast -- 0 40 25800 0 4 riskmix 30 "$c" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-control-quality.log
+zig build nn -Doptimize=ReleaseFast -- 0 40 25800 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-shallow-quality.log
 python3 - <<'PY'
 import re
 def read(path):
