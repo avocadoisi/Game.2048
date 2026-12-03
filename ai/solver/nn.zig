@@ -405,7 +405,7 @@ fn capStep(delta: f64, cap: f64) f64 {
 pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
     const d = cache.out - target;
     var dz2: [h2_size]f64 = undefined;
-    var da1 = std.mem.zeroes([h1_size]f64);
+    var da1: [h1_size]f64 = undefined;
     for (0..h2_size) |j| {
         dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
         if (comptime width.simd) {
@@ -414,14 +414,22 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
             const rate: V = @splat(lr * dz2[j]);
             var i: usize = 0;
             while (i + 4 <= h1_size) : (i += 4) {
-                const acc: V = da1[i..][0..4].*;
                 const weight: V = net.w2[j][i..][0..4].*;
                 const activation: V = cache.a1[i..][0..4].*;
-                da1[i..][0..4].* = acc + weight * scale;
+                if (j == 0) {
+                    da1[i..][0..4].* = weight * scale;
+                } else {
+                    const acc: V = da1[i..][0..4].*;
+                    da1[i..][0..4].* = acc + weight * scale;
+                }
                 if (step_clip <= 0) net.w2[j][i..][0..4].* = weight - rate * activation;
             }
         } else {
-            for (0..h1_size) |i| da1[i] += net.w2[j][i] * dz2[j];
+            if (j == 0) {
+                for (0..h1_size) |i| da1[i] = net.w2[j][i] * dz2[j];
+            } else {
+                for (0..h1_size) |i| da1[i] += net.w2[j][i] * dz2[j];
+            }
         }
     }
 
