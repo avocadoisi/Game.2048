@@ -3,8 +3,8 @@ set -euo pipefail;cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 zig build test-nn -Dslow-tests=false -Dnn-simd;zig build test-nn-main -Dslow-tests=false
 x=/tmp/game2048-w2fuse-full.bin;r=/tmp/game2048-outdot-full.bin;d=/tmp/game2048-risk-v1.dmp
 [[ -f "$x" && -f "$r" ]];cmp "$x" "$r"
-zig build nn -Doptimize=ReleaseFast -- 0 10 19400 0 4 riskmix 30 "$r" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-w2fuse-full-control.log
-zig build nn -Doptimize=ReleaseFast -- 0 10 19400 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-w2fuse-full-candidate.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 19500 0 4 riskmix 30 "$r" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-w2fuse-full-control.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 19500 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-w2fuse-full-candidate.log
 python3 - /tmp/game2048-w2fuse-full-control.log /tmp/game2048-w2fuse-full-candidate.log <<'PY'
 import re,sys
 def v(p):
