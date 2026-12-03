@@ -3339,6 +3339,10 @@ pub const mid_min_empties: usize = 7;
 pub const mid_max_empties: usize = 8;
 pub const mid_max_tile: core.Tile = 2048;
 pub const mid_cap: usize = shallow_cap;
+/// Out of 8 mid-depth draws, how many come from the deeper half. The two halves fill to their own
+/// caps, so a count-proportional draw is 50/50; leaning deeper is the cheaper start, at the risk of
+/// teaching the model boards it has seen less of.
+pub const deeper_half_weight: u8 = 6;
 pub const shallow_magic = "2048-SHW";
 /// `u32` mid count in front of the entries and a `u64` dropped counter after them.
 const mid_trailer_len = 4 + 8;
@@ -3484,16 +3488,17 @@ pub const Dump = struct {
         unreachable;
     }
 
-    /// Uniform draw of one stored mid-depth checkpoint over both halves of the band, counted like
-    /// `drawRisk`. The share of each half is the share of the pool, so a run can lean deeper by
-    /// recording more of those boards.
+    /// Draw one stored mid-depth checkpoint, counted like `drawRisk`. The deeper half is drawn
+    /// `deeper_half_weight` times out of 8 when it is available, so a run can lean deeper without
+    /// changing how many boards each half records.
     pub fn drawShallow(self: *Dump, rng: std.Random) Board {
-        const total = self.shallow_count + self.mid_count;
-        std.debug.assert(total > 0);
+        std.debug.assert(self.shallow_count + self.mid_count > 0);
         _ = self.draws.fetchAdd(1, .monotonic);
-        const index = rng.uintLessThan(usize, total);
-        if (index < self.shallow_count) return decodeBoard(&self.shallow_entries[index]);
-        return decodeBoard(&self.mid_entries[index - self.shallow_count]);
+        const has_mid = self.mid_count > 0;
+        if (has_mid and (self.shallow_count == 0 or rng.uintLessThan(u8, 8) < deeper_half_weight)) {
+            return decodeBoard(&self.mid_entries[rng.uintLessThan(usize, self.mid_count)]);
+        }
+        return decodeBoard(&self.shallow_entries[rng.uintLessThan(usize, self.shallow_count)]);
     }
 
     /// The shallow pool as its own file, so a run can carry a risk pool and a mid-depth pool without
@@ -7244,13 +7249,16 @@ test "mid checkpoints get their own slots and mix into the shallow draw" {
     var prng = std.Random.DefaultPrng.init(4200);
     var shallow_hits: usize = 0;
     var mid_hits: usize = 0;
-    for (0..64) |_| {
+    for (0..1024) |_| {
         const drawn = dump.drawShallow(prng.random());
         if (isMidStart(drawn)) mid_hits += 1 else shallow_hits += 1;
         try std.testing.expect(isMidStart(drawn) or isShallowStart(drawn));
     }
     try std.testing.expect(shallow_hits > 0 and mid_hits > 0);
-    try std.testing.expectEqual(@as(u64, 64), dump.draws.load(.monotonic));
+    // the deeper half is drawn `deeper_half_weight` times out of 8
+    const share = mid_hits * 8;
+    try std.testing.expect(share > 5 * 1024 and share < 7 * 1024);
+    try std.testing.expectEqual(@as(u64, 1024), dump.draws.load(.monotonic));
 }
 
 test "shallow file round trips both halves and still reads a shallow-only file" {
