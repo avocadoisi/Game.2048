@@ -6,11 +6,14 @@ zig build test-nn -Dslow-tests=false -Dnn-simd
 zig build test-nn-main -Dslow-tests=false
 d=/tmp/game2048-risk-v1.dmp
 s=/tmp/game2048-shallow-v1.dmp
-c=/tmp/game2048-full-control.bin
-x=/tmp/game2048-full-shallow20.bin
-[[ -f "$c" && -f "$x" && -f "$d" && -f "$s" ]]
-zig build nn -Doptimize=ReleaseFast -- 0 40 25800 0 4 riskmix 30 "$c" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-control-quality.log
-zig build nn -Doptimize=ReleaseFast -- 0 40 25800 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-shallow-quality.log
+c=/tmp/game2048-wt-control.bin
+x=/tmp/game2048-wt-shallow.bin
+r=/tmp/game2048-full-shallow20.bin
+[[ -f "$c" && -f "$x" && -f "$r" && -f "$d" && -f "$s" ]]
+# Retraining is deterministic: the timed candidate must still be the model that passed both holdouts.
+cmp "$x" "$r"
+zig build nn -Doptimize=ReleaseFast -- 0 40 26000 0 4 riskmix 30 "$c" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-control-quality.log
+zig build nn -Doptimize=ReleaseFast -- 0 40 26000 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-full-shallow-quality.log
 python3 - <<'PY'
 import re
 def read(path):
