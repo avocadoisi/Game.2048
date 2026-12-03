@@ -3,7 +3,7 @@
 # 2 * sqrt(8/6) = 2.3 so both arms apply comparable per-game step sizes.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-arm=${ARM:-candidate}
+arm=${ARM:-control}
 d=/tmp/game2048-risk-v1.dmp
 s=/tmp/game2048-shallow-both-v1.dmp
 [[ -f "$d" && -f "$s" ]]
