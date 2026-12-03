@@ -4029,8 +4029,10 @@ weight update を同じ pass に融合した。1,000-game screen は 3.8→3.7 s
 12.7→11.7 s（**−7.9%**）で、7,009,245 moves と trained weight は byte-for-byte 同一だった。
 19400..19439 と独立 19500..19539 の 2 つの holdout も control と candidate の score / reach が
 完全一致した。layer1 V8、activation fusion、`b1` update、`da1` 初期化、batch merge の初項初期化、
-caller-side final chunk は 1,000-game 3.7 s と weight identity を維持する exact simplification
-だったが、それ単体の追加 speed-up は再現しなかった。fused SIMD 後に batch 8 / scale 1 は
+caller-side final chunk、hidden/output gradient V8、first-layer gradient-step V8 は 1,000-game
+3.7 s と weight identity を維持する exact simplification だったが、それ単体の追加 speed-up は
+再現しなかった。batch 6 scale 1.5 と mix 43% も 100-game screen で moves を改善できず、native
+CPU code generation は 3.6→3.6 s で同着だった。fused SIMD 後に batch 8 / scale 1 は
 20300 holdout を通って 10.9 s だったが、独立 20400..20439 では score 151,707.1→141,876.6
 （ratio 0.935201）、reach8192 37/40→34/40 で失敗した。batch 7 / scale 1 も 20600 holdout を通った
 後、20700..20739 では 157,437.5→147,670.2（ratio 0.937961）、reach8192 40/40→36/40 で失敗した。
