@@ -448,7 +448,7 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
 
     if (comptime width.simd) {
         if (step_clip <= 0) {
-            const V = @Vector(4, f64);
+            const V = @Vector(8, f64);
             var step: [h1_size]f64 = undefined;
             for (0..h1_size) |i| {
                 step[i] = lr * actGrad(cache.z1[i], da1[i]);
@@ -457,20 +457,20 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
             var i: usize = 0;
             for (cache.rows) |row| {
                 i = 0;
-                while (i + 4 <= h1_size) : (i += 4) {
-                    const weight: V = net.w1[row][i..][0..4].*;
-                    const delta: V = step[i..][0..4].*;
-                    net.w1[row][i..][0..4].* = weight - delta;
+                while (i + 8 <= h1_size) : (i += 8) {
+                    const weight: V = net.w1[row][i..][0..8].*;
+                    const delta: V = step[i..][0..8].*;
+                    net.w1[row][i..][0..8].* = weight - delta;
                 }
             }
             if (comptime feature_count > 0) {
                 for (0..feature_count) |k| if (cache.feat[k] != 0) {
                     const scale: V = @splat(cache.feat[k]);
                     i = 0;
-                    while (i + 4 <= h1_size) : (i += 4) {
-                        const weight: V = net.wf[k][i..][0..4].*;
-                        const delta: V = step[i..][0..4].*;
-                        net.wf[k][i..][0..4].* = weight - delta * scale;
+                    while (i + 8 <= h1_size) : (i += 8) {
+                        const weight: V = net.wf[k][i..][0..8].*;
+                        const delta: V = step[i..][0..8].*;
+                        net.wf[k][i..][0..8].* = weight - delta * scale;
                     }
                 };
             }
