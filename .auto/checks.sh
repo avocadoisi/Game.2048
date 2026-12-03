@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 zig build test-nn -Dslow-tests=false -Dnn-simd
 zig build test-nn-main -Dslow-tests=false
-x=/tmp/game2048-reuseslide-full.bin
-r=/tmp/game2048-simd-fused-3250.bin
+x=/tmp/game2048-mapinto-1k.bin
+r=/tmp/game2048-time64-1k.bin
 d=/tmp/game2048-risk-v1.dmp
 [[ -f "$x" && -f "$r" && -f "$d" ]]
 cmp "$x" "$r"
-zig build nn -Doptimize=ReleaseFast -- 0 10 23000 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-reuseslide-full-quality.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 23100 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-mapinto-quality.log
