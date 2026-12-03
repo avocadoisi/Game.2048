@@ -10,7 +10,7 @@ d=/tmp/game2048-risk-v1.dmp
 [[ -f "$x" && -f "$c" && -f "$d" ]]
 for bin in "$c" "$x"; do
   tag=$(basename "$bin" .bin)
-  zig build nn -Doptimize=ReleaseFast -- 0 40 27200 0 4 riskmix 30 "$bin" 1 - "$d" 40 2 2>&1 | tee "/tmp/game2048-bandfull-$tag.log"
+  zig build nn -Doptimize=ReleaseFast -- 0 40 27400 0 4 riskmix 30 "$bin" 1 - "$d" 40 2 2>&1 | tee "/tmp/game2048-bandfull-$tag.log"
 done
 python3 - <<'PY'
 import re
