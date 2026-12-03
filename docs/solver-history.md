@@ -4024,6 +4024,14 @@ vectorize し、step-clipped path は従来 scalar のままにする。
 136,213.7、reach4096 39/40、reach8192 30/40、独立 17000..17039 は score 153,222.0、reach4096
 40/40、reach8192 37/40 で完全一致した。gain は小さいが vectorized path として再現する。
 
+その後の exact kernel 整理では hidden/output dot を f64x8 にし、uncapped `w2` backprop と
+weight update を同じ pass に融合した。1,000-game screen は 3.8→3.7 s、3,250-game full は
+12.7→11.7 s（**−7.9%**）で、7,009,245 moves と trained weight は byte-for-byte 同一だった。
+19400..19439 と独立 19500..19539 の 2 つの holdout も control と candidate の score / reach が
+完全一致した。layer1 V8、activation fusion、`b1` update、`da1` 初期化、batch merge の初項初期化、
+caller-side final chunk は 1,000-game 3.7 s と weight identity を維持する exact simplification
+だったが、それ単体の追加 speed-up は再現しなかった。
+
 再現:
 
 ```sh
@@ -4034,9 +4042,9 @@ GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 90
 **判定**: prepared-start の max-tile 別 parameter 分離は不要だった。通常 60% を保った 40%
 balanced checkpoint starts、3,250-game budget、6-game parallel batch、merged scale 2、hybrid
 `-Dnn-simd` first-layer accumulator を採用する。実学習済み model の score / reach は SIMD / scalar
-および hybrid の 2 つずつの独立 holdout で同一だった。5k / 25% serial の 10,795,169 moves / 208.6 s
-に対して 7,009,245 / 14.3 s は moves **−35.07%**、wall **−93.14%**。3,000-game boundary、batch 7 の
-wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
+および hybrid / fused kernel の 2 つずつの独立 holdout で同一だった。5k / 25% serial の
+10,795,169 moves / 208.6 s に対して 7,009,245 / 11.7 s は moves **−35.07%**、wall
+**−94.39%**。3,000-game boundary、batch 7 の wall 中立、batch 8、scale 4、mix 41% 以上は採用しない。
 
 ## 2026-12-02: max-tile 別 hidden layer の no-go
 
