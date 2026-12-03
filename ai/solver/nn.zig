@@ -414,19 +414,10 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
             const z: V = cache.z2[i..][0..8].*;
             const weight: V = net.w3[i..][0..8].*;
             const upstream = dvec * weight;
-            const gradient: V = if (comptime leaky == 0)
+            dz2[i..][0..8].* = if (comptime leaky == 0)
                 @select(f64, z > @as(V, @splat(0)), upstream, @as(V, @splat(0)))
             else
                 @select(f64, z > @as(V, @splat(0)), upstream, upstream * @as(V, @splat(leaky)));
-            dz2[i..][0..8].* = gradient;
-            if (step_clip <= 0) {
-                const b2: V = net.b2[i..][0..8].*;
-                const a2: V = cache.a2[i..][0..8].*;
-                const rate: V = @splat(lr * d);
-                const lr_vec: V = @splat(lr);
-                net.w3[i..][0..8].* = weight - rate * a2;
-                net.b2[i..][0..8].* = b2 - lr_vec * gradient;
-            }
         }
     } else {
         for (0..h2_size) |j| dz2[j] = actGrad(cache.z2[j], d * net.w3[j]);
@@ -458,6 +449,22 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     }
 
     net.b3 -= capStep(lr * d, step_clip);
+    if (comptime width.simd) {
+        if (step_clip <= 0) {
+            const V = @Vector(8, f64);
+            const rate: V = @splat(lr * d);
+            const lr_vec: V = @splat(lr);
+            var j: usize = 0;
+            while (j + 8 <= h2_size) : (j += 8) {
+                const w3: V = net.w3[j..][0..8].*;
+                const b2: V = net.b2[j..][0..8].*;
+                const a2: V = cache.a2[j..][0..8].*;
+                const grad2: V = dz2[j..][0..8].*;
+                net.w3[j..][0..8].* = w3 - rate * a2;
+                net.b2[j..][0..8].* = b2 - lr_vec * grad2;
+            }
+        }
+    }
     for (0..h2_size) |j| {
         if (comptime width.simd) {
             if (step_clip > 0) {
