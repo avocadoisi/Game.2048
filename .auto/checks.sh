@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail;cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 zig build test-nn -Dslow-tests=false -Dnn-simd;zig build test-nn-main -Dslow-tests=false
-x=/tmp/game2048-b7s1-100.bin;r=/tmp/game2048-b6s2-100.bin;d=/tmp/game2048-risk-v1.dmp
+x=/tmp/game2048-b7s1-full.bin;r=/tmp/game2048-simd-fused-3250.bin;d=/tmp/game2048-risk-v1.dmp
 [[ -f "$x" && -f "$r" && -f "$d" ]]
-zig build nn -Doptimize=ReleaseFast -- 0 5 20500 0 4 riskmix 30 "$r" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-b7s1-screen-control.log
-zig build nn -Doptimize=ReleaseFast -- 0 5 20500 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-b7s1-screen-candidate.log
-python3 - /tmp/game2048-b7s1-screen-control.log /tmp/game2048-b7s1-screen-candidate.log <<'PY'
+zig build nn -Doptimize=ReleaseFast -- 0 10 20600 0 4 riskmix 30 "$r" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-b7s1-full-control.log
+zig build nn -Doptimize=ReleaseFast -- 0 10 20600 0 4 riskmix 30 "$x" 1 - "$d" 40 2 2>&1|tee /tmp/game2048-b7s1-full-candidate.log
+python3 - /tmp/game2048-b7s1-full-control.log /tmp/game2048-b7s1-full-candidate.log <<'PY'
 import re,sys
 def v(p):
- m=re.search(r"nn 2-ply \(deep\): avg score=([0-9.]+).*?reach4096=(\d+)/20 reach8192=(\d+)/20",open(p).read(),re.S)
+ m=re.search(r"nn 2-ply \(deep\): avg score=([0-9.]+).*?reach4096=(\d+)/40 reach8192=(\d+)/40",open(p).read(),re.S)
  if not m: raise SystemExit(f"missing {p}")
  return tuple(map(float,m.groups()))
 cs,c4,c8=v(sys.argv[1]);xs,x4,x8=v(sys.argv[2]);q=xs/cs
-print(f"strength_ratio={q:.6f} reach8192={c8:.0f}/{x8:.0f}")
-if q<.95 or x4<c4-1 or x8<c8-1: raise SystemExit("batch7 scale1 screen failed")
+print(f"strength_ratio={q:.6f} control={cs:.1f} candidate={xs:.1f} reach8192={c8:.0f}/{x8:.0f}")
+if q<.97 or x4<c4-2 or x8<c8-2: raise SystemExit("batch7 scale1 full failed")
 PY
