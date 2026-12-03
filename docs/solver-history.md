@@ -4173,3 +4173,19 @@ share 20%・2 段を 5:5 で引く現在値が moves の局所最適であり、
 なお moves は「弱い方に転ぶ」危険のある代理指標なので、採用判定は必ず生成 model の holdout 品質
 （score と reach4096/8192）とセットで行う。壁時計は 13–16 s で run 間ノイズが ±1–2 s あり、
 moves の 1% 差では判別できない。
+
+### batch 8 を新しい start mix で再試行 → no-go
+
+start 分布が変わったので、過去に score で落ちた batch 8 を step 数補正した merge scale
+2·√(8/6) = 2.3 で再試行した（start mix は採用値: riskmix 40 + mid-depth 20、lr 0.0003、seed 1、
+`-Dnn-simd`、3,250 games）。
+
+| arm | batch / scale | 学習 moves | 学習 s | 生成 model の評価 |
+| --- | --- | --- | --- | --- |
+| control | 6 / 2 | 6,611,524 | 12.9 | 28200..28359 で 146,856.2 / 4096 160 / 8192 145（96 s） |
+| candidate | 8 / 2.3 | 6,840,528 (+3.5%) | **11.2** | 評価が終わらない（1 game > 10 min） |
+
+壁時計は −13% だが moves は増え、さらに生成 model は探索が破綻して 1 game すら 10 分で
+終わらない（control は 160 games を 96 s）。merge scale を 1、√8、2.3 のいずれにしても
+batch 8 は「1 つ目の holdout は通るが深いところで壊れる」same mechanism を再現したので、
+batch 8 は scale を変えても採用しない。batch 6 / scale 2 が上限。
