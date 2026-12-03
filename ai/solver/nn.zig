@@ -3339,6 +3339,7 @@ pub const Dump = struct {
     dropped: u64 = 0,
     /// Counts of the risk-checkpoint classes (not serialized; rebuilt on load).
     risk_counts: [risk_bucket_count]usize = .{ 0, 0, 0 },
+    risk_empty_counts: [risk_bucket_count][risk_max_empties + 1]usize = std.mem.zeroes([risk_bucket_count][risk_max_empties + 1]usize),
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
 
@@ -3361,6 +3362,7 @@ pub const Dump = struct {
         }
         self.append(board);
         self.risk_counts[bucket] += 1;
+        self.risk_empty_counts[bucket][countEmpty(board)] += 1;
     }
 
     pub fn append(self: *Dump, board: Board) void {
@@ -3386,17 +3388,21 @@ pub const Dump = struct {
     pub fn drawRisk(self: *Dump, rng: std.Random) Board {
         var occupied: [risk_bucket_count]usize = undefined;
         var n: usize = 0;
-        for (self.risk_counts, 0..) |count, bucket| {
-            if (count == 0) continue;
+        for (self.risk_empty_counts, 0..) |counts, bucket| {
+            var available: usize = 0;
+            for (0..risk_draw_max_empties + 1) |empties| available += counts[empties];
+            if (available == 0) continue;
             occupied[n] = bucket;
             n += 1;
         }
         std.debug.assert(n > 0);
         const bucket = occupied[rng.uintLessThan(usize, n)];
-        var rank = rng.uintLessThan(usize, self.risk_counts[bucket]);
+        var available: usize = 0;
+        for (0..risk_draw_max_empties + 1) |empties| available += self.risk_empty_counts[bucket][empties];
+        var rank = rng.uintLessThan(usize, available);
         for (0..self.len) |i| {
             const board = self.boardAt(i);
-            if (riskBucket(board) != bucket) continue;
+            if (riskBucket(board) != bucket or countEmpty(board) > risk_draw_max_empties) continue;
             if (rank == 0) {
                 _ = self.draws.fetchAdd(1, .monotonic);
                 return board;
@@ -3424,6 +3430,7 @@ pub const Dump = struct {
         self.len = 0;
         self.dropped = 0;
         self.risk_counts = .{ 0, 0, 0 };
+        self.risk_empty_counts = std.mem.zeroes([risk_bucket_count][risk_max_empties + 1]usize);
         self.draws.store(0, .monotonic);
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
@@ -3433,9 +3440,13 @@ pub const Dump = struct {
         if (bytes.len != dump_header_len + @as(usize, count) * dump_entry_len) return error.WrongDumpFileSize;
         try r.raw(std.mem.sliceAsBytes(self.entries[0..count]));
         self.len = count;
-        for (0..count) |i| if (riskBucket(self.boardAt(i))) |bucket| {
-            self.risk_counts[bucket] += 1;
-        };
+        for (0..count) |i| {
+            const board = self.boardAt(i);
+            if (riskBucket(board)) |bucket| {
+                self.risk_counts[bucket] += 1;
+                self.risk_empty_counts[bucket][countEmpty(board)] += 1;
+            }
+        }
     }
 
     pub fn load(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
@@ -4180,6 +4191,8 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
 
 /// Optional harness cap for parallel training batches; production defaults to the historical 8.
 pub var train_batch_size_limit: usize = 8;
+
+pub var risk_draw_max_empties: usize = risk_max_empties;
 
 /// Games per parallel training batch: min(cpu count, configured cap, max_threads), at least 1.
 pub fn trainBatchSize() usize {
