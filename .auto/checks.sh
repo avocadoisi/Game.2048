@@ -9,7 +9,7 @@ d=/tmp/game2048-risk-v1.dmp
 [[ -f "$c" && -f "$x" && -f "$d" ]]
 for pair in "$c /tmp/game2048-risk40-quality.log" "$x /tmp/game2048-risk50early-quality.log"; do
   read -r w out <<<"$pair"
-  zig build nn -Doptimize=ReleaseFast -- 0 40 24500 0 4 riskmix 30 "$w" 1 - "$d" 40 2 2>&1 | tee "$out"
+  zig build nn -Doptimize=ReleaseFast -- 0 40 24700 0 4 riskmix 30 "$w" 1 - "$d" 40 2 2>&1 | tee "$out"
 done
 python3 - <<'PY'
 import re

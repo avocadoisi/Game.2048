@@ -6,9 +6,9 @@ c=/tmp/game2048-risk40-screen.bin
 x=/tmp/game2048-risk50early-screen.bin
 [[ -f "$d" ]]
 for f in "$c" "$x"; do cp ai/solver/nn_weights.bin "$f"; done
-GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0.0003 1 riskmix 30 "$c" 1 par "$d" 2 40 2>&1 | tee /tmp/game2048-risk40-screen.log
-GAME2048_BATCH_SIZE=8 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2.3 40 2>&1 | tee /tmp/game2048-risk50early-screen.log
-line=$(grep 'trained 1000 games,' /tmp/game2048-risk50early-screen.log | tail -1)
-moves=$(printf '%s' "$line" | sed -E 's/.*trained 1000 games, ([0-9]+) moves.*/\1/')
+GAME2048_BATCH_SIZE=6 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0.0003 1 riskmix 30 "$c" 1 par "$d" 2 40 2>&1 | tee /tmp/game2048-risk40-screen.log
+GAME2048_BATCH_SIZE=8 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0.0003 1 riskmix 30 "$x" 1 par "$d" 2.3 40 2>&1 | tee /tmp/game2048-risk50early-screen.log
+line=$(grep 'trained 3250 games,' /tmp/game2048-risk50early-screen.log | tail -1)
+moves=$(printf '%s' "$line" | sed -E 's/.*trained 3250 games, ([0-9]+) moves.*/\1/')
 seconds=$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')
 printf 'METRIC training_seconds=%s\nMETRIC training_moves=%s\n' "$seconds" "$moves"
