@@ -3,7 +3,7 @@
 # Metric is the holdout score of the freshly trained model; wall must stay within noise.
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-arm=${ARM:-control}
+arm=${ARM:-candidate}
 d=/tmp/game2048-risk-v1.dmp
 s=/tmp/game2048-shallow-both-v1.dmp
 [[ -f "$d" && -f "$s" ]]
