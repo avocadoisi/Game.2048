@@ -4318,9 +4318,25 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     };
     if (timed_out_game != null) return outcome;
 
+    const out_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
+    if (opts.adam == null and opts.grad_clip <= 0 and opts.step_clip <= 0) {
+        const first = std.mem.bytesAsSlice(f64, std.mem.asBytes(&units[0].net));
+        const n: f64 = @floatFromInt(games);
+        const scale = opts.batch_scale / n;
+        for (out_w, 0..) |*o, k| {
+            const start = o.*;
+            var delta = first[k] - start;
+            for (units[1..games]) |*u| {
+                const after = std.mem.bytesAsSlice(f64, std.mem.asBytes(&u.net));
+                delta += after[k] - start;
+            }
+            o.* = start + delta * scale;
+        }
+        if (diag) |d| for (units[0..games]) |u| mergeDiag(d, &u.diag);
+        return outcome;
+    }
     const start = net.*;
     const start_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(&start));
-    const out_w = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
     const first = std.mem.bytesAsSlice(f64, std.mem.asBytes(&units[0].net));
     for (out_w, first, start_w) |*o, v, s| o.* = v - s;
     for (units[1..games]) |*u| {
