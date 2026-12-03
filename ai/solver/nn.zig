@@ -483,11 +483,21 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         if (step_clip <= 0) {
             const V = @Vector(8, f64);
             var step: [h1_size]f64 = undefined;
-            for (0..h1_size) |i| {
-                step[i] = lr * actGrad(cache.z1[i], da1[i]);
-                net.b1[i] -= step[i];
-            }
+            const lr_vec: V = @splat(lr);
             var i: usize = 0;
+            while (i + 8 <= h1_size) : (i += 8) {
+                const z: V = cache.z1[i..][0..8].*;
+                const grad: V = da1[i..][0..8].*;
+                const active_grad: V = if (comptime leaky == 0)
+                    @select(f64, z > @as(V, @splat(0)), grad, @as(V, @splat(0)))
+                else
+                    @select(f64, z > @as(V, @splat(0)), grad, grad * @as(V, @splat(leaky)));
+                const delta = lr_vec * active_grad;
+                step[i..][0..8].* = delta;
+                const bias: V = net.b1[i..][0..8].*;
+                net.b1[i..][0..8].* = bias - delta;
+            }
+            i = 0;
             for (cache.rows) |row| {
                 i = 0;
                 while (i + 8 <= h1_size) : (i += 8) {
