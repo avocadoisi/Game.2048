@@ -4204,9 +4204,9 @@ const BatchGame = struct {
     diag: Diag = .{},
 };
 
-fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
+fn runBatchGame(ctx: BatchGameCtx, i: usize, result: *BatchGame) void {
     const game = ctx.first_game + i;
-    var result: BatchGame = .{ .net = ctx.net.*, .score = 0, .moves = 0 };
+    result.* = .{ .net = ctx.net.*, .score = 0, .moves = 0 };
     var rng = std.Random.DefaultPrng.init(trainingSeed(ctx.seed, game));
     const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, ctx.opts);
     result.score = trained.score;
@@ -4214,7 +4214,6 @@ fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
     result.capped = trained.capped;
     result.timed_out = trained.timed_out;
     result.max_tile = trained.max_tile;
-    return result;
 }
 
 /// What a batch reports back to the CLI: the score of the last game (the historical return of
@@ -4277,7 +4276,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     // a batch applies one step: the per-game nets accumulate the gradient, and the merge below
     // caps that single step. Capping inside the games would cap 8 sub-steps instead of one.
     thread_opts.step_clip = 0;
-    parallel.map(BatchGame, units[0..games], BatchGameCtx{
+    parallel.mapInto(BatchGame, units[0..games], BatchGameCtx{
         .net = net,
         .seed = seed,
         .first_game = first_game,
