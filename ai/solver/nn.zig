@@ -677,6 +677,37 @@ pub fn applyAdam(net: *Net, g: *const Net, state: *Adam, lr: f64) void {
 /// Boundaries: 0..2, 3..4, 5..6, 7..8, 9..10, 11..12, 13..16 empties.
 pub const stage_count: usize = 7;
 
+/// One mission per next tile level. A mission is the highest active support in the board's tile
+/// ladder: reserve one largest tile as the completed anchor, then look at the next occupied level.
+/// A single support tile asks for another tile of the same level; two or more can already merge,
+/// so the mission is the level above. If the largest level itself has a pair, it is immediately
+/// mergeable and becomes the support rather than an anchor. The 16th input level is the cap used by
+/// the network, so every mission is in the input's representable range.
+pub const mission_count: usize = levels;
+
+pub fn missionOf(board: Board) usize {
+    var counts: [mission_count]usize = @splat(0);
+    var max_level: usize = 0;
+    for (board) |row| for (row) |tile| if (tile != 0) {
+        const level = levelOf(tile);
+        counts[level] += 1;
+        max_level = @max(max_level, level);
+    };
+    if (max_level == 0) return 0;
+    if (counts[max_level] >= 2) return @min(max_level + 1, mission_count - 1);
+
+    var support = max_level;
+    while (support > 0) {
+        support -= 1;
+        if (counts[support] == 0) continue;
+        return if (counts[support] >= 2)
+            @min(support + 1, mission_count - 1)
+        else
+            support;
+    }
+    return max_level;
+}
+
 pub fn stageOfEmpties(empties: usize) usize {
     return switch (empties) {
         0...2 => 0,
@@ -702,7 +733,16 @@ pub const Pair = struct { a: *const Net, b: *const Net };
 /// force a load into f64.
 pub const Pair32 = struct { a: *const Net32, b: *const Net32 };
 
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
+pub const Value = union(enum) {
+    single: *const Net,
+    staged: *const Staged,
+    mission: *const MissionStaged,
+    quantized: *const Quantized,
+    f32: *const Net32,
+    mission32: *const MissionStaged32,
+    pair: *const Pair,
+    pair32: *const Pair32,
+};
 
 threadlocal var pair_cache_a: Cache = undefined;
 threadlocal var pair_cache_b: Cache = undefined;
@@ -713,8 +753,10 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
     return switch (value) {
         .single => |net| forward(net, board, cache),
         .staged => |staged| staged.forward(board),
+        .mission => |mission| mission.forward(board),
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
+        .mission32 => |mission| mission.forward(board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardF32(p.a, board) + forwardF32(p.b, board)),
     };
@@ -782,6 +824,62 @@ pub const Staged = struct {
             .endian = error.WrongWeightEndianness,
         });
         for (0..stage_count) |k| self.nets[k] = try readWeights(&r);
+    }
+};
+
+/// Mission-conditioned TD value: one full MLP per `missionOf` result. All nets begin as exact
+/// copies of the same trained `Net`, but only the afterstate's mission is updated. The bootstrap is
+/// evaluated by the next afterstate's mission, so a mission-boundary value jump remains visible in
+/// the TD error instead of being hidden inside a shared parameter set.
+pub const MissionStaged = struct {
+    nets: [mission_count]Net,
+
+    pub fn initFrom(self: *MissionStaged, base: *const Net) void {
+        for (&self.nets) |*net| net.* = base.*;
+    }
+
+    pub fn stageOf(board: Board) usize {
+        return missionOf(board);
+    }
+
+    pub fn forward(self: *const MissionStaged, board: Board) f64 {
+        var cache: Cache = .{};
+        return netForward(&self.nets[stageOf(board)], board, &cache);
+    }
+
+    pub fn train(self: *MissionStaged, after: Board, next: ?Board, reward: f64, lr: f64) f64 {
+        const stage = stageOf(after);
+        var cache: Cache = .{};
+        const v = netForward(&self.nets[stage], after, &cache);
+        const target = reward + if (next) |n| self.forward(n) else 0;
+        netTrain(&self.nets[stage], &cache, target, lr);
+        return target - v;
+    }
+
+    pub fn saveFile(self: *const MissionStaged, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try gpa.alloc(u8, mission_file_len);
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        blob.writeHeader(&w, mission_file_magic, file_version);
+        for (0..mission_count) |k| writeWeights(&w, &self.nets[k]);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+
+    pub fn loadFile(self: *MissionStaged, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(mission_file_len + 1));
+        defer gpa.free(bytes);
+        try self.parseMission(bytes);
+    }
+
+    fn parseMission(self: *MissionStaged, bytes: []const u8) !void {
+        if (bytes.len != mission_file_len) return error.WrongWeightFileSize;
+        var r = blob.Reader.init(bytes);
+        try blob.readHeader(&r, mission_file_magic, file_version, .{
+            .magic = error.BadWeightMagic,
+            .version = error.UnsupportedWeightVersion,
+            .endian = error.WrongWeightEndianness,
+        });
+        for (0..mission_count) |k| self.nets[k] = try readWeights(&r);
     }
 };
 
@@ -2880,6 +2978,24 @@ pub const Diag = struct {
     }
 };
 
+/// Per-mission TD diagnostics. The final transition column is game over; all other columns are
+/// the mission selected on the following afterstate. This makes a value discontinuity at a mission
+/// boundary visible without coupling the trainer to score or max-tile buckets.
+pub const MissionDiag = struct {
+    pub const Stat = struct { count: u64 = 0, abs_err: f64 = 0 };
+
+    stats: [mission_count]Stat = @splat(.{}),
+    transitions: [mission_count][mission_count + 1]u64 = @splat(@splat(0)),
+
+    pub fn push(self: *MissionDiag, after: Board, next: ?Board, err: f64) void {
+        const source = missionOf(after);
+        const dest = if (next) |board| missionOf(board) else mission_count;
+        self.stats[source].count += 1;
+        self.stats[source].abs_err += @abs(err);
+        self.transitions[source][dest] += 1;
+    }
+};
+
 /// Thin alias so the existing `nn.countEmpty` callers (training diagnostics, replay buckets) keep
 /// compiling; the scan itself is the core board predicate.
 /// Tiles of 1024 or more on the board: one row of the ladder that `phase_h4b` wants to see before it
@@ -4334,6 +4450,51 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
     return .{ .score = state.score, .moves = moves };
 }
 
+/// Mission-conditioned counterpart of the serial per-move trainer. It deliberately uses the same
+/// 1-ply move rule, TD(0) timing and mixed-start machinery as the shared control; only value routing
+/// differs. `diag` retains the existing empty/max-tile table while `mission_diag` records the source
+/// mission and every boundary (or terminal) transition.
+pub fn trainGameMissionOpts(
+    mission: *MissionStaged,
+    rng: std.Random,
+    lr: f64,
+    diag: ?*Diag,
+    mission_diag: ?*MissionDiag,
+    opts: Options,
+) GameResult {
+    const start = gameStartTime(opts.game_time_limit_ns);
+    const value: Value = .{ .mission = mission };
+    var state = trainingStartState(rng, opts);
+    var pending: ?Pick = null;
+    var moves: u32 = 0;
+    while (true) {
+        if (opts.move_cap > 0 and moves >= opts.move_cap) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true, .max_tile = core.maxTile(state.board) };
+        }
+        if (moves % 64 == 0 and gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
+        }
+        const pick = pickMoveValue(value, state, opts.death) orelse break;
+        moves += 1;
+        if (pending) |p| {
+            const err = mission.train(p.after, pick.after, p.reward, lr);
+            if (diag) |d| d.push(p.after, @abs(err), pick.value - p.value);
+            if (mission_diag) |d| d.push(p.after, pick.after, err);
+        }
+        pending = pick;
+        _ = state.move(pick.dir, rng);
+    }
+    if (pending) |p| {
+        const err = mission.train(p.after, null, p.reward, lr);
+        if (diag) |d| d.push(p.after, @abs(err), -p.value);
+        if (mission_diag) |d| d.push(p.after, null, err);
+    }
+    if (diag) |d| d.finish();
+    return .{ .score = state.score, .moves = moves, .max_tile = core.maxTile(state.board) };
+}
+
 /// Optional harness cap for parallel training batches; production defaults to the historical 8.
 pub var train_batch_size_limit: usize = 8;
 
@@ -4561,6 +4722,11 @@ pub const file_len = header_len + @sizeOf(Net);
 /// Staged weight file: the same header with its own 8-byte magic and `stage_count` weight blocks.
 pub const staged_file_magic = "2048-MS\x00";
 pub const staged_file_len = header_len + @sizeOf(Net) * stage_count;
+
+/// Mission weight file: distinct from both single-net and empty-stage files so callers cannot
+/// accidentally feed a mission container to a shared-net evaluator.
+pub const mission_file_magic = "2048-MN\x00";
+pub const mission_file_len = header_len + @sizeOf(Net) * mission_count;
 
 fn writeWeights(w: *blob.Writer, net: *const Net) void {
     for (std.mem.bytesAsSlice(f64, std.mem.asBytes(net))) |weight| w.writeF64(weight);
@@ -4862,6 +5028,18 @@ pub const Net32 = extern struct {
 };
 
 /// Narrow the trained f64 weights once, at conversion time.
+pub const MissionStaged32 = struct {
+    nets: [mission_count]Net32,
+
+    pub fn initFrom(self: *MissionStaged32, mission: *const MissionStaged) void {
+        for (0..mission_count) |k| self.nets[k] = toF32(&mission.nets[k]);
+    }
+
+    pub fn forward(self: *const MissionStaged32, board: Board) f64 {
+        return forwardF32(&self.nets[missionOf(board)], board);
+    }
+};
+
 pub fn toF32(net: *const Net) Net32 {
     var out: Net32 = std.mem.zeroes(Net32);
     for (0..input_count) |r| for (0..h1_size) |i| {
@@ -8962,6 +9140,31 @@ test "scaleInit multiplies the initial weights by the scale (#107)" {
     try std.testing.expect(optimistic.b1[0] == plain.b1[0]);
 }
 
+test "missionOf follows the active tile-building target, not the largest anchor" {
+    var at_2048: Board = std.mem.zeroes(Board);
+    at_2048[0][0] = 2048;
+    at_2048[0][1] = 1024;
+    var at_4096: Board = std.mem.zeroes(Board);
+    at_4096[0][0] = 4096;
+    at_4096[0][1] = 1024;
+
+    // Both boards need another 1024. A larger completed anchor is irrelevant to that mission.
+    try std.testing.expectEqual(@as(usize, 10), missionOf(at_2048));
+    try std.testing.expectEqual(missionOf(at_2048), missionOf(at_4096));
+
+    // With a pair of support tiles the next result is the level above them (here: 2048).
+    at_2048[0][2] = 1024;
+    at_4096[0][2] = 1024;
+    try std.testing.expectEqual(@as(usize, 11), missionOf(at_2048));
+    try std.testing.expectEqual(missionOf(at_2048), missionOf(at_4096));
+
+    // The same pair rule applies when it is the largest tile itself.
+    var pair_of_max: Board = std.mem.zeroes(Board);
+    pair_of_max[0][0] = 4096;
+    pair_of_max[0][1] = 4096;
+    try std.testing.expectEqual(@as(usize, 13), missionOf(pair_of_max));
+}
+
 test "stageOfEmpties maps empty-cell counts to the 7 stages" {
     const cases = [_]struct { empties: usize, stage: usize }{
         .{ .empties = 0, .stage = 0 },
@@ -8991,6 +9194,119 @@ fn heapStaged(allocator: std.mem.Allocator, rng: std.Random) !*Staged {
     const self = try allocator.create(Staged);
     self.* = Staged.init(rng);
     return self;
+}
+
+fn heapNet(allocator: std.mem.Allocator) !*Net {
+    const self = try allocator.create(Net);
+    @memset(std.mem.asBytes(self), 0);
+    return self;
+}
+
+fn heapMission(allocator: std.mem.Allocator, base: *const Net) !*MissionStaged {
+    const self = try allocator.create(MissionStaged);
+    self.initFrom(base);
+    return self;
+}
+
+fn boardForMission(anchor: core.Tile, support: core.Tile, support_pairs: usize) Board {
+    var board: Board = std.mem.zeroes(Board);
+    board[0][0] = anchor;
+    board[0][1] = support;
+    for (0..support_pairs -| 1) |k| board[k / 4 + 1][k % 4] = support;
+    return board;
+}
+
+test "MissionStaged clones one base net into every mission and routes by target" {
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    for (mission.nets) |net| try std.testing.expectEqualSlices(u8, std.mem.asBytes(base), std.mem.asBytes(&net));
+
+    const board = boardForMission(4096, 1024, 1);
+    try std.testing.expectEqual(@as(usize, 10), missionOf(board));
+    const before = mission.forward(board);
+    mission.nets[10].b3 += 1;
+    try std.testing.expectApproxEqAbs(before + 1, mission.forward(board), 1e-12);
+}
+
+test "MissionStaged.train updates only the source mission and bootstraps the next mission" {
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    const pristine = try std.testing.allocator.create(MissionStaged);
+    defer std.testing.allocator.destroy(pristine);
+    pristine.* = mission.*;
+
+    const after = boardForMission(2048, 1024, 1); // target 1024 -> mission 10
+    const next = boardForMission(4096, 1024, 2); // pair 1024 -> target 2048, mission 11
+    const before = mission.forward(after);
+    const err = mission.train(after, next, 0.5, 0.01);
+    const target = 0.5 + pristine.forward(next);
+    try std.testing.expectApproxEqAbs(target - before, err, 1e-12);
+    for (mission.nets, pristine.nets, 0..) |a, b, k| {
+        const changed = !std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+        try std.testing.expectEqual(k == 10, changed);
+    }
+}
+
+test "mission f32 evaluation and search use the same mission selector" {
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    const narrow = try std.testing.allocator.create(MissionStaged32);
+    defer std.testing.allocator.destroy(narrow);
+    narrow.initFrom(mission);
+    const board = boardForMission(4096, 1024, 1);
+    var cache: Cache = .{};
+    const f64_value = valueAt(.{ .mission = mission }, board, &cache);
+    const f32_value = valueAt(.{ .mission32 = narrow }, board, &cache);
+    try std.testing.expectApproxEqAbs(f64_value, f32_value, 1e-4);
+
+    var state = GameState.initEmpty();
+    state.board = board;
+    state.board[3][3] = 2;
+    try std.testing.expect(bestMoveValue(.{ .mission32 = narrow }, state, .greedy) != null);
+}
+
+test "MissionDiag counts source errors and cross-mission transitions" {
+    var diag: MissionDiag = .{};
+    const after = boardForMission(2048, 1024, 1);
+    const next = boardForMission(4096, 1024, 2);
+    diag.push(after, next, -0.25);
+    diag.push(after, null, 0.5);
+    try std.testing.expectEqual(@as(u64, 2), diag.stats[10].count);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), diag.stats[10].abs_err, 1e-12);
+    try std.testing.expectEqual(@as(u64, 1), diag.transitions[10][11]);
+    try std.testing.expectEqual(@as(u64, 1), diag.transitions[10][mission_count]);
+}
+
+test "mission weights round trip with a distinct file magic" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/mission.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    const base = try heapNet(std.testing.allocator);
+    defer std.testing.allocator.destroy(base);
+    const mission = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(mission);
+    mission.nets[9].b3 += 0.25;
+    try mission.saveFile(io, std.testing.allocator, path);
+
+    const loaded = try heapMission(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(loaded);
+    try loaded.loadFile(io, std.testing.allocator, path);
+    for (mission.nets, loaded.nets) |a, b| try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(mission_file_len + 1));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("2048-MN\x00", bytes[0..8]);
+    try std.testing.expectError(error.WrongWeightFileSize, parse(bytes));
 }
 
 test "Staged.forward reads the net of the board's own stage" {

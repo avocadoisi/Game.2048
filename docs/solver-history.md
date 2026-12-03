@@ -4189,3 +4189,64 @@ start 分布が変わったので、過去に score で落ちた batch 8 を ste
 終わらない（control は 160 games を 96 s）。merge scale を 1、√8、2.3 のいずれにしても
 batch 8 は「1 つ目の holdout は通るが深いところで壊れる」same mechanism を再現したので、
 batch 8 は scale を変えても採用しない。batch 6 / scale 2 が上限。
+
+## 2026-12-04: next-tile mission 別 hidden layer + 100% checkpoint start の no-go (#397)
+
+出荷 net の hidden layer を最初から共有すると、すでに 2048 / 4096 / 8192 がある board を
+100% start にして学習したとき、その更新が序盤の価値も壊す、という懸念を検証した。
+通常開始を一切混ぜず checkpoint だけで学習量を減らしつつ、shared hidden を使う control と、
+board から決めた next-tile mission ごとの 16 net に更新を閉じ込める候補を比較した。
+候補は score や絶対 max tile ではなく、唯一の最大 tile を anchor として除外し、残る最も高い
+support level とその個数から「次につくる target level」を選ぶ。たとえば `2048 + 1024` と
+`4096 + 1024` はどちらも target 1024、support が 2 枚なら両方 target 2048 になる。
+各 mission net は同じ出荷 f64 net の byte-identical clone から始める。
+
+比較条件を固定した:
+
+- base: `ai/solver/nn_weights.bin`
+- pool: balanced low-space 2048 / 4096 / 8192+ の 65,535 boards、各 21,845
+- 学習: serial、5,000 games、lr 0.0003、train seed 1、checkpoint start 100%
+- control: 共有 1 net の `riskmix 100`
+- candidate: 16 mission nets の `mission 100`
+- 評価: 通常開始 2-ply、40 games、同じ spawn tape、f32、A=shared B=mission、B−A paired
+
+pool 生成は 1,000 games / 2,829,974 policy moves / 54.4 s で、1,606,880 件を統制抽選で
+落として各 bucket を等量にした。学習と paired evaluation の再現形は次の通り:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue397-risk-source.bin
+zig build nn -Doptimize=ReleaseFast -- 1000 0 9000 0 1 riskdump 30 /tmp/issue397-risk-source.bin 1 - /tmp/issue397-risk.dmp
+
+cp /tmp/issue397-risk-source.bin /tmp/issue397-shared100.bin
+GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 diag riskmix 30 /tmp/issue397-shared100.bin 1 - /tmp/issue397-risk.dmp 100
+
+GAME2048_MISSION_BASE=/tmp/issue397-risk-source.bin GAME2048_ROOT_THREADS=1 \
+  zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 diag mission 30 /tmp/issue397-mission100.bin 1 - /tmp/issue397-risk.dmp 100
+
+GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0.003 2 missionpair 30 /tmp/issue397-mission100.bin 1 - /tmp/issue397-shared100.bin
+```
+
+| policy | learning moves | train wall | paired avg | reach4096 | reach8192 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shared100 | 5,327,695 | 104.2 s | 148,357.1 | 40/40 | 36/40 | 846.3 | 0.36 |
+| mission100 | 4,906,362 | 115.6 s | 138,745.9 | 40/40 | 35/40 | 855.7 | 2.95 |
+
+mission は learning moves を **7.9%** 減らし、通常開始の historical control
+12,799,987 moves / 309.4 s に対しては moves **−61.7%**、wall **−62.6%** だった。
+一方、shared100 自体が同じ通常開始 control 比で moves **−58.4%**、wall **−66.3%** なので、
+mission の wall は route ごとの 16-net access と memory traffic の分だけ shared100 より
+**10.9% 遅い**。16 net のうち missions 0, 1, 2, 14, 15 は出荷 base と byte-identical のまま
+保護されたが、checkpoint board でも lower-support target を使うため missions 3..13 は更新された。
+
+40-game paired result は B−A **−9,611.2 ± 6,326.7**（12 better / 28 worse）、
+`mean - 2 * stderr = -22,264.6` で paired quality gate を満たさない。reach8192 は 36/40→35/40、
+score は −6.5%、ms/move は **8.19 倍**で、quality・reach・latency の gate をすべて外した。
+parameter 分離自体は成立し、観測されなかった mission の net は実際に保護されたが、full hidden
+16 本という形では更新の局所化より動的 routing / working set と 16 f32 net conversion の cost が大きく、
+normal-start の価値も改善しなかった。
+
+**判定**: 不採用。`mission` / `missionpair`、selector、format、diagnostic と再現 test は残すが、
+通常 policy の default や出荷 weight は変更しない。次に分離を試す場合は 16 full net の全探索 leaf
+切替ではなく、shared feature を保った安い mission adapter / head に限定し、現在の paired gate と
+`ms/move` gate を最初から通す設計から始める。
