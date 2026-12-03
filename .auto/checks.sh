@@ -8,7 +8,13 @@ d=/tmp/game2048-risk-v1.dmp
 s=/tmp/game2048-shallow-v1.dmp
 c=/tmp/game2048-screen-adopted.bin
 x=/tmp/game2048-screen-shallow35.bin
-[[ -f "$c" && -f "$x" && -f "$d" && -f "$s" ]]
+[[ -f "$c" && -f "$d" && -f "$s" ]]
+# The baseline arm trains only the control model; the paired gate needs both, so it runs on the
+# candidate arm's run instead of failing the baseline.
+if [[ ! -f "$x" ]]; then
+  echo "candidate arm not trained yet: baseline run, paired gate skipped"
+  exit 0
+fi
 zig build nn -Doptimize=ReleaseFast -- 0 20 26200 0 2 riskmix 30 "$c" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-screen-adopted-quality.log
 zig build nn -Doptimize=ReleaseFast -- 0 20 26200 0 2 riskmix 30 "$x" 1 - "$d" 40 2 2>&1 | tee /tmp/game2048-screen-shallow35-quality.log
 python3 - <<'PY'
