@@ -482,7 +482,6 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
     if (comptime width.simd) {
         if (step_clip <= 0) {
             const V = @Vector(8, f64);
-            var step: [h1_size]f64 = undefined;
             const lr_vec: V = @splat(lr);
             var i: usize = 0;
             while (i + 8 <= h1_size) : (i += 8) {
@@ -493,16 +492,10 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
                 else
                     @select(f64, z > @as(V, @splat(0)), grad, grad * @as(V, @splat(leaky)));
                 const delta = lr_vec * active_grad;
-                step[i..][0..8].* = delta;
                 const bias: V = net.b1[i..][0..8].*;
                 net.b1[i..][0..8].* = bias - delta;
-            }
-            i = 0;
-            for (cache.rows) |row| {
-                i = 0;
-                while (i + 8 <= h1_size) : (i += 8) {
+                for (cache.rows) |row| {
                     const weight: V = net.w1[row][i..][0..8].*;
-                    const delta: V = step[i..][0..8].*;
                     net.w1[row][i..][0..8].* = weight - delta;
                 }
             }
@@ -511,8 +504,14 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
                     const scale: V = @splat(cache.feat[k]);
                     i = 0;
                     while (i + 8 <= h1_size) : (i += 8) {
+                        const z: V = cache.z1[i..][0..8].*;
+                        const grad: V = da1[i..][0..8].*;
+                        const active_grad: V = if (comptime leaky == 0)
+                            @select(f64, z > @as(V, @splat(0)), grad, @as(V, @splat(0)))
+                        else
+                            @select(f64, z > @as(V, @splat(0)), grad, grad * @as(V, @splat(leaky)));
+                        const delta = lr_vec * active_grad;
                         const weight: V = net.wf[k][i..][0..8].*;
-                        const delta: V = step[i..][0..8].*;
                         net.wf[k][i..][0..8].* = weight - delta * scale;
                     }
                 };
