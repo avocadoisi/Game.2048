@@ -19,6 +19,7 @@
 set -euo pipefail
 # Optional per-run overrides (gitignored): the experiment runner always invokes this exact path, so a
 # screen is selected by writing `.auto/screen.env` rather than by prefixing the command with variables.
+# shellcheck disable=SC1091 # the override file is optional and untracked
 [[ -f .auto/screen.env ]] && . .auto/screen.env
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 d=${DUMP:-/tmp/game2048-risk-v2.dmp}
