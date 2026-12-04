@@ -31,11 +31,12 @@ eranges=${EVAL_RANGES:-8}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env arm_share arm_games arm_batch
+  local dump shallow arm_env arm_share arm_games arm_batch arm_restart
   if [[ "$arm" == control ]]; then
     arm_share=${CONTROL_SHARE:-$share}
     arm_games=${CONTROL_GAMES:-$games}
     arm_batch=${CONTROL_BATCH:-6}
+    arm_restart=${CONTROL_RESTART:-40}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
@@ -43,6 +44,7 @@ arm_run() { # arm variant
     arm_share=${CANDIDATE_SHARE:-$share}
     arm_games=${CANDIDATE_GAMES:-$games}
     arm_batch=${CANDIDATE_BATCH:-6}
+    arm_restart=${CANDIDATE_RESTART:-40}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
@@ -60,7 +62,7 @@ arm_run() { # arm variant
     cp ai/solver/nn_weights.bin "$target"
     # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
     env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
-      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$arm_games" 0 9000 0.0003 1 "$variant" 30 "$target" "$seed" par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$arm_games" 0 9000 0.0003 1 "$variant" 30 "$target" "$seed" par "$dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
     seed_files+=("$target")
   done
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
