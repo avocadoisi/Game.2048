@@ -314,3 +314,10 @@ V scale — shifts under the weights the recipe is fine-tuning. Same argument ap
 run costs ~4x the clock for a model that historically peaks near 130k, i.e. it cannot beat the warm-started
 148.8k under score-per-training-second.
 => Capacity is not reachable under this objective. If capacity ever matters, change the objective first.
+
+## #440: the mix recipe cannot train from scratch at all
+Both from-scratch arms collapsed: 6,551.5 (128/32) and 7,008.7 (192/48), 320/320 dead<2048, 57 moves per
+game. A random net thrown into 40% near-full risk starts and 50% mid-depth starts dies in ~57 moves, and
+lr 3e-4 is a fine-tuning step: there is no signal to learn from. So a capacity sweep needs its own recipe
+(lr ~1e-2, plain openings, no deep pool, tens of thousands of games) — this is the historical
+from-scratch programme, not a knob in this one. Capacity is unmeasured, not disproven.
