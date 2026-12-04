@@ -2648,6 +2648,58 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
     return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
+/// Move agreement of two values on the exact board states visited by policy A. The same state is
+/// scored by B only as a probe; A alone still advances the taped game, so this is a policy diagnostic
+/// rather than a second play. Existing score pairing replays that tape with B below.
+pub const PhaseAgreement = struct {
+    compared: [learning_phase_count]u64 = @splat(0),
+    disagree: [learning_phase_count]u64 = @splat(0),
+
+    pub fn observe(self: *PhaseAgreement, board: Board, same_move: bool) void {
+        const phase: usize = @backingInt(learningPhaseOf(board));
+        self.compared[phase] += 1;
+        if (!same_move) self.disagree[phase] += 1;
+    }
+};
+
+/// `playTapedValueOpts` plus an opt-in same-state policy probe. Every probe is grouped by board phase;
+/// A's spawn tape and search counters are unchanged. B's search runs only to compare its selected move.
+pub fn playTapedPhaseProbeValueOpts(a: Value, b: Value, rng: std.Random, mode: Mode, tape: *Tape, opts: Options, phase: *PhaseAgreement) PlayResult {
+    const start = gameStartTime(opts.game_time_limit_ns);
+    var state = GameState.initEmpty();
+    _ = tape.spawn(&state, rng);
+    _ = tape.spawn(&state, rng);
+    var moves: u32 = 0;
+    var timed_out = false;
+    var stats: Stats = .{};
+    var move_stats: Stats = .{};
+    var probe_stats: Stats = .{};
+    var a_cache: ValueCache = .{};
+    var b_cache: ValueCache = .{};
+    while (true) {
+        if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+            timed_out = true;
+            break;
+        }
+        move_stats = .{};
+        probe_stats = .{};
+        const a_dir = bestMoveWithCacheValueOpts(a, state, mode, &move_stats, &a_cache, opts) orelse break;
+        const b_dir = bestMoveWithCacheValueOpts(b, state, mode, &probe_stats, &b_cache, opts);
+        phase.observe(state.board, b_dir == @as(?Direction, a_dir));
+        stats.leaves += move_stats.leaves;
+        stats.hits += move_stats.hits;
+        stats.value_nodes += move_stats.value_nodes;
+        stats.chance_nodes += move_stats.chance_nodes;
+        stats.branches += move_stats.branches;
+        stats.node_probes += move_stats.node_probes;
+        stats.node_hits += move_stats.node_hits;
+        const result = state.slideTrusted(a_dir);
+        if (result.changed) _ = tape.spawn(&state, rng);
+        moves += 1;
+    }
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+}
+
 /// Paired comparison of two policies on the same spawn tape: `diffs[i]` is `score_b - score_a`
 /// of game `i`, summarized as mean ± standard error over the games themselves (not over seed ranges,
 /// which would make a single range's stderr 0 and hide the pairing).
@@ -2687,6 +2739,18 @@ pub fn distBucket(moves_left: usize) usize {
 /// The tail beyond 4096 is where the value error is concentrated, so the table has to show
 /// how many training steps ever reach it.
 pub const tile_buckets = 6;
+
+pub const learning_phase_count: usize = 3;
+pub const LearningPhase = enum(usize) { opening = 0, middle = 1, terminal = 2 };
+
+/// Broad learning phase for diagnostics only. It uses board contents, never accumulated score:
+/// opening before 1024, middle through 4096, terminal at 8192+.
+pub fn learningPhaseOf(board: Board) LearningPhase {
+    const max_tile = core.maxTile(board);
+    if (max_tile < 1024) return .opening;
+    if (max_tile < 8192) return .middle;
+    return .terminal;
+}
 
 pub fn tileBucket(max_tile: core.Tile) usize {
     if (max_tile <= 256) return 0;
@@ -6727,6 +6791,44 @@ test "Diag push and finish bucket each step by moves to game over" {
     try std.testing.expectEqual(@as(u64, 20), diag.stats[0][1].count);
     try std.testing.expectEqual(@as(u64, 5), diag.stats[0][2].count);
     try std.testing.expectApproxEqAbs(@as(f64, 35), diag.stats[0][0].abs_err + diag.stats[0][1].abs_err + diag.stats[0][2].abs_err, 1e-12);
+}
+
+test "learningPhaseOf separates opening middle and terminal by max tile only" {
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 2;
+    try std.testing.expectEqual(LearningPhase.opening, learningPhaseOf(board));
+    board[0][0] = 1024;
+    try std.testing.expectEqual(LearningPhase.middle, learningPhaseOf(board));
+    board[0][0] = 4096;
+    try std.testing.expectEqual(LearningPhase.middle, learningPhaseOf(board));
+    board[0][0] = 8192;
+    try std.testing.expectEqual(LearningPhase.terminal, learningPhaseOf(board));
+    board[0][0] = 65536;
+    try std.testing.expectEqual(LearningPhase.terminal, learningPhaseOf(board));
+}
+
+test "phase probe reports zero policy disagreement for identical values" {
+    const net = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(net);
+    net.* = std.mem.zeroes(Net);
+    const spawns = try std.testing.allocator.alloc(Spawn, 20_000);
+    defer std.testing.allocator.free(spawns);
+    var tape = Tape.initRecord(spawns);
+    var rng = std.Random.DefaultPrng.init(4);
+    var phase: PhaseAgreement = .{};
+    _ = playTapedPhaseProbeValueOpts(
+        .{ .single = net },
+        .{ .single = net },
+        rng.random(),
+        .greedy,
+        &tape,
+        .{},
+        &phase,
+    );
+    for (0..learning_phase_count) |i| {
+        try std.testing.expectEqual(@as(u64, 0), phase.disagree[i]);
+    }
+    try std.testing.expect(phase.compared[0] > 0);
 }
 
 test "tileBucket splits the max tile into <=256, 512, 1024, 2048, 4096 and 8192+" {
