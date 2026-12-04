@@ -279,3 +279,10 @@ hard constraint, where it buys ~12% of the training budget for one game of reach
 | lr 4e-4 | 144,775.4, 291 | closed |
 The whole neighbourhood of the adopted point is now measured at decision power; only the mid-depth share
 (moved 30 -> 50) is a real gain, so further tuning must change a mechanism, not a knob.
+
+## #436: the share gain is quantity of mid-depth starts, not their depth
+Widened band (512..4096 / 6..8 empties, pool re-dumped from the shipped model): 147,404.7, reach8192
+288 vs 299, and slower (14.3 s vs 12.2 s) because a deeper start makes a longer game. So the 512..2048 /
+9..13-empties class is the *cheap* part of the shortcut: what share 50 buys is more of those starts, and
+every step deeper pays compute without paying score. The `GAME2048_MID_TILE`/`MID_EMPTIES` knobs stay as
+a documented experiment surface with the measured defaults.
