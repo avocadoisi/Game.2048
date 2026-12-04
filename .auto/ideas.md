@@ -321,3 +321,10 @@ game. A random net thrown into 40% near-full risk starts and 50% mid-depth start
 lr 3e-4 is a fine-tuning step: there is no signal to learn from. So a capacity sweep needs its own recipe
 (lr ~1e-2, plain openings, no deep pool, tens of thousands of games) — this is the historical
 from-scratch programme, not a knob in this one. Capacity is unmeasured, not disproven.
+
+## #441: from-scratch at 13,000 games is 16x below the warm start; wider is only +10%
+plain `base`, lr 1e-2, 13,000 games, random init: 128/32 -> 8,494.4 (591 moves/game, 319/320 dead<2048),
+192/48 -> 9,354.2 (+10% for 1.7x the parameters and 1.7x the seconds). The shipped warm start plus 3,250
+mix games reaches 148,786.5, so the warm start is worth far more than any capacity change at this budget;
+the historical from-scratch models needed 100k+ games. Capacity is unmeasured and can only be closed by a
+long from-scratch programme with its own lr schedule and curriculum, i.e. a different objective.
