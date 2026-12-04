@@ -447,3 +447,7 @@ target-noise removal (n-step #438 failed the same way for the same reason).
 2x step on near-full boards: 147,623.2 / 283 vs 150,274.1 / 295. With 70% deep starts the budget is
 already spent late, so re-weighting only starves the mid boards the mix deliberately includes. The
 `GAME2048_TAIL_ALPHA` knob stays (default 0, bit-identical when unset).
+
+## #472: batch 6 confirmed from below as well
+batch 4 -> 148,913.7 / 288 at 21.3 s (more steps, same data, slower). 6 is the local optimum with
+10 closed above and 4 below, so the merged batch is fully mapped at this recipe.
