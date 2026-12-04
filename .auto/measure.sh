@@ -56,5 +56,6 @@ mode=${ARM:-all}
 [[ "$mode" == all || "$mode" == control ]] && arm_run control "${CONTROL_VARIANT:-riskmix}"
 [[ "$mode" == all || "$mode" == candidate ]] && arm_run candidate "${CANDIDATE_VARIANT:-riskmix}"
 # the primary metric is the candidate's holdout score; the control number is the same-run reference
-[[ -n "${score_candidate:-}" ]] && printf 'METRIC holdout_score=%s\n' "$score_candidate"
-[[ -n "${score_control:-}" ]] && printf 'METRIC control_score=%s\n' "$score_control"
+if [[ -n "${score_candidate:-}" ]]; then printf 'METRIC holdout_score=%s\n' "$score_candidate"; fi
+if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$score_control"; fi
+exit 0

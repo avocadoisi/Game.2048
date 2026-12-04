@@ -210,3 +210,17 @@ variance and pulls the start distribution away from that region. Also: a 13,000-
 gave a narrower-but-worse pool (148,113.9 on the v1 pool, still below the v2 baseline), so the pool
 bootstrap has exactly one useful round: from the current best model, first-`dump_cap` in training order.
 `GAME2048_DUMP_STRIDE` was removed with the revert; the finding is what matters.
+
+## #419: the pool's play distribution is not the lever either (closed)
+A balanced pool recorded under 2-ply self-play (`riskdump2`, 100 games / 593,649 moves, 65,535 kept,
+345,022 dropped so all three buckets filled) scored 147,547.8 vs 150,598.9, reach8192 72/80 vs 75/80.
+Warm starts want deep afterstates from 1-ply greedy play — the same distribution the adopted v2 pool has —
+not the boards the 2-ply evaluation visits. `riskdump2` stays in the tree as a cheap pool recorder (4.7 s
+per game at `-Dnn-simd`) for anyone who wants to retest it with a different recipe.
+
+## #420: the 3,250-game budget is the curve's peak, not a stepping stone (closed)
+Same recipe and pool at 6,500 games scored 143,287.3 vs 150,598.9 at 3,250 (reach8192 71/80 vs 75/80,
+13,185,905 moves / 27.7 s). With the v1 pool the budget curve was rising (144.0k -> 148.0k), so this
+is a property of the *good* pool: from v2 the online phase is finished at 3,250 games and the extra
+games move the net away from it. Do not raise the budget on it; the lr schedule (linear to 0.1x over
+the run) is what makes the extra region destructive.
