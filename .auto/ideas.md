@@ -129,3 +129,52 @@ Remaining levers all need a redesign, in order of expected value:
   等重み merge は半分割と代数的に同一なので、実際には closed。
 - moves は交絡指標: 深い開始を増やすと quality は上がるが moves も増える。効率の主張は必ず
   holdout の score / reach4096 / reach8192 とセットで出す。
+
+## Mission split (#408) — 2026-12-04, closed: does not help
+Six paired control/candidate screens, candidate = 2 value nets split by "tile being built"
+(`missionOf` = one level above the highest level with two copies, boundary 32), control = the same
+recipe on the shared net. Same pool, same 3,250/6,500/13,000-game budget per run, same 80-game 2-ply eval:
+| pool | games | tape | shared | mission | delta |
+| v1 (shipped-weight dump) | 3,250 | 29000 | 144,012.5 | 143,435.5 | -577 |
+| v1 | 6,500 | 29000 | 148,024.7 | 154,459.5 | +6,435 |
+| v1 | 13,000 | 29000 | 143,457.6 | 147,867.9 | +4,410 |
+| v1 | 6,500 | 29500 | 147,115.9 | 146,127.3 | -989 |
+| v2 (6,500-game model dump) | 3,250 | 29000 | 150,598.9 | 140,508.9 | -10,090 |
+| v3 (150.6k model dump) | 3,250 | 29000 | 149,485.3 | 141,560.5 | -7,925 |
+| v2 | 3,250 | 29500 | 152,531.2 | 147,145.9 | -5,385 |
+Lesson: with a good start pool the split loses 5-10k and `reach8192` drops (72/80 vs 75-80/80) on both
+tapes — the shared net uses the cross-mission value signal that the split throws away. The v1-pool gains
+at 6,500/13,000 games did not reproduce on an unseen tape, so they were tape noise. Also costs 2x eval
+(0.22-0.23 vs 0.10-0.12 ms/move: the mission selector scans the board once per leaf). Keep the code as an
+opt-in variant only.
+
+## Expert iteration on the start pool — the real lever found today
+The dumps had been lost; regenerating them from the shipped weights reproduced only 144.0k where the same
+3,250-game recipe had recorded 154,711.6 in the earlier session, i.e. the recorded best is not reproducible
+from shipped weights. Rebuilding the deep afterstate pool from a trained model instead:
+- round 1 (dump from the 6,500-game shared net): shared 150,598.9 (+6.6k), fresh tape 29500: 152,531.2
+- round 2 (dump from the 150.6k model): 149,485.3 (-1.1k) — saturates after one round
+Reliable gain in one round, then flat; the follow-on shallow pool rebuilt from the same model was neutral.
+
+## Difficulty split (#412, second axis) — closed: much worse
+Same code, `GAME2048_SPLIT=depth GAME2048_SPLIT_LEVEL=4096` (max tile >= 4096 ⇒ net 1). Steps 46.7%/53.3%,
+mean |err| 0.164 vs 0.236, crossings monotone (0->1 = 115 per 200 games, 1->0 = 0).
+Paired screen, pool v2, 3,250 games, tape 29000: shared 150,598.9 vs depth split 127,530.8 (-23k),
+reach4096 79/80 -> 75/80, reach8192 75/80 -> 65/80.
+Lesson: an absolute-depth split breaks value continuity along one game (the deep net never sees the
+approach, and each net's TD target is bootstrapped into the other's value scale) — the same failure the
+6-way max-tile split showed, now reproduced with 2 nets and a balanced step split. Splitting the value
+function is not where the strength is at this budget; both axes are negative, the build axis only mildly
+(-5..-10k) because its nets stay near the same value scale.
+
+## Additive residual deep expert (#413) — closed: diverges
+`GAME2048_SPLIT=residual`, same 3,250-game screen: holdout 5,079.4 vs shared 144,012.5, reach 0/80 both,
+dead<2048 79/80 — the value function explodes. Isolated: the seeded state is correct (1-game training run
+still scores 137,144 vs the shipped net's 137,266, reach8192 33/40 vs 36/40), so it is the training that
+diverges, not the init or the eval path.
+Mechanism: the residual net starts at output exactly zero (only w3/b3 zeroed — zeroing the whole net kills
+the ReLU hidden units, whose gradient is `w3 * delta`). That net's h2 activations are the mature net's,
+so its output-layer step is `lr * h2 * delta` with a large h2; the bootstrap `target = reward + V(next)`
+contains the residual itself, so the term grows monotonically (all-positive weights) instead of settling.
+An unconstrained additive head on a TD target that references its own output is a positive feedback loop.
+Cost too: 0.30-0.34 ms/move vs 0.09 (3.7x, not 2x) because every deep leaf loads and evaluates both nets.
