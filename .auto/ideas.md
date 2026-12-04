@@ -328,3 +328,9 @@ plain `base`, lr 1e-2, 13,000 games, random init: 128/32 -> 8,494.4 (591 moves/g
 mix games reaches 148,786.5, so the warm start is worth far more than any capacity change at this budget;
 the historical from-scratch models needed 100k+ games. Capacity is unmeasured and can only be closed by a
 long from-scratch programme with its own lr schedule and curriculum, i.e. a different objective.
+
+## #445: one round of expert iteration does not pay
+3,250 (pool v2) -> re-record the shallow class from that model (dump family, serial, 3,250 games) ->
+3,250 more from it: 146,438.7 / reach8192 290 vs control 148,786.5 / 299. Two passes beat naive 6,500
+games (143.3k) but still lose to one pass, so the value in pool v2 is spent after 3,250 games and a
+refreshed shallow pool shifts starts deeper (longer games, fewer 8192). Do not chase a third pass.
