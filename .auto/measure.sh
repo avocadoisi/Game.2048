@@ -41,6 +41,7 @@ arm_run() { # arm variant
     arm_lr=${CONTROL_LR:-0.0003}
     arm_build=${CONTROL_BUILD:-}
     arm_start=${CONTROL_START:-ai/solver/nn_weights.bin}
+    arm_pipeline=${CONTROL_PIPELINE:-single}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
@@ -53,6 +54,7 @@ arm_run() { # arm variant
     arm_lr=${CANDIDATE_LR:-0.0003}
     arm_build=${CANDIDATE_BUILD:-}
     arm_start=${CANDIDATE_START:-ai/solver/nn_weights.bin}
+    arm_pipeline=${CANDIDATE_PIPELINE:-single}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
@@ -71,9 +73,29 @@ arm_run() { # arm variant
     # net (made by the `base` variant, the one family that random-inits) for a build whose weight shapes
     # differ from the shipped file (#440).
     cp "$arm_start" "$target"
-    # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
-    env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
-      zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+    local arm_dump=$dump
+    local passes=1
+    # `PIPELINE=twopass` is one round of expert iteration (#442): fine-tune for `games`, re-dump *both*
+    # pools from that model, then fine-tune a second `games` from it on the refreshed starts. It costs
+    # two passes of games, so the secondary time metric is what decides whether it is worth it.
+    if [[ "${arm_pipeline:-}" == twopass ]]; then
+      passes=2
+      arm_dump=/tmp/game2048-twopass-$arm-pool.dmp
+    fi
+    local pass
+    for ((pass = 1; pass <= passes; pass++)); do
+      # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
+      env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
+        zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$arm_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+      if [[ "$passes" -eq 2 && "$pass" -eq 1 ]]; then
+        # shellcheck disable=SC2086 # ${arm_build:-} expands to build flags
+        # Re-record both start classes from the pass-1 model, exactly the way the shipped pool was made.
+        GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT="$arm_share" \
+          zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 0 "$seed" riskdump 50 "$target" "$seed" - - "$arm_dump" 2>&1 | tail -2
+        cp "$target" "$target.pass1"
+        cp "$target" "$target"
+      fi
+    done
     seed_files+=("$target")
   done
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
