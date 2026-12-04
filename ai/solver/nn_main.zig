@@ -1236,6 +1236,21 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("GAME2048_BATCH_SIZE")) |size| {
         nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
     }
+    // Where the linear lr decay lands (#426): 1.0 keeps the start rate, 0.0 anneals to zero. The recipe
+    // has always decayed to 10% (`1 - 0.9 * frac`); the final 10% is where the net wanders, so this is
+    // the one schedule knob that can be read directly.
+    var lr_end: f64 = 0.1;
+    if (init.environ_map.get("GAME2048_LR_END")) |end| {
+        lr_end = std.fmt.parseFloat(f64, end) catch {
+            std.debug.print("GAME2048_LR_END must be a number in [0,1], got `{s}`\n", .{end});
+            return;
+        };
+        if (!(lr_end >= 0 and lr_end <= 1)) {
+            std.debug.print("GAME2048_LR_END must be in [0,1], got {d}\n", .{lr_end});
+            return;
+        }
+    }
+    const lr_decay: f64 = 1 - lr_end;
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
     const eval_seed: u64 = try cli.argOr(u64, args, 3, default_eval_seed);
@@ -1527,7 +1542,7 @@ pub fn main(init: std.process.Init) !void {
         if (is_mstd) {
             for (0..train_games) |g| {
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                const game = nn.trainGameStagedOpts(staged, rng.random(), learning_rate * (1 - 0.9 * frac), opts);
+                const game = nn.trainGameStagedOpts(staged, rng.random(), learning_rate * (1 - lr_decay * frac), opts);
                 last_score = game.score;
                 total_moves += game.moves;
                 if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
@@ -1544,7 +1559,7 @@ pub fn main(init: std.process.Init) !void {
             while (g < train_games) : (g += @min(batch_size, train_games - g)) {
                 const games = @min(batch_size, train_games - g);
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - 0.9 * frac), if (want_diag) &diag else null, opts);
+                const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
                 last_score = batch.score;
                 total_moves += batch.moves;
 
@@ -1575,7 +1590,7 @@ pub fn main(init: std.process.Init) !void {
             for (0..train_games) |g| {
                 // linear decay to 10% of the start rate: big steps early, fine tuning late
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - 0.9 * frac), if (want_diag) &diag else null, opts);
+                const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
                 last_score = game.score;
                 total_moves += game.moves;
                 if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
