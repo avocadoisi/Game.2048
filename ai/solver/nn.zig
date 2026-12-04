@@ -854,7 +854,17 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
 
 /// Search statistics for one move: afterstate evaluations and value-cache hits, plus the interior-node
 /// lookups of the transposition table (both counters stay 0 when it is off).
-pub const Stats = struct { leaves: u64 = 0, hits: u64 = 0, node_probes: u64 = 0, node_hits: u64 = 0, chance_nodes: u64 = 0, branches: u64 = 0, value_nodes: u64 = 0 };
+pub const Stats = struct {
+    leaves: u64 = 0,
+    hits: u64 = 0,
+    node_probes: u64 = 0,
+    node_hits: u64 = 0,
+    chance_nodes: u64 = 0,
+    branches: u64 = 0,
+    value_nodes: u64 = 0,
+    rerank_checks: u64 = 0,
+    rerank_changes: u64 = 0,
+};
 
 /// Default seed of the per-chance-node spawn sampler. Any fixed value does; it only has to make a sampled
 /// run reproducible, so an A/B on the same spawn tape sees only the policy difference.
@@ -1805,9 +1815,13 @@ fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rer
     // : only a near tie is worth a second opinion, and only a nonzero weight can change the pick.
     if (rerank) |r| {
         if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
+            search.stats.rerank_checks += 1;
             const best_other = rerankScore(r, state, best.dir.?);
             const second_other = rerankScore(r, state, second.dir.?);
-            if (second.value + r.weight * second_other > best.value + r.weight * best_other) return second;
+            if (second.value + r.weight * second_other > best.value + r.weight * best_other) {
+                search.stats.rerank_changes += 1;
+                return second;
+            }
         }
     }
     return best;
@@ -1818,6 +1832,8 @@ fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rer
 /// those two are re-scored with a cheap foreign evaluator and the move with the larger
 /// `nn + weight * other` wins. `null` (the default) or `weight = 0` keeps the plain argmax.
 pub const Rerank = struct {
+    /// Earliest board phase on which the rerank may run. 0 keeps the historical global behaviour.
+    min_max_tile: core.Tile = 0,
     /// Largest NN-value gap (best - second) that still triggers the rerank. NN values are score
     /// deltas over `reward_scale`, so 0.05 is 50 points of one-move score.
     margin: f64,
@@ -1827,7 +1843,16 @@ pub const Rerank = struct {
     /// Foreign evaluator of an afterstate board, already on the NN value scale (a
     /// `solver.evaluate` score divided by `reward_scale`).
     score: *const fn (Board) f64,
+
+    pub fn active(self: Rerank, board: Board) bool {
+        return self.min_max_tile == 0 or core.maxTile(board) >= self.min_max_tile;
+    }
 };
+
+fn activeRerank(rerank: ?Rerank, board: Board) ?Rerank {
+    const r = rerank orelse return null;
+    return if (r.active(board)) r else null;
+}
 
 /// `Rerank.score` of a move: the foreign evaluator on the afterstate the move leads to.
 fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
@@ -1973,9 +1998,13 @@ fn rootMoveParallel(state: GameState, vfn: Value, nodes: ?*NodeCache, depth: Dep
     best.second_value = second.value;
     if (rerank) |r| {
         if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
+            stats.rerank_checks += 1;
             const best_other = rerankScore(r, state, best.dir.?);
             const second_other = rerankScore(r, state, second.dir.?);
-            if (second.value + r.weight * second_other > best.value + r.weight * best_other) return second;
+            if (second.value + r.weight * second_other > best.value + r.weight * best_other) {
+                stats.rerank_changes += 1;
+                return second;
+            }
         }
     }
     return best;
@@ -2057,6 +2086,8 @@ fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, n
     var hits: u64 = 0;
     var node_probes: u64 = 0;
     var node_hits: u64 = 0;
+    var rerank_checks: u64 = 0;
+    var rerank_changes: u64 = 0;
     var best: ?Direction = null;
     var best_ply: u8 = 0;
     var ply: u8 = @max(start.ply, 2);
@@ -2069,6 +2100,8 @@ fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, n
         hits += search.stats.hits;
         node_probes += search.stats.node_probes;
         node_hits += search.stats.node_hits;
+        rerank_checks += search.stats.rerank_checks;
+        rerank_changes += search.stats.rerank_changes;
         // a partial iteration (or a dead board) keeps the previous iteration's move
         if (search.out_of_budget or root.dir == null) break;
         // : with a tie margin, only the first iteration's near tie justifies a deeper tree. A root
@@ -2098,6 +2131,8 @@ fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, n
     stats.hits += hits;
     stats.node_probes += node_probes;
     stats.node_hits += node_hits;
+    stats.rerank_checks += rerank_checks;
+    stats.rerank_changes += rerank_changes;
     return .{ .dir = best, .ply = best_ply, .leaves = spent };
 }
 
@@ -2455,6 +2490,7 @@ pub fn bestMoveWithCacheValue(vfn: Value, state: GameState, mode: Mode, stats: *
 /// `id_budget` swaps the fixed-depth search for a node-budgeted iterative deepening.
 /// `rerank` re-scores the top two moves of a near tie with a foreign evaluator.
 pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stats: *Stats, cache: *ValueCache, opts: Options) ?Direction {
+    const rerank = activeRerank(opts.rerank, state.board);
     // `.greedy` / `.chance` have no phase schedule (and no search), so only search modes resolve a depth.
     var depth: Depth = undefined;
     var searching = false;
@@ -2487,7 +2523,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2496,7 +2532,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -2504,6 +2540,12 @@ pub const PlayResult = struct {
     score: u32,
     max_tile: core.Tile,
     moves: u32,
+    /// Score and moves after the move that first brought 8192 onto the board (0 if not reached).
+    post_8192_score: u32 = 0,
+    post_8192_moves: u32 = 0,
+    /// Near-tie reranks checked by the active foreign evaluator, and how many changed the move.
+    rerank_checks: u64 = 0,
+    rerank_changes: u64 = 0,
     /// `forward` leaf evaluations summed over the game (0 for modes that do not search).
     leaves: u64 = 0,
     /// Interior-node lookups and hits summed over the game (#263; both 0 for a 2-ply search or with
@@ -2552,12 +2594,20 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
     var state = GameState.gameStart(rng);
     var moves: u32 = 0;
     var timed_out = false;
+    var reached_8192 = false;
+    var score_at_8192: u32 = 0;
+    var moves_at_8192: u32 = 0;
     var move_stats: Stats = .{};
     var cache: ValueCache = .{}; // one workspace for the whole game (issue #88)
     while (true) {
         if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             timed_out = true;
             break;
+        }
+        if (!reached_8192 and core.maxTile(state.board) >= 8192) {
+            reached_8192 = true;
+            score_at_8192 = state.score;
+            moves_at_8192 = moves;
         }
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
@@ -2568,10 +2618,12 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
         stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
+        stats.rerank_checks += move_stats.rerank_checks;
+        stats.rerank_changes += move_stats.rerank_changes;
         _ = state.move(dir, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reached_8192) state.score - score_at_8192 else 0, .post_8192_moves = if (reached_8192) moves - moves_at_8192 else 0, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// One spawn of a game: a board-independent random pick and which of the two values the tile had.
@@ -2720,12 +2772,20 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
     _ = tape.spawn(&state, rng);
     var moves: u32 = 0;
     var timed_out = false;
+    var reached_8192 = false;
+    var score_at_8192: u32 = 0;
+    var moves_at_8192: u32 = 0;
     var move_stats: Stats = .{};
     var cache: ValueCache = .{};
     while (true) {
         if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             timed_out = true;
             break;
+        }
+        if (!reached_8192 and core.maxTile(state.board) >= 8192) {
+            reached_8192 = true;
+            score_at_8192 = state.score;
+            moves_at_8192 = moves;
         }
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
@@ -2736,11 +2796,13 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
+        stats.rerank_checks += move_stats.rerank_checks;
+        stats.rerank_changes += move_stats.rerank_changes;
         const result = state.slideTrusted(dir);
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reached_8192) state.score - score_at_8192 else 0, .post_8192_moves = if (reached_8192) moves - moves_at_8192 else 0, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// Move agreement of two values on the exact board states visited by policy A. The same state is
@@ -9437,6 +9499,21 @@ test "rerank with margin 0 and weight 0 keeps the plain 2-ply argmax (#189)" {
     try std.testing.expectEqual(plain_stats.leaves, wide_stats.leaves);
 }
 
+test "rerank activation waits for max tile 8192 (#391)" {
+    var board_low = std.mem.zeroes(Board);
+    board_low[0][0] = 4096;
+    var board_high = board_low;
+    board_high[0][1] = 8192;
+    const rerank: Rerank = .{
+        .margin = 0.05,
+        .weight = 0.2,
+        .score = &rerankPrefersRight,
+        .min_max_tile = 8192,
+    };
+    try std.testing.expect(!rerank.active(board_low));
+    try std.testing.expect(rerank.active(board_high));
+}
+
 test "rerank flips a near tie when the foreign score prefers the second move (#189)" {
     // zero net: every afterstate is worth 0, so the 2-ply value of a move is its reward plus the
     // rewards of the tree below it. `post_spawn_board` is full and its `left` and `right` afterstates
@@ -9474,6 +9551,9 @@ test "rerank flips a near tie when the foreign score prefers the second move (#1
     });
     try std.testing.expectEqual(@as(?Direction, .left), flipped_left);
     try std.testing.expectEqual(@as(?Direction, .right), flipped_right);
+    try std.testing.expectEqual(@as(u64, 1), left_stats.rerank_checks);
+    try std.testing.expectEqual(@as(u64, 1), right_stats.rerank_checks);
+    try std.testing.expectEqual(@as(u64, 1), left_stats.rerank_changes + right_stats.rerank_changes);
     // a margin strictly below the gap never reranks: the plain pick survives both scorers
     const tight_margin = @abs(left_value - right_value) - 1;
     var tight_left_cache: ValueCache = .{};

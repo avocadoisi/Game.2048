@@ -1085,6 +1085,7 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 3-ply + transpose leaf (#359)", .spec = .{ .nn = .{ .mode = .deep3, .opts = .{ .node_tt = false, .transpose_leaf = true }, .leaf_override = true } } },
     // : `deep3` with the 5% mass cut at every chance node, on top of the 1e-2 spawn cut (#373).
     .{ .name = "nn 3-ply + mass cutoff 0.05 (#373)", .spec = .{ .nn = .{ .mode = .deep3_mass } } },
+    .{ .name = "nn phase h4 + post-8192 snake rerank 0.2 (#391)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.2, .min_max_tile = 8192, .score = &snakeScore } } } } },
 };
 
 const Eval = struct {
@@ -1739,6 +1740,16 @@ pub fn main(init: std.process.Init) !void {
         var b_leaves: u64 = 0;
         var a_reach_8192: usize = 0;
         var b_reach_8192: usize = 0;
+        var a_reach_16384: usize = 0;
+        var b_reach_16384: usize = 0;
+        var a_post_score: u64 = 0;
+        var b_post_score: u64 = 0;
+        var a_post_moves: u64 = 0;
+        var b_post_moves: u64 = 0;
+        var a_rerank_checks: u64 = 0;
+        var b_rerank_checks: u64 = 0;
+        var a_rerank_changes: u64 = 0;
+        var b_rerank_changes: u64 = 0;
         for (0..pair_games) |i| {
             var tape = nn.Tape.initRecord(spawns);
             const pair_mode = if (is_pairleaf) leaf_mode else .deep;
@@ -1776,10 +1787,20 @@ pub fn main(init: std.process.Init) !void {
             b_leaves += b.leaves;
             if (a.max_tile >= 8192) a_reach_8192 += 1;
             if (b.max_tile >= 8192) b_reach_8192 += 1;
+            if (a.max_tile >= 16384) a_reach_16384 += 1;
+            if (b.max_tile >= 16384) b_reach_16384 += 1;
+            a_post_score += a.post_8192_score;
+            b_post_score += b.post_8192_score;
+            a_post_moves += a.post_8192_moves;
+            b_post_moves += b.post_8192_moves;
+            a_rerank_checks += a.rerank_checks;
+            b_rerank_checks += b.rerank_checks;
+            a_rerank_changes += a.rerank_changes;
+            b_rerank_changes += b.rerank_changes;
             if (is_pairrow) {
                 const a_ms = @as(f64, @floatFromInt(a_ns_i)) / 1e6 / @as(f64, @floatFromInt(a.moves));
                 const b_ms = @as(f64, @floatFromInt(b_ns_i)) / 1e6 / @as(f64, @floatFromInt(b.moves));
-                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0} A={d:.2} ms/move B={d:.2} ms/move\n", .{ i, a.score, a.moves, b.score, b.moves, diffs[i], a_ms, b_ms });
+                std.debug.print("pair {d}: A={d} ({d}, post={d}/{d}) B={d} ({d}, post={d}/{d}) diff={d:.0} rerank={d}/{d} A={d:.2} ms/move B={d:.2} ms/move\n", .{ i, a.score, a.moves, a.post_8192_score, a.post_8192_moves, b.score, b.moves, b.post_8192_score, b.post_8192_moves, diffs[i], b.rerank_changes, b.rerank_checks, a_ms, b_ms });
             } else {
                 std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0}\n", .{ i, a.score, a.moves, b.score, b.moves, diffs[i] });
             }
@@ -1802,8 +1823,14 @@ pub fn main(init: std.process.Init) !void {
             const b_ms = @as(f64, @floatFromInt(b_ns)) / 1e6 / @as(f64, @floatFromInt(b_moves));
             const a_lpm = @as(f64, @floatFromInt(a_leaves)) / @as(f64, @floatFromInt(a_moves));
             const b_lpm = @as(f64, @floatFromInt(b_leaves)) / @as(f64, @floatFromInt(b_moves));
-            std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, pair_games, a_lpm, a_ms });
-            std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, pair_games, b_lpm, b_ms });
+            const a_reachers: f64 = @floatFromInt(a_reach_8192);
+            const b_reachers: f64 = @floatFromInt(b_reach_8192);
+            const a_post_score_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_score)) / a_reachers;
+            const b_post_score_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_score)) / b_reachers;
+            const a_post_moves_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_moves)) / a_reachers;
+            const b_post_moves_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_moves)) / b_reachers;
+            std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, pair_games, a_reach_16384, pair_games, a_post_score_avg, a_post_moves_avg, a_rerank_changes, a_rerank_checks, a_lpm, a_ms });
+            std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, pair_games, b_reach_16384, pair_games, b_post_score_avg, b_post_moves_avg, b_rerank_changes, b_rerank_checks, b_lpm, b_ms });
         }
         return;
     }
@@ -1897,7 +1924,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 57), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 58), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -1921,6 +1948,8 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn phase h4 + ladder 0.05 (#152)", all_rows[45].name);
     try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.2 (#152)", all_rows[46].name);
     try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.5 (#152)", all_rows[47].name);
+    try std.testing.expectEqualStrings("nn phase h4 + post-8192 snake rerank 0.2 (#391)", all_rows[57].name);
+    try std.testing.expectEqual(@as(core.Tile, 8192), all_rows[57].spec.nn.opts.rerank.?.min_max_tile);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
