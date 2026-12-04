@@ -88,9 +88,12 @@ arm_run() { # arm variant
         zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
       if [[ "$passes" -eq 2 && "$pass" -eq 1 ]]; then
         cp "$target" "$target.pass1"
-        arm_dump=/tmp/game2048-twopass-$arm-pool.dmp
+        # Only the shallow class is re-recorded: `riskmix` *reads* its deep pool, so a fresh deep dump
+        # would need the `dump` variant and a different distribution. The shallow file is written from
+        # scratch, which is exactly what a refresh needs.
+        arm_dump=$dump
         pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
-        rm -f "$arm_dump" "$pass_shallow"
+        rm -f "$pass_shallow"
         # Record both start classes from the pass-1 model the same way the shipped pools were made: the
         # training variant at lr 0 over the same games, writing a fresh bounded dump.
         # shellcheck disable=SC2086 # ${arm_build:-} expands to build flags
