@@ -425,3 +425,8 @@ batch 10 -> 146,168.1 / 289 (vs 6: 150,274.1 / 295). Fresh deep pool v8 (recorde
 Averaging the shipped net into the three-seed soup -> 145,435.7: the +1k seen in the manual probe was
 noise and mixing a weaker basin in does cost strength. Kept point unchanged: 150,274.1 at 5,000 games,
 70/30 deep-to-mid, batch 6, lr 3e-4, pool v2, shallow v1.
+
+## #466: no schedule helps - the flat 70/30 mix is the point
+Ramp 70 -> 90 deep (composition held at 100 so only the split moves): 148,218.5 / 285 vs flat 150,274.1 /
+295 at 6,889,587 moves (vs 7,647,029). Every ramp variant tested loses, so the mix is not a curriculum
+question at this budget: both classes are needed in the same proportion for the whole run.
