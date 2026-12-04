@@ -178,3 +178,25 @@ so its output-layer step is `lr * h2 * delta` with a large h2; the bootstrap `ta
 contains the residual itself, so the term grows monotonically (all-positive weights) instead of settling.
 An unconstrained additive head on a TD target that references its own output is a positive feedback loop.
 Cost too: 0.30-0.34 ms/move vs 0.09 (3.7x, not 2x) because every deep leaf loads and evaluates both nets.
+
+## Gated mixture (#414) — closed: stable, still worse
+`GAME2048_SPLIT=mixture`, alpha 0.5, same 3,250-game screen, v1 pool: holdout 128,017.2 vs control
+144,012.5 (-16k), reach4096 69/80 vs 79/80, dead<2048 7/80, 0.19 ms/move.
+The convex blend does not diverge (bounded by the two nets), but the deep expert sees only the deep half
+while the base net's deep output is only weighted 0.5, so the deep half is worse than either a shared net
+or a hard split. Code on branch `experiment/value-split`.
+
+## Soup of two fine-tunes (#415) — closed: worse
+`pairesn`: A = riskmix 3,250 games on pool v2 (150,598.9), B = the mean of A and A's sibling trained with
+train_seed 2 (148,744.2 on its own). Paired 80 games: **mean diff -8,329.0 +- 4,935.5** (better 35, worse 45).
+Two runs that fine-tune the same shipped weights along different data paths do not average into a better
+value function (the net is piecewise linear; the mean of two nets is not the mean of two policies).
+
+## Where the strength actually is
+1. Pool bootstrap (expert iteration): dump the deep afterstates from the *current best* model instead of
+   the shipped weights -> +6.6k on one tape, +5.4k on a fresh tape (150,598.9 / 152,531.2 vs 144,012.5 /
+   147,115.9). Saturated by round 2.
+2. Not splitting the value function: three split designs (build axis, depth axis, mixture) all lose by
+   5-23k on the same budget. The shared net exploits the cross-region value signal the split discards.
+Reproducible best today: **150,598.9** on the 80-game tape 29000 (the recorded 154,711.6 of #407 cannot be
+reproduced: its dumps are gone and a fresh shipped-weight dump only reaches 144.0k).
