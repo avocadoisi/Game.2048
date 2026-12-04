@@ -3335,9 +3335,11 @@ pub const shallow_max_tile: core.Tile = 1024;
 pub const shallow_cap: usize = dump_cap / 16;
 /// The band just above `shallow`: one or two merges deeper, still with room to play. Boards here are
 /// only reachable with 7..8 empties (fewer empties means low-space, which is the risk pool's job).
-pub const mid_min_empties: usize = 7;
+/// The band is tunable at runtime (#436) because the mid-depth start share moved from 30% to 50%: the
+/// deeper half of the band is what the batch now wants, so the *class* has to be able to grow with it.
+pub var mid_min_empties: usize = 7;
 pub const mid_max_empties: usize = 8;
-pub const mid_max_tile: core.Tile = 2048;
+pub var mid_max_tile: core.Tile = 2048;
 pub const mid_cap: usize = shallow_cap;
 pub const shallow_magic = "2048-SHW";
 /// `u32` mid count in front of the entries and a `u64` dropped counter after them.

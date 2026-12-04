@@ -1250,6 +1250,30 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
     }
+    // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
+    // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
+    if (init.environ_map.get("GAME2048_MID_TILE")) |tile| {
+        const t = std.fmt.parseInt(core.Tile, tile, 10) catch {
+            std.debug.print("GAME2048_MID_TILE must be a power of two tile, got `{s}`\n", .{tile});
+            return;
+        };
+        if (t < nn.shallow_max_tile or t > 16384) {
+            std.debug.print("GAME2048_MID_TILE must be in {d}..16384, got {d}\n", .{ nn.shallow_max_tile, t });
+            return;
+        }
+        nn.mid_max_tile = t;
+    }
+    if (init.environ_map.get("GAME2048_MID_EMPTIES")) |empties| {
+        const e = std.fmt.parseInt(usize, empties, 10) catch {
+            std.debug.print("GAME2048_MID_EMPTIES must be an integer, got `{s}`\n", .{empties});
+            return;
+        };
+        if (e < 3 or e > nn.mid_max_empties) {
+            std.debug.print("GAME2048_MID_EMPTIES must be in 3..{d}, got {d}\n", .{ nn.mid_max_empties, e });
+            return;
+        }
+        nn.mid_min_empties = e;
+    }
     const lr_decay: f64 = 1 - lr_end;
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
