@@ -345,3 +345,14 @@ train seeds 2 3 4 averaged: 144,380.2 / reach8192 287 vs seed 1 alone 148,786.5 
 realization sits ~4.4k above the three-seed mean and the screen's true decision power is ~±4k across
 seeds, not ±2k. Paired same-seed A/Bs stay valid; absolute headlines do not. Nothing adopted so far was
 justified by a <4k absolute margin except the share 30->50 gain, which has to be re-checked seed-paired.
+
+## #448-#450: the mid-depth share axis is seed noise; 30% is the mean-best and 50% was overfit
+Seed-paired, 320 games, same tape, train seeds 2 3 4 averaged:
+  share 30 -> 147,038.8, reach8192 291/320, 6,597,172 moves
+  share 40 -> 144,775.2, reach8192 284/320, 6,377,317 moves
+  share 50 -> 144,380.2, reach8192 287/320, 6,209,486 moves
+Seed 1 alone gave the opposite order (146.6 / 148.0 / 148.8). So the +2.3k "replicated" gain for share 50
+was a seed-1 artifact: my "replication" changed the eval tape, not the training seed. Reverted the
+harness default to SHARE=30. Seed noise is ~4k (seed-1 draw is +4.4k over the seeds-2-4 mean), so a
+320-game single-seed screen can only resolve effects above ~5k; every smaller verdict in this campaign's
+history (including the 80-game ones) needs a seed-paired re-check before it is believed.
