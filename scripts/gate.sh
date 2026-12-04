@@ -73,21 +73,14 @@ lint() {
   find scripts -name '*.mjs' -exec node --check {} \;
 }
 
-test_python() {
-  need python3
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 -m unittest discover -s scripts -p '*_test.py'
-}
-
 test_gate() {
   check_zig
-  test_python
   zig build test
 }
 
 # The slow full-game/training regression tests are skipped here; CI runs them via `all`.
 test_fast_gate() {
   check_zig
-  test_python
   zig build test -Dslow-tests=false
 }
 

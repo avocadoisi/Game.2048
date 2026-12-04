@@ -36,8 +36,6 @@ zig build run -- help
   `GET /api/solve?depth=2&algo=nn2`、`GET /api/ranking`。solver の自動再生と速度選択ができる
 - 静的配信: `bash scripts/deploy-pages.sh`（ビルド → スモークテスト → `gh-pages` へ push）。
   手元で見るだけなら `zig build wasm -Doptimize=ReleaseFast` のあと `python3 -m http.server 8000 -d zig-out/web`。
-- 実験モデル `nn_terminal8192_e1_g5000_s1.bin` は同名 JSON metadata と共に静的配信の `models/` へ置く。
-  `nn_weights.bin` の既定埋め込みは置き換えない。
   静的版の方針（既定 `nn3`）と自動再生の速度（既定は最速）は select で選べる。選べる方針は
   ビルドに同梱したものだけで、その一覧は `wasm.policies` が決める（下記）。戻る操作は `Z` か
   Undo ボタンで、サーバ版と同じく 20 手まで（New game で履歴は消える）。
