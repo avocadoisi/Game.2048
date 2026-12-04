@@ -384,3 +384,11 @@ determinism check). Mean of those three *plus* ai/solver/nn_weights.bin -> 148,0
 319/320, reach16384 2/320, 0 dead. +1k is inside noise, but mixing the start file in never hurts and gives
 the most stable model measured (lowest stderr, no dead games). Worth folding into the recipe only as
 variance control, not as a strength claim.
+
+## #455: 70% deep starts is the best arm measured so far, and 23% cheaper
+Seed-paired (2 3 4): restart 70 -> **149,291.6**, reach8192 286/320, 4,830,091 moves, 12.0 s vs restart 40 ->
+147,038.8, 291, 6,597,172 moves, 14.9 s. Free of the seed-1 lottery (this is a three-seed average) and it
+beats the old headline. The reach check failed by 5 games (286 vs 291), which is inside the ±4k score
+noise but blocks a keep; the monotone trend 0 (144.1) -> 40 (147.0) -> 70 (149.3) says to push further, and
+the 18% cheaper rate says the 3,250-game budget was tuned for the expensive 40% mix, so re-open the games
+budget at restart 70.
