@@ -339,3 +339,9 @@ refreshed shallow pool shifts starts deeper (longer games, fewer 8192). Do not c
 lr_end 0.1 -> 148,786.5 / 299; 0.3 -> 141,876.4 / 272; 0 -> 142,618.5 / 272. Neighbours on both sides
 fall 5-7k, far outside a 1.5-2.1k stderr, so the headline number may be a lucky training realization
 rather than the recipe's mean. Before any further knob work, measure the spread over training seeds.
+
+## #447: the headline is a lucky draw; seeds 2-4 average 144,380
+train seeds 2 3 4 averaged: 144,380.2 / reach8192 287 vs seed 1 alone 148,786.5 / 299. So the seed-1
+realization sits ~4.4k above the three-seed mean and the screen's true decision power is ~±4k across
+seeds, not ±2k. Paired same-seed A/Bs stay valid; absolute headlines do not. Nothing adopted so far was
+justified by a <4k absolute margin except the share 30->50 gain, which has to be re-checked seed-paired.
