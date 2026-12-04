@@ -94,11 +94,15 @@ arm_run() { # arm variant
         arm_dump=$dump
         pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
         rm -f "$pass_shallow"
-        # Record both start classes from the pass-1 model the same way the shipped pools were made: the
-        # training variant at lr 0 over the same games, writing a fresh bounded dump.
+        # Only the shallow class is re-recorded, and only the `dump` family saves the buffers: the save
+        # block lives inside `if (is_dump)`, so a `riskmix` run writes neither file. The deep file this
+        # pass writes is scratch (pass 2 keeps the shipped deep pool); the shallow file is the refresh.
+        arm_dump=$dump
+        pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
+        rm -f "$pass_shallow" "/tmp/game2048-twopass-$arm-deep.dmp"
         # shellcheck disable=SC2086 # ${arm_build:-} expands to build flags
         env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT="$arm_share" \
-          zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 0 1 "$variant" "$arm_replay" "$target.pass1" "$seed" par "$arm_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+          zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 0 1 dump "$arm_replay" "$target.pass1" "$seed" par "/tmp/game2048-twopass-$arm-deep.dmp" 2 0 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
         pass_dump=$arm_dump
       fi
     done
