@@ -291,3 +291,10 @@ a documented experiment surface with the measured defaults.
 replay_k 50 vs 30 produced a bit-identical result (148,786.5, 6,290,155 moves, 1 fewer dead game aside).
 So the restart-stepped trainer ignores replay entirely — do not spend runs on it, and do not trust argv
 slots to be honoured by every variant family (same trap as train_seed in arg 5, #424).
+
+## Next mechanism (needs a refactor, not a knob)
+`trainGameStepped` (the only path with replay) starts every game from `GameState.gameStart`, so replay is
+invisible to the mix family; `trainGameNStep` is the only n-step path and it ignores the mix as well.
+The next real step for credit assignment is an n-step window *inside* `trainGamePerMove` (which owns
+`trainingStartState`), i.e. reuse `NStepWindow` there — a refactor of the pending-update cadence, with the
+`trainGameStepped` invariants (bit-identical TD(0) when n=1) as the test contract.
