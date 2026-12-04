@@ -365,3 +365,15 @@ Seed-paired check of the deep starts (#451), seeds 2 3 4, share 30 both arms:
 i.e. the deep starts are worth ~+2.9k and -25% moves; the sign matches the mechanism (a near-full start
 is a short game, so the same 3,250 games cover more board states per second) and it is the largest
 pairwise effect measured since the share retraction.
+
+## #452: capacity is +12% at equal games at every scale, but from scratch is hopeless in this harness
+100,000 from-scratch games (lr 1e-2): 128x32 -> 25,154.5, 192x48 -> 28,249.4 (+12.3%), 34M moves,
+340 moves per game, best tile 4096. Same +10..12% relative gain as at 13,000 games, so capacity scales
+but the from-scratch path is 5x below the warm start even at 100k games; closing it needs 1M+ games and a
+different lr schedule. Axis closed.
+
+## #453: the start-mix apparatus is worth +5.3k and is the first effect above seed noise
+Seed-paired (2 3 4), 3,250 games, plain `resume` vs the recipe: 141,767.4 / reach8192 275 vs 147,038.8 /
+291 (and 9.4M vs 6.6M moves, 19.3 vs 14.9 s). So the deep restarts plus the mid-depth band are the real
+machinery, not decoration. Since the share curve on independent seeds is monotone decreasing
+(20 > 30 > 40 > 50 untested at 20), the next test is a lower share.
