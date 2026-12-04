@@ -413,3 +413,8 @@ when deep starts dominate. The composition axis is closed at 70/30 (restart + sh
 that point leaves no plain openings at all).
 Next: the batch and lr were tuned at the old 40% mix over 3,250 games; at 5,000 deep games they are the
 open knobs.
+
+## #460/#461: the learning rate is a clean local optimum at 3e-4 on the new recipe
+1.5e-4 -> 144,302.4 / reach8192 281; 3e-4 -> 150,274.1 / 295; 6e-4 -> 147,987.9 / 292 (all seed-paired
+2 3 4, 5,000 games, 70/30). Both sides fall, so the annealing schedule plus rate is already tuned and the
+knob is closed - the first knob in this campaign whose optimum survived the seed-paired screen unchanged.
