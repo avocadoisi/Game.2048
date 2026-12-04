@@ -399,3 +399,9 @@ Seed-paired (2 3 4), both arms restart 70: 5,000 games -> **150,274.1**, reach81
 optimum of the 40% mix, not a data optimum: cheap deep games buy more of both. Harness defaults moved to
 GAMES=5000 and RESTART=70. Next: push the budget again (7,000) and the restart share (90) at the new
 baseline; both directions are still monotone in the measurements so far.
+
+## #457: the budget peak is 5,000 at 70% deep starts, and it is sharp
+7,000 games -> 147,125.1 / reach8192 278 vs 5,000 -> 150,274.1 / 295 (same seeds, same mix). So the
+budget curve at restart 70 is 3,250 (149.3) -> 5,000 (150.3) -> 7,000 (147.1): a peak, not a plateau.
+Budget axis closed. Note the shape matches the old 3,250 peak at restart 40, just scaled by the cheaper
+mix - fewer, better-placed games beat more games, which is the same lesson as the pool-concentration test.
