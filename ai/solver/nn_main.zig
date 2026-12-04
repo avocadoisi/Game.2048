@@ -1285,6 +1285,33 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
     }
+    // Deep bucket weights (#473): the mix draws 2048 / 4096 / 8192+ checkpoints uniformly, which
+    // decides how deep the average start is. `GAME2048_RISK_WEIGHTS="1,1,2"` leans on 8192+.
+    if (init.environ_map.get("GAME2048_RISK_WEIGHTS")) |spec| {
+        var it = std.mem.splitScalar(u8, spec, ',');
+        var weights: [nn.risk_bucket_count]usize = @splat(1);
+        for (0..nn.risk_bucket_count) |i| {
+            const field = it.next() orelse {
+                std.debug.print("GAME2048_RISK_WEIGHTS needs {d} comma-separated weights\n", .{nn.risk_bucket_count});
+                return;
+            };
+            weights[i] = std.fmt.parseInt(usize, field, 10) catch {
+                std.debug.print("GAME2048_RISK_WEIGHTS must be non-negative integers, got `{s}`\n", .{field});
+                return;
+            };
+            if (weights[i] > 1000) {
+                std.debug.print("GAME2048_RISK_WEIGHTS entries must be 0..1000, got {d}\n", .{weights[i]});
+                return;
+            }
+        }
+        var sum: usize = 0;
+        for (weights[0..nn.risk_bucket_count]) |w| sum += w;
+        if (sum == 0) {
+            std.debug.print("GAME2048_RISK_WEIGHTS needs at least one non-zero weight\n", .{});
+            return;
+        }
+        nn.risk_bucket_weights = weights;
+    }
     // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
     // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
     if (init.environ_map.get("GAME2048_MID_TILE")) |tile| {
