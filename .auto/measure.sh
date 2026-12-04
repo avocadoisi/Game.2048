@@ -31,16 +31,18 @@ eranges=${EVAL_RANGES:-8}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env arm_share arm_games
+  local dump shallow arm_env arm_share arm_games arm_batch
   if [[ "$arm" == control ]]; then
     arm_share=${CONTROL_SHARE:-$share}
     arm_games=${CONTROL_GAMES:-$games}
+    arm_batch=${CONTROL_BATCH:-6}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
   else
     arm_share=${CANDIDATE_SHARE:-$share}
     arm_games=${CANDIDATE_GAMES:-$games}
+    arm_batch=${CANDIDATE_BATCH:-6}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
@@ -57,7 +59,7 @@ arm_run() { # arm variant
     if [[ -n "$arm_seeds" ]]; then target=/tmp/game2048-mix-$arm-seed$seed.bin; fi
     cp ai/solver/nn_weights.bin "$target"
     # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
-    env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
+    env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
       zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$arm_games" 0 9000 0.0003 1 "$variant" 30 "$target" "$seed" par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
     seed_files+=("$target")
   done
@@ -80,6 +82,9 @@ mode=${ARM:-all}
 [[ "$mode" == all || "$mode" == control ]] && arm_run control "${CONTROL_VARIANT:-riskmix}"
 [[ "$mode" == all || "$mode" == candidate ]] && arm_run candidate "${CANDIDATE_VARIANT:-riskmix}"
 # the primary metric is the candidate's holdout score; the control number is the same-run reference
-if [[ -n "${score_candidate:-}" ]]; then printf 'METRIC holdout_score=%s\n' "$score_candidate"; fi
+if [[ -n "${score_candidate:-}" ]]; then
+  printf 'METRIC score_320g=%s\n' "$score_candidate"
+  printf 'METRIC holdout_score=%s\n' "$score_candidate"
+fi
 if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$score_control"; fi
 exit 0
