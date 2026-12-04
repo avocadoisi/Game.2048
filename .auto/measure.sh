@@ -17,6 +17,9 @@
 #   CONTROL_ENV, CANDIDATE_ENV            extra env for one arm, e.g. GAME2048_ADAM_LR=3e-4
 #   ARM                                   all | control | candidate
 set -euo pipefail
+# Optional per-run overrides (gitignored): the experiment runner always invokes this exact path, so a
+# screen is selected by writing `.auto/screen.env` rather than by prefixing the command with variables.
+[[ -f .auto/screen.env ]] && . .auto/screen.env
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 d=${DUMP:-/tmp/game2048-risk-v2.dmp}
 s=${SHALLOW_DUMP:-/tmp/game2048-shallow-both-v1.dmp}
