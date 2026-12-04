@@ -31,14 +31,16 @@ eranges=${EVAL_RANGES:-8}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env arm_share
+  local dump shallow arm_env arm_share arm_games
   if [[ "$arm" == control ]]; then
     arm_share=${CONTROL_SHARE:-$share}
+    arm_games=${CONTROL_GAMES:-$games}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
   else
     arm_share=${CANDIDATE_SHARE:-$share}
+    arm_games=${CANDIDATE_GAMES:-$games}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
@@ -56,12 +58,12 @@ arm_run() { # arm variant
     cp ai/solver/nn_weights.bin "$target"
     # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
     env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
-      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$games" 0 9000 0.0003 1 "$variant" 30 "$target" "$seed" par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$arm_games" 0 9000 0.0003 1 "$variant" 30 "$target" "$seed" par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
     seed_files+=("$target")
   done
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
   local line
-  line=$(grep "trained $games games," "/tmp/game2048-mix-$arm.log" | tail -1)
+  line=$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | tail -1)
   printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')"
   printf 'METRIC training_moves_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/')"
   # holdout score of the produced model, on the same spawn tape for both arms
