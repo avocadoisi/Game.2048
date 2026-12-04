@@ -109,6 +109,8 @@ const usage =
     \\                       the cap; `step` caps every |dw| of a step at the cap; `par` compatible)
     \\  pairw         (#210) paired comparison of two weight files: A = weights_path with `deep`,
     \\                B = the path after the `-` par slot with `deep`, same spawn tape per game
+    \\  phasepair     (#404) `pairw` plus same-state move disagreement grouped into opening,
+    \\                middle and terminal board phases; eval-only, no default-policy effect
     \\  pairleaf      (#260) A = current, B = omit the last reward before a leaf; same spawn tape,
     \\  pairesn       (#361) A = one net, B = the mean of A's net and the extra path; same spawn tape,
     \\                optional search mode `deep` (default) or `deep3` at arg 12
@@ -254,6 +256,7 @@ const Variant = enum {
     shape,
     clip,
     pairw,
+    phasepair,
     pairleaf,
     pairesn,
     pairrow,
@@ -370,6 +373,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .shape, .build = &buildShape, .rows = false, .max_args = .value },
     .{ .variant = .clip, .build = &buildClip, .rows = false, .max_args = .clip },
     .{ .variant = .pairw, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
+    .{ .variant = .phasepair, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairleaf, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairesn, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
     .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow },
@@ -1239,6 +1243,7 @@ pub fn main(init: std.process.Init) !void {
     // Paired comparison of two weight files: A = weights_path, B = the file at index 12, both with
     // the same policy, so a candidate net is judged against the shipped one on identical spawns.
     const is_pairw = spec.variant == .pairw;
+    const is_phasepair = spec.variant == .phasepair;
     const is_pairleaf = spec.variant == .pairleaf;
     const is_pairesn = spec.variant == .pairesn;
     const is_pairrow = spec.variant == .pairrow;
@@ -1344,7 +1349,7 @@ pub fn main(init: std.process.Init) !void {
     // whose current double-read is deliberately preserved).
     const row_spec: ?[]const u8 = if (spec.rows and args.len > 13) args[13] else null;
     const max_args = maxArgs(spec, row_spec, use_par);
-    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or ((is_pairleaf or is_leaf or is_pairrow) and train_games != 0)) {
+    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or ((is_phasepair or is_pairleaf or is_leaf or is_pairrow) and train_games != 0)) {
         std.debug.print("{s}", .{usage});
         return;
     }
@@ -1580,10 +1585,10 @@ pub fn main(init: std.process.Init) !void {
     var net32_b: nn.Net32 = undefined;
     var pair_ens: nn.Pair = undefined;
     var pair_ens32: nn.Pair32 = undefined;
-    const pair_b_value: nn.Value = if (is_pairw or is_pairesn) blk: {
-        // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
+    const pair_b_value: nn.Value = if (is_pairw or is_phasepair or is_pairesn) blk: {
+        // The second path sits in the dump slot (index 11): weight-pair variants have no dump to read.
         if (args.len <= 11) {
-            std.debug.print("pairw needs the second weights path after the `-` par slot\n{s}", .{usage});
+            std.debug.print("{s} needs the second weights path after the `-` par slot\n{s}", .{ variant, usage });
             return;
         }
         try nn.load(&net_b, init.io, init.gpa, args[11]);
@@ -1639,13 +1644,14 @@ pub fn main(init: std.process.Init) !void {
             },
         };
     }
-    if (is_pair or is_pairw or is_pairleaf or is_pairrow or is_pairesn) {
+    if (is_pair or is_pairw or is_phasepair or is_pairleaf or is_pairrow or is_pairesn) {
         const pair_games = eval_games * seed_ranges;
         const spawns = try init.gpa.alloc(nn.Spawn, 20_000);
         defer init.gpa.free(spawns);
         const diffs = try init.gpa.alloc(f64, pair_games);
         defer init.gpa.free(diffs);
         var pair_rng = std.Random.DefaultPrng.init(eval_seed);
+        var phase_agreement: nn.PhaseAgreement = .{};
         const start_pair = std.Io.Clock.awake.now(init.io);
         var a_ns: u64 = 0;
         var b_ns: u64 = 0;
@@ -1663,7 +1669,9 @@ pub fn main(init: std.process.Init) !void {
             const a_start = std.Io.Clock.awake.now(init.io);
             const pair_opts_a = if (is_pairrow) evaluationOptions(pair_spec_a.?.opts, extended_time) else opts;
             const pair_opts_b = if (is_pairrow) evaluationOptions(pair_spec_b.?.opts, extended_time) else if (is_pairleaf) evaluationOptions(.{ .omit_leaf_reward = true }, extended_time) else opts;
-            const a = if (is_pairrow)
+            const a = if (is_phasepair)
+                nn.playTapedPhaseProbeValueOpts(eval_value, pair_b_value, pair_rng.random(), pair_mode, &tape, pair_opts_a, &phase_agreement)
+            else if (is_pairrow)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_a.?.mode, &tape, pair_opts_a)
             else
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_mode, &tape, pair_opts_a);
@@ -1673,7 +1681,7 @@ pub fn main(init: std.process.Init) !void {
             const b_start = std.Io.Clock.awake.now(init.io);
             const b = if (is_pairrow)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_b.?.mode, &replay, pair_opts_b)
-            else if (is_pairw or is_pairesn)
+            else if (is_pairw or is_phasepair or is_pairesn)
                 nn.playTapedValueOpts(pair_b_value, pair_rng.random(), .deep, &replay, pair_opts_b)
             else if (is_pairleaf)
                 nn.playTapedValueOpts(eval_value, pair_rng.random(), leaf_mode, &replay, pair_opts_b)
@@ -1703,6 +1711,15 @@ pub fn main(init: std.process.Init) !void {
         const st = nn.pairStats(diffs);
         const elapsed = start_pair.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         std.debug.print("pair A vs B: games={d} mean diff={d:.1} ± {d:.1} (stderr) better={d} worse={d} elapsed={d:.1} s\n", .{ st.games, st.mean, st.stderr, st.better, st.worse, @as(f64, @floatFromInt(elapsed)) / 1e9 });
+        if (is_phasepair) {
+            const phase_names = [_][]const u8{ "opening", "middle", "terminal" };
+            for (phase_names, 0..) |name, phase| {
+                const compared = phase_agreement.compared[phase];
+                const disagree = phase_agreement.disagree[phase];
+                const rate = if (compared == 0) 0 else 100 * @as(f64, @floatFromInt(disagree)) / @as(f64, @floatFromInt(compared));
+                std.debug.print("phase {s}: compared={d} disagree={d} ({d:.3}%)\n", .{ name, compared, disagree, rate });
+            }
+        }
         if (is_pairrow) {
             const n: f64 = @floatFromInt(pair_games);
             const a_ms = @as(f64, @floatFromInt(a_ns)) / 1e6 / @as(f64, @floatFromInt(a_moves));
@@ -2328,14 +2345,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",     "backward",  "replay",    "tnet",      "priority", "midgame", "midmix",    "sym",
-        "symlam",   "symbatch",  "rsym",      "rtgt",      "td1t",     "explore", "explore20", "open8",
-        "nstep",    "death",     "t2",        "p2",        "tp2",      "d2",      "d3",        "dumpp2",
-        "tch",      "tchadd",    "dist",      "dson",      "oi",       "oi16",    "resume",    "mstd",
-        "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",   "riskmix25", "riskmix",
-        "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",   "pairesn",   "pairleaf",
-        "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",    "popart",    "popartresume",
-        "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
+        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
+        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
+        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
+        "dump",         "riskdump", "ft2",       "restart",   "mix10",     "mix25",    "riskmix25", "riskmix",
+        "adam",         "tailw",    "clamp",     "shape",     "clip",      "pairw",    "phasepair", "pairesn",
+        "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",      "popart",
+        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2378,7 +2395,7 @@ test "variant table resume and dump sets match the old hand lists (#314)" {
 
 test "variant table rows flag matches the old row_spec exclusion (#314)" {
     const no_rows = [_][]const u8{
-        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "pair", "pairleaf", "pairrow", "pairesn",
+        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "phasepair", "pair", "pairleaf", "pairrow", "pairesn",
     };
     var no_rows_count: usize = 0;
     for (variant_specs) |spec| {
@@ -2443,6 +2460,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "shape", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clip", .no_rows = 15, .no_rows_par = 15, .rows = null },
         .{ .name = "pairw", .no_rows = 12, .no_rows_par = 13, .rows = null },
+        .{ .name = "phasepair", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairleaf", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairesn", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairrow", .no_rows = 13, .no_rows_par = 13, .rows = null },
@@ -2621,6 +2639,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "shape", .opts = .{ .shape_c = 1 } },
         .{ .name = "clip", .opts = .{ .grad_clip = default_clip_cap } },
         .{ .name = "pairw", .opts = .{} },
+        .{ .name = "phasepair", .opts = .{} },
         .{ .name = "pairleaf", .opts = .{} },
         .{ .name = "pairesn", .opts = .{} },
         .{ .name = "pairrow", .opts = .{} },

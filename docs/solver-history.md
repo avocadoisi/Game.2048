@@ -4005,3 +4005,35 @@ zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- 0 20 9000 0 2 pairw 30 /tmp
 metadata は同名 `.json`。これは experimental artifact で、同梱既定の `nn_weights.bin` には
 上書きしない。`scripts/deploy-pages.sh` は両ファイルを `models/` に配布するので、browser の既定
 solver と実験 net を名前で区別して download できる。
+
+## 2026-12-04: phase 別の same-state policy guard（#404）
+
+`max tile` だけで opening（1024 未満）、middle（1024–4096）、terminal（8192+）に分け、通常の
+pair score とは別に「A が訪れた exact board で B が同じ move を選ぶか」を記録する opt-in
+`phasepair` を追加した。score は分類へ使わない。これは #399/#402 のように start 分布だけを
+変えた run で hidden layer まで局所更新から保護されているかを判定する guard である。
+
+同じ shipped net を A/B にした smoke では、opening 487 compared / 0 disagree、middle 3,244 / 0、
+terminal 1,693 / 0 で、同一 policy として 0.000% になった。これにより classifier と probe が
+同じ state から同じ decision を見ていることを固定した。
+
+#402 の terminal98 candidate を A、shipped base を B にした 1-game smoke は次の通り。
+
+| phase | compared | disagree |
+| --- | ---: | ---: |
+| opening | 521 | 248（47.601%） |
+| middle | 3,214 | 875（27.225%） |
+| terminal | 2,994 | 753（25.150%） |
+
+terminal start から学習しても **opening の 47.6% で policy が変化している**。したがって #399 /
+#402 は「terminal だけを見せた 1-net fine-tune」であり、parameter isolation ではない。次の
+#403 では shared trunk と terminal output head を分離し、この table の opening disagreement が
+0 になることを別の success condition にする。
+
+再現:
+
+```sh
+GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 1 9000 0.003 1 phasepair 30 /tmp/issue402-terminal98.bin 1 - \
+  ai/solver/nn_weights.bin
+```
