@@ -56,7 +56,7 @@ arm_run() { # arm variant
     cp ai/solver/nn_weights.bin "$target"
     # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
     env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
-      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$games" 0 9000 0.0003 "$seed" "$variant" 30 "$target" 1 par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$games" 0 9000 0.0003 1 "$variant" 30 "$target" "$seed" par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
     seed_files+=("$target")
   done
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
