@@ -298,3 +298,10 @@ invisible to the mix family; `trainGameNStep` is the only n-step path and it ign
 The next real step for credit assignment is an n-step window *inside* `trainGamePerMove` (which owns
 `trainingStartState`), i.e. reuse `NStepWindow` there — a refactor of the pending-update cadence, with the
 `trainGameStepped` invariants (bit-identical TD(0) when n=1) as the test contract.
+
+## #438: n-step inside the mix trainer loses reach badly
+n=4 in `trainGamePerMove`: 138,073.2, reach8192 266/320, avg moves 5,762 (control 6,194), 8.6 s vs 11.8 s.
+The reward here is a merge delta, i.e. dense, so a longer return does not fix credit assignment — it only
+makes each update bootstrap from a state 4 moves ahead, and the policy it learns dies sooner even though it
+trains 27% faster. TD(0) is the right estimator for this reward; `GAME2048_NSTEP` stays as an inert,
+tested knob (default 0, n=1 contract bit-identical).
