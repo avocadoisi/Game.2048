@@ -39,10 +39,23 @@ arm_run() { # arm variant
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
   fi
+  local arm_seeds
+  if [[ "$arm" == control ]]; then arm_seeds=${CONTROL_SEEDS:-}; else arm_seeds=${CANDIDATE_SEEDS:-}; fi
   [[ -f "$dump" && -f "$shallow" ]]
-  cp ai/solver/nn_weights.bin "$out"
-  env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT=$arm_share \
-    zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$games" 0 9000 0.0003 1 "$variant" 30 "$out" 1 par "$dump" 2 40 2>&1 | tee "/tmp/game2048-mix-$arm.log"
+  : >"/tmp/game2048-mix-$arm.log"
+  # A seed list trains several fine-tunes and scores their weight average (#424): one realization of the
+  # recipe is a ±5k lottery at 80 games, so the average is the stable object to compare.
+  local seed_files=() seed
+  for seed in ${arm_seeds:-1}; do
+    local target=$out
+    if [[ -n "$arm_seeds" ]]; then target=/tmp/game2048-mix-$arm-seed$seed.bin; fi
+    cp ai/solver/nn_weights.bin "$target"
+    # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
+    env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
+      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$games" 0 9000 0.0003 "$seed" "$variant" 30 "$target" 1 par "$dump" 2 40 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+    seed_files+=("$target")
+  done
+  if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
   local line
   line=$(grep "trained $games games," "/tmp/game2048-mix-$arm.log" | tail -1)
   printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')"
