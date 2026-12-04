@@ -4086,3 +4086,71 @@ zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
   0 20 9000 0 2 pairw 30 /tmp/issue402-terminal98.bin 1 - \
   ai/solver/nn_weights.bin
 ```
+
+## 2026-12-04: frozen trunk + terminal output head only（#403）
+
+#399/#402 は terminal checkpoint の start 分布を偏らせただけで、`w1/b1/w2/b2/w3/b3` を
+全て更新する 1-net fine-tune だった。#404 の #402 probe でも opening phase の 47.601% で move
+が変わった。endgame のみを後から再学習したいという #403 の要件に対しては、次の構成を試した。
+
+- `w1/b1/w2/b2` と通常 `w3/b3` は base `Net` に byte-for-byte freeze
+- 8192+ board だけ、clone 初期化した 32-wide `terminal_w3` と `terminal_b3` を使う
+- terminal TD update はその 33 f64 parameter だけを更新
+- opening / middle は base output をそのまま使う（terminal を見越す search boundary を除く）
+- file は distinct magic `2048-TH\x00`。plain `2048-NN\x00` との誤読みを拒否
+- eval は同じ selector を使う f32 twin。search loop は増やさず `Value.tail_head32` で route
+
+同じ base / lr 0.0003 / train seed 1 / `8192+ / empties=1` 100% start で 100-game smoke は
+48,036 moves / 0.9 s。2-game `tailpair` の policy 差分は opening 0/974、middle 1/6,509、
+terminal 292/6,144 だった。middle の 1 件は 4096 から 8192 への move を terminal head で
+評価した boundary case である。
+
+full 5,000-game run は **2,404,992 learning moves / 44.1 s**。通常開始 control の
+12,799,987 / 309.4 s に対し moves **-81.2%**、wall **-85.7%**。candidate は 296,736 B、
+SHA-256 `939649172f8f88794803f0795870ea92793784356b8caf97b84f53749f905c28`。
+file header 後の `base: Net` payload は source `ai/solver/nn_weights.bin` と byte-for-byte 一致し、
+差分は 33 parameter の terminal head だけだった。#403 の user targetである
+80% wall削減を、opening parameter を固定したまま通過した。
+
+40-game 2-ply same-spawn `tailpair`（A=tailhead, B=shipped base）の B−A は
+**+5,583.8 ± 4,435.3**（base better 23 / tail better 12 / tie 5）。paired avg は tailhead
+140,601.6、base 146,185.4。phase report は次の通り。
+
+| phase | compared | disagree |
+| --- | ---: | ---: |
+| opening | 19,678 | **0（0.000%）** |
+| middle | 127,661 | 243（0.190%） |
+| terminal | 87,623 | 8,413（9.601%） |
+
+middle の差は 4096→8192 boundary への lookahead で terminal head を使った状態を含む。
+opening board での value / selected move は base と完全一致した。これは #399 の start 分布変更と
+異なり、**後から terminal だけを再学習して opening を壊さない parameter isolation** を実証する。
+
+通常開始 2×20 games の 2-ply non-paired eval は次の通り。
+
+| model | avg score | reach4096 | reach8192 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tail-head candidate | 136,283.7 ± 3,572.9 | 39/40 | 34/40 | 862.6 | 0.09 |
+| shipped base | 145,775.8 | 40/40 | 37/40 | 829.6 | 0.08 |
+
+score ratio は **0.93489（-6.51%）**なので、user の約 -10% budget と 80% time 削減は通過した。
+一方、paired quality、reach4096、reach8192 の標準 adoption gate は外すため default へは採用しない。
+terminal only の 33-parameter head は isolation を達成したが、今回の terminal quality を base 以上へ
+押し上げる capacity ではなかった。次の候補は output head の拡張、terminal boundary の別 head、または
+head-only の lr / start mixture であるが、本 issue では同時に変えない。
+
+再現:
+
+```sh
+GAME2048_TAIL_BASE=ai/solver/nn_weights.bin \
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 tailhead 30 \
+  /tmp/issue403-tailhead5000.bin 1 - /tmp/issue402-terminal-e1.dmp 100
+
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0 2 tailpair 30 /tmp/issue403-tailhead5000.bin 1 - \
+  ai/solver/nn_weights.bin
+
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0 2 tailhead 30 /tmp/issue403-tailhead5000.bin 1 - \
+  - 25 2
+```
