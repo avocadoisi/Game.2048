@@ -40,6 +40,7 @@ arm_run() { # arm variant
     arm_replay=${CONTROL_REPLAY:-30}
     arm_lr=${CONTROL_LR:-0.0003}
     arm_build=${CONTROL_BUILD:-}
+    arm_init=${CONTROL_INIT:-weights}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
@@ -51,6 +52,7 @@ arm_run() { # arm variant
     arm_replay=${CANDIDATE_REPLAY:-30}
     arm_lr=${CANDIDATE_LR:-0.0003}
     arm_build=${CANDIDATE_BUILD:-}
+    arm_init=${CANDIDATE_INIT:-weights}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
@@ -65,7 +67,9 @@ arm_run() { # arm variant
   for seed in ${arm_seeds:-1}; do
     local target=$out
     if [[ -n "$arm_seeds" ]]; then target=/tmp/game2048-mix-$arm-seed$seed.bin; fi
-    cp ai/solver/nn_weights.bin "$target"
+    # `init=fresh` starts from a random net (the binary random-inits when the path is absent), which is
+    # the only way to measure a build whose weight shapes differ from the shipped file.
+    if [[ "$arm_init" == fresh ]]; then rm -f "$target" else cp ai/solver/nn_weights.bin "$target"; fi
     # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
     env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
       zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
