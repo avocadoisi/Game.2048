@@ -27,8 +27,8 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
     var spawned: usize = 0;
     const per = (n + threads - 1) / threads;
     var first: usize = 0;
-    while (first + per < n) : (first += per) {
-        const end = first + per;
+    while (first < n) : (first += per) {
+        const end = @min(n, first + per);
         if (std.Thread.spawn(.{}, Work.run, .{ ctx, out[first..end], first })) |h| {
             handles[spawned] = h;
             spawned += 1;
@@ -36,7 +36,6 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
             Work.run(ctx, out[first..end], first);
         }
     }
-    Work.run(ctx, out[first..n], first);
     for (handles[0..spawned]) |h| h.join();
 }
 

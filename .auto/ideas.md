@@ -108,24 +108,3 @@ Remaining levers all need a redesign, in order of expected value:
   page's, and ~2x slower for nn2: 20 ms here vs 9-14 ms in the doc): **~480-490 ms/move through the
   midgame**, i.e. the web endgame is ~0.4-0.5 s per move, which is the number the page should carry.
 - `docs/solver-history.md` still lacks the #137-#150 append and an nn3e correction on the old +4,945 note.
-
-## Training-efficiency campaign (2026-12): plateau notes
-- Accepted: 3,250 games, riskmix40, batch 6, merged scale 2, `-Dnn-simd`, 7,009,245 moves / ~12 s,
-  produced model equal to the serial 3.5k/40% model on two independent 160-game holdouts.
-- Closed (do not retry without a changed bootstrap/merge design): batch 7/8 at any scale (1, 2,
-  2.3 step-compensated) — first holdout passes, second independent holdout loses reach8192 by
-  8-11 games; riskmix 41-50% (score or reach4096 cliff); 3,000/3,125-game budgets; scale 1.5/1.8/4;
-  lr 0.00025/0.00035/0.0004; train seed 2; deeper-empty filters on risk draws; risk bucket weights.
-- Untried and plausible only with a new mechanism: shallow (pre-2048) reachable checkpoints as a
-  minority start class (needs a dump class below the current `dump_min_tile = 4096`); merging a
-  batch in two half-steps so staleness never exceeds ~3 games while threads still run 6-8 games.
-
-## Batch 8 は scale を変えても不可 (2026-12-03 決定)
-
-- start mix 変更後に step 数補正 scale 2.3 で再試行 → wall 11.2 s vs 12.9 s だが moves +3.5%、
-  かつ生成 model が探索破綻（1 game > 10 min、control は 160 games 96 s）。
-- batch 6 / scale 2 が上限。batch 7/8 は scale 1, √8, 2.3 のいずれでも同じ機構で壊れるので、
-  「もっと並列」は closed。残るのは merge 設計自体を変える（半分割・非同期）案だけだが、
-  等重み merge は半分割と代数的に同一なので、実際には closed。
-- moves は交絡指標: 深い開始を増やすと quality は上がるが moves も増える。効率の主張は必ず
-  holdout の score / reach4096 / reach8192 とセットで出す。
