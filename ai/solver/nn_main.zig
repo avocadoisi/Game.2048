@@ -1250,6 +1250,20 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
     }
+    // Where the deep-start share lands at the last game (#466). The start mix is drawn per game from
+    // `restart_percent` and `shallow_percent`, so a ramp keeps their sum fixed and only shifts weight
+    // from the mid class into the deep one: 0 keeps the argv split for the whole run.
+    var restart_ramp: u8 = 0;
+    if (init.environ_map.get("GAME2048_RESTART_RAMP")) |target| {
+        restart_ramp = std.fmt.parseInt(u8, target, 10) catch {
+            std.debug.print("GAME2048_RESTART_RAMP must be a percentage in 0..100, got `{s}`\n", .{target});
+            return;
+        };
+        if (restart_ramp > 100) {
+            std.debug.print("GAME2048_RESTART_RAMP must be in 0..100, got {d}\n", .{restart_ramp});
+            return;
+        }
+    }
     // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
     // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
     if (init.environ_map.get("GAME2048_MID_TILE")) |tile| {
@@ -1570,6 +1584,14 @@ pub fn main(init: std.process.Init) !void {
         });
         return;
     }
+    // `restart_ramp` moves the deep share from the argv value to the ramp target over the run, keeping
+    // `restart_percent + shallow_percent` fixed so the opening share does not move (#466).
+    const rampBase: u8 = opts.restart_percent;
+    const rampTotal: u8 = @as(u8, @intCast(@as(u16, opts.restart_percent) + opts.shallow_percent));
+    if (restart_ramp > 0 and restart_ramp > rampTotal) {
+        std.debug.print("GAME2048_RESTART_RAMP must not exceed the start mix total {d}\n", .{rampTotal});
+        return;
+    }
     if (train_games > 0) {
         var rng = std.Random.DefaultPrng.init(train_seed);
         const start = std.Io.Clock.awake.now(init.io);
@@ -1596,7 +1618,13 @@ pub fn main(init: std.process.Init) !void {
             while (g < train_games) : (g += @min(batch_size, train_games - g)) {
                 const games = @min(batch_size, train_games - g);
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
+                var ramp_opts = opts;
+                if (restart_ramp > 0) {
+                    const deep: u8 = rampBase + @as(u8, @intFromFloat(@round(@as(f64, @floatFromInt(restart_ramp -| rampBase)) * frac)));
+                    ramp_opts.restart_percent = @min(deep, rampTotal);
+                    ramp_opts.shallow_percent = rampTotal - ramp_opts.restart_percent;
+                }
+                const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, ramp_opts);
                 last_score = batch.score;
                 total_moves += batch.moves;
 
@@ -1627,7 +1655,13 @@ pub fn main(init: std.process.Init) !void {
             for (0..train_games) |g| {
                 // linear decay to 10% of the start rate: big steps early, fine tuning late
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
+                var ramp_opts = opts;
+                if (restart_ramp > 0) {
+                    const deep: u8 = rampBase + @as(u8, @intFromFloat(@round(@as(f64, @floatFromInt(restart_ramp -| rampBase)) * frac)));
+                    ramp_opts.restart_percent = @min(deep, rampTotal);
+                    ramp_opts.shallow_percent = rampTotal - ramp_opts.restart_percent;
+                }
+                const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, ramp_opts);
                 last_score = game.score;
                 total_moves += game.moves;
                 if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);

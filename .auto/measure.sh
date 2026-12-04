@@ -31,12 +31,13 @@ eranges=${EVAL_RANGES:-8}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_lr
+  local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_ramp arm_lr
   if [[ "$arm" == control ]]; then
     arm_share=${CONTROL_SHARE:-$share}
     arm_games=${CONTROL_GAMES:-$games}
     arm_batch=${CONTROL_BATCH:-6}
     arm_restart=${CONTROL_RESTART:-70}
+    arm_ramp=${CONTROL_RAMP:-0}
     arm_replay=${CONTROL_REPLAY:-30}
     arm_lr=${CONTROL_LR:-0.0003}
     arm_build=${CONTROL_BUILD:-}
@@ -51,6 +52,7 @@ arm_run() { # arm variant
     arm_games=${CANDIDATE_GAMES:-$games}
     arm_batch=${CANDIDATE_BATCH:-6}
     arm_restart=${CANDIDATE_RESTART:-70}
+    arm_ramp=${CANDIDATE_RAMP:-0}
     arm_replay=${CANDIDATE_REPLAY:-30}
     arm_lr=${CANDIDATE_LR:-0.0003}
     arm_build=${CANDIDATE_BUILD:-}
@@ -86,7 +88,7 @@ arm_run() { # arm variant
     local pass_shallow=$shallow
     for ((pass = 1; pass <= passes; pass++)); do
       # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
-      env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
+      env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_RESTART_RAMP="$arm_ramp" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
         zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
       if [[ "$passes" -eq 2 && "$pass" -eq 1 ]]; then
         cp "$target" "$target.pass1"
