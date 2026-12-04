@@ -1620,7 +1620,9 @@ pub fn main(init: std.process.Init) !void {
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 var ramp_opts = opts;
                 if (restart_ramp > 0) {
-                    const deep: u8 = rampBase + @as(u8, @intFromFloat(@round(@as(f64, @floatFromInt(restart_ramp -| rampBase)) * frac)));
+                    const delta: f64 = @as(f64, @floatFromInt(restart_ramp)) - @as(f64, @floatFromInt(rampBase));
+                    const deep_f: f64 = @as(f64, @floatFromInt(rampBase)) + delta * frac;
+                    const deep: u8 = @intFromFloat(@round(@max(0.0, @min(deep_f, @as(f64, @floatFromInt(rampTotal))))));
                     ramp_opts.restart_percent = @min(deep, rampTotal);
                     ramp_opts.shallow_percent = rampTotal - ramp_opts.restart_percent;
                 }
@@ -1657,7 +1659,9 @@ pub fn main(init: std.process.Init) !void {
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 var ramp_opts = opts;
                 if (restart_ramp > 0) {
-                    const deep: u8 = rampBase + @as(u8, @intFromFloat(@round(@as(f64, @floatFromInt(restart_ramp -| rampBase)) * frac)));
+                    const delta: f64 = @as(f64, @floatFromInt(restart_ramp)) - @as(f64, @floatFromInt(rampBase));
+                    const deep_f: f64 = @as(f64, @floatFromInt(rampBase)) + delta * frac;
+                    const deep: u8 = @intFromFloat(@round(@max(0.0, @min(deep_f, @as(f64, @floatFromInt(rampTotal))))));
                     ramp_opts.restart_percent = @min(deep, rampTotal);
                     ramp_opts.shallow_percent = rampTotal - ramp_opts.restart_percent;
                 }
