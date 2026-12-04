@@ -39,7 +39,13 @@ branch=$(git rev-parse --abbrev-ref HEAD)
 echo "==> zig build wasm -Doptimize=ReleaseFast"
 zig build wasm -Doptimize=ReleaseFast
 
-for file in index.html game2048.wasm search-workers.mjs solver-worker.mjs ranking.json; do
+experimental_model=nn_terminal8192_e1_g5000_s1
+mkdir -p zig-out/web/models
+cp "ai/solver/models/${experimental_model}.bin" "zig-out/web/models/"
+cp "ai/solver/models/${experimental_model}.json" "zig-out/web/models/"
+
+for file in index.html game2048.wasm search-workers.mjs solver-worker.mjs ranking.json \
+  "models/${experimental_model}.bin" "models/${experimental_model}.json"; do
   test -s "zig-out/web/$file" || {
     echo "missing zig-out/web/$file" >&2
     exit 1
@@ -64,6 +70,7 @@ size=$(wc -c < zig-out/web/game2048.wasm | tr -d ' ')
 # exactly these, nothing else (#154). Inline comments (`nn2 # fast`) are stripped here too.
 policies=$(sed -e 's/#.*//' wasm.policies | tr -s '[:space:],' ' ' | sed -e 's/^ *//' -e 's/ *$//')
 echo "==> build ok: game2048.wasm ${size} bytes, policies: ${policies}, from ${branch} @ ${commit}"
+echo "==> experimental model: models/${experimental_model}.bin (not the default embedded net)"
 
 if ((dry_run)); then
   echo "==> --dry-run: not pushing"
