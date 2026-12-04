@@ -565,7 +565,16 @@ pub const Pair = struct { a: *const Net, b: *const Net };
 /// force a load into f64.
 pub const Pair32 = struct { a: *const Net32, b: *const Net32 };
 
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
+pub const Value = union(enum) {
+    single: *const Net,
+    staged: *const Staged,
+    tail_head: *const TailHead,
+    quantized: *const Quantized,
+    f32: *const Net32,
+    tail_head32: *const TailHead32,
+    pair: *const Pair,
+    pair32: *const Pair32,
+};
 
 threadlocal var pair_cache_a: Cache = undefined;
 threadlocal var pair_cache_b: Cache = undefined;
@@ -576,8 +585,10 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
     return switch (value) {
         .single => |net| forward(net, board, cache),
         .staged => |staged| staged.forward(board),
+        .tail_head => |tail| tail.forward(board),
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
+        .tail_head32 => |tail| tail.forward(board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardF32(p.a, board) + forwardF32(p.b, board)),
     };
@@ -585,7 +596,89 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
 
 // Container-level aliases: the `Staged` methods below shadow `forward` / `train` by name.
 const netForward = forward;
+const netForwardLeaf = forwardLeaf;
 const netTrain = train;
+
+/// Boards at or above 8192 route through the terminal output head. Lower boards continue to use the
+/// shipped base output exactly; neither accumulated score nor empties participate in the selector.
+pub fn usesTerminalHead(board: Board) bool {
+    return core.maxTile(board) >= 8192;
+}
+
+/// Frozen 128/32 representation plus one trainable output head for terminal boards. The terminal head
+/// starts as a byte-identical clone of the base `w3/b3`, so only observed terminal examples can move it.
+pub const TailHead = struct {
+    base: Net,
+    terminal_w3: [h2_size]f64,
+    terminal_b3: f64,
+
+    pub fn initFrom(self: *TailHead, base: *const Net) void {
+        self.base = base.*;
+        self.terminal_w3 = base.w3;
+        self.terminal_b3 = base.b3;
+    }
+
+    fn forwardWith(self: *const TailHead, board: Board, cache: *Cache, comptime leaf: bool) f64 {
+        const base_value = if (leaf)
+            netForwardLeaf(&self.base, board, cache)
+        else
+            netForward(&self.base, board, cache);
+        if (!usesTerminalHead(board)) return base_value;
+        var out = self.terminal_b3;
+        for (0..h2_size) |j| out += self.terminal_w3[j] * cache.a2[j];
+        cache.out = out;
+        return out;
+    }
+
+    pub fn forward(self: *const TailHead, board: Board) f64 {
+        var cache: Cache = .{};
+        return self.forwardWith(board, &cache, false);
+    }
+
+    pub fn forwardLeaf(self: *const TailHead, board: Board, cache: *Cache) f64 {
+        return self.forwardWith(board, cache, true);
+    }
+
+    /// One TD(0) update. Opening/middle states deliberately return their TD error without mutating any
+    /// parameter; terminal afterstates update exactly `terminal_w3` and `terminal_b3`.
+    pub fn train(self: *TailHead, after: Board, next: ?Board, reward: f64, lr: f64) f64 {
+        var cache: Cache = .{};
+        const v = self.forwardWith(after, &cache, false);
+        const target = reward + if (next) |n| self.forward(n) else 0;
+        const err = target - v;
+        if (usesTerminalHead(after)) {
+            self.terminal_b3 -= lr * (v - target);
+            for (0..h2_size) |j| self.terminal_w3[j] -= lr * (v - target) * cache.a2[j];
+        }
+        return err;
+    }
+
+    pub fn saveFile(self: *const TailHead, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try gpa.alloc(u8, tail_head_file_len);
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        blob.writeHeader(&w, tail_head_file_magic, file_version);
+        writeWeights(&w, &self.base);
+        for (self.terminal_w3) |weight| w.writeF64(weight);
+        w.writeF64(self.terminal_b3);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+
+    pub fn loadFile(self: *TailHead, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(tail_head_file_len + 1));
+        defer gpa.free(bytes);
+        if (bytes.len != tail_head_file_len) return error.WrongWeightFileSize;
+        var r = blob.Reader.init(bytes);
+        try blob.readHeader(&r, tail_head_file_magic, file_version, .{
+            .magic = error.BadWeightMagic,
+            .version = error.UnsupportedWeightVersion,
+            .endian = error.WrongWeightEndianness,
+        });
+        self.base = try readWeights(&r);
+        for (&self.terminal_w3) |*weight| weight.* = try r.readF64();
+        self.terminal_b3 = try r.readF64();
+    }
+};
 
 /// Multi-stage TD value function: `stage_count` nets of the `Net` architecture, chosen by the afterstate's
 /// empty-cell count. Search and training reach it through `Value`.
@@ -1029,7 +1122,9 @@ fn maxTileHoldsCorner(board: Board) bool {
 fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
     return switch (vfn) {
         .single => |net| forwardLeaf(net, board, cache),
+        .tail_head => |tail| tail.forwardLeaf(board, cache),
         .f32 => |net| forwardLeafF32(net, board, cache),
+        .tail_head32 => |tail| tail.forwardLeaf(board, cache),
         .pair => |p| 0.5 * (forwardLeaf(p.a, board, &pair_cache_a) + forwardLeaf(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardLeafF32(p.a, board, &pair_cache_a) + forwardLeafF32(p.b, board, &pair_cache_b)),
         else => valueAt(vfn, board, cache),
@@ -4100,6 +4195,41 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
     return .{ .score = state.score, .moves = moves };
 }
 
+/// Terminal-head self-play. It has the same default 1-ply/TD(0) transitions and risk-start mixer as
+/// `trainGamePerMove`, but only the 33 terminal output parameters may move.
+pub fn trainGameTailHeadOpts(tail: *TailHead, rng: std.Random, lr: f64, diag: ?*Diag, opts: Options) OptionsError!GameResult {
+    try validateOptions(opts);
+    const start = gameStartTime(opts.game_time_limit_ns);
+    const value: Value = .{ .tail_head = tail };
+    var state = trainingStartState(rng, opts);
+    var pending: ?Pick = null;
+    var moves: u32 = 0;
+    while (true) {
+        if (opts.move_cap > 0 and moves >= opts.move_cap) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true };
+        }
+        if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
+        }
+        const pick = pickMoveValue(value, state, false) orelse break;
+        moves += 1;
+        if (pending) |p| {
+            const err = tail.train(p.after, pick.after, p.reward, lr);
+            if (diag) |d| d.push(p.after, @abs(err), pick.value - p.value);
+        }
+        pending = pick;
+        _ = state.move(pick.dir, rng);
+    }
+    if (pending) |p| {
+        const err = tail.train(p.after, null, p.reward, lr);
+        if (diag) |d| d.push(p.after, @abs(err), -p.value);
+    }
+    if (diag) |d| d.finish();
+    return .{ .score = state.score, .moves = moves };
+}
+
 /// Games per parallel training batch: min(cpu count, max_threads), at least 1.
 pub fn trainBatchSize() usize {
     const cpus = std.Thread.getCpuCount() catch 1;
@@ -4307,6 +4437,10 @@ pub const file_len = header_len + @sizeOf(Net);
 /// Staged weight file: the same header with its own 8-byte magic and `stage_count` weight blocks.
 pub const staged_file_magic = "2048-MS\x00";
 pub const staged_file_len = header_len + @sizeOf(Net) * stage_count;
+
+/// One frozen base net plus one terminal-specific output head (`w3/b3` only).
+pub const tail_head_file_magic = "2048-TH\x00";
+pub const tail_head_file_len = header_len + @sizeOf(Net) + @sizeOf([h2_size]f64) + @sizeOf(f64);
 
 fn writeWeights(w: *blob.Writer, net: *const Net) void {
     for (std.mem.bytesAsSlice(f64, std.mem.asBytes(net))) |weight| w.writeF64(weight);
@@ -4607,6 +4741,29 @@ pub const Net32 = extern struct {
     wf: [feature_count][h1_size]f32,
 };
 
+/// f32 evaluation twin of `TailHead`; the base and terminal head are narrowed once when loaded.
+pub const TailHead32 = extern struct {
+    base: Net32,
+    terminal_w3: [h2_size]f32,
+    terminal_b3: f32,
+
+    pub fn initFrom(self: *TailHead32, tail: *const TailHead) void {
+        self.base = toF32(&tail.base);
+        for (0..h2_size) |j| self.terminal_w3[j] = @floatCast(tail.terminal_w3[j]);
+        self.terminal_b3 = @floatCast(tail.terminal_b3);
+    }
+
+    pub fn forward(self: *const TailHead32, board: Board) f64 {
+        if (!usesTerminalHead(board)) return forwardF32(&self.base, board);
+        return forwardF32Head(&self.base, board, &self.terminal_w3, self.terminal_b3);
+    }
+
+    pub fn forwardLeaf(self: *const TailHead32, board: Board, cache: *Cache) f64 {
+        if (!usesTerminalHead(board)) return forwardLeafF32(&self.base, board, cache);
+        return forwardLeafF32Head(&self.base, board, cache, &self.terminal_w3, self.terminal_b3);
+    }
+};
+
 /// Narrow the trained f64 weights once, at conversion time.
 pub fn toF32(net: *const Net) Net32 {
     var out: Net32 = std.mem.zeroes(Net32);
@@ -4657,10 +4814,18 @@ fn dotSimdF32(a: []const f32, b: []const f32) f32 {
 /// Afterstate value from the f32 net: the same arithmetic as `forward`, in f32. `-Dnn-simd` picks
 /// the f32x4 accumulate for the first layer and the f32x4 dot for the second.
 pub fn forwardF32(net: *const Net32, board: Board) f64 {
-    return forwardF32Impl(net, board, width.simd);
+    return forwardF32Head(net, board, &net.w3, net.b3);
+}
+
+fn forwardF32Head(net: *const Net32, board: Board, w3: []const f32, b3: f32) f64 {
+    return forwardF32HeadImpl(net, board, width.simd, w3, b3);
 }
 
 fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
+    return forwardF32HeadImpl(net, board, simd, &net.w3, net.b3);
+}
+
+fn forwardF32HeadImpl(net: *const Net32, board: Board, comptime simd: bool, w3: []const f32, b3: f32) f64 {
     var z1: [h1_size]f32 = net.b1;
     for (0..core.BoardCellCount) |cell| {
         const row = cell * levels + levelOf(board[cell / core.BoardSize][cell % core.BoardSize]);
@@ -4681,7 +4846,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
     var a1: [h1_size]f32 = undefined;
     for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
-    var out: f32 = net.b3;
+    var out: f32 = b3;
     for (0..h2_size) |j| {
         var z: f32 = net.b2[j];
         if (comptime simd) {
@@ -4689,7 +4854,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
         } else {
             for (0..h1_size) |i| z += net.w2[j][i] * a1[i];
         }
-        out += net.w3[j] * act32(z);
+        out += w3[j] * act32(z);
     }
     return out;
 }
@@ -4734,10 +4899,14 @@ fn dotLeafF32(a: []const f32, b: []const f32) f32 {
 /// products instead of one. Two accumulators per output keep every chain short; the measured
 /// win comes from halving the loads, the multiply count is unchanged.
 fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
+    return layer2LeafF32Head(net, a1, &net.w3, net.b3);
+}
+
+fn layer2LeafF32Head(net: *const Net32, a1: []const f32, w3: []const f32, b3: f32) f32 {
     @setFloatMode(.optimized);
     const V = @Vector(4, f32);
     comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 4 == 0);
-    var out: f32 = net.b3;
+    var out: f32 = b3;
     inline for (0..h2_size / 4) |group| {
         const j = group * 4;
         var acc_a: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
@@ -4758,7 +4927,7 @@ fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
             }
         }
         inline for (0..4) |k| {
-            out += net.w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
+            out += w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
         }
     }
     return out;
@@ -4794,17 +4963,21 @@ fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize,
 /// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
 /// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
 pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
-    return forwardLeafF32Impl(net, board, cache, true);
+    return forwardLeafF32Head(net, board, cache, &net.w3, net.b3);
+}
+
+fn forwardLeafF32Head(net: *const Net32, board: Board, cache: *Cache, w3: []const f32, b3: f32) f64 {
+    return forwardLeafF32HeadImpl(net, board, cache, true, w3, b3);
 }
 
 /// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
 /// one output per `dotLeafF32` call. Only the microbenchmark asks for the second shape: it times
 /// both in one process, so the two layouts are compared under the same clock.
 pub fn forwardLeafF32Rows(net: *const Net32, board: Board, cache: *Cache) f64 {
-    return forwardLeafF32Impl(net, board, cache, false);
+    return forwardLeafF32HeadImpl(net, board, cache, false, &net.w3, net.b3);
 }
 
-fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime batched: bool) f64 {
+fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, comptime batched: bool, w3: []const f32, b3: f32) f64 {
     for (0..core.BoardCellCount) |cell| {
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
@@ -4824,11 +4997,11 @@ fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime b
         for (0..h1_size) |i| a1[i] = act32(z1[i]);
     }
 
-    if (comptime batched) return layer2LeafF32(net, &a1);
-    var out: f32 = net.b3;
+    if (comptime batched) return layer2LeafF32Head(net, &a1, w3, b3);
+    var out: f32 = b3;
     for (0..h2_size) |j| {
         const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
-        out += net.w3[j] * act32(z);
+        out += w3[j] * act32(z);
     }
     return out;
 }
@@ -8534,6 +8707,148 @@ test "scaleInit multiplies the initial weights by the scale (#107)" {
     try std.testing.expectEqual(plain.w2[0][1] * 4, optimistic.w2[0][1]);
     try std.testing.expectEqual(plain.w3[2] * 4, optimistic.w3[2]);
     try std.testing.expect(optimistic.b1[0] == plain.b1[0]);
+}
+
+fn heapTailHead(allocator: std.mem.Allocator, base: *const Net) !*TailHead {
+    const self = try allocator.create(TailHead);
+    self.initFrom(base);
+    return self;
+}
+
+test "TailHead switches at 8192 and starts equal to the base output" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    base.b3 = 0.25;
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 4096;
+    try std.testing.expect(!usesTerminalHead(board));
+    var base_cache: Cache = .{};
+    try std.testing.expectEqual(forward(base, board, &base_cache), tail.forward(board));
+    board[0][0] = 8192;
+    try std.testing.expect(usesTerminalHead(board));
+    try std.testing.expectEqual(forward(base, board, &base_cache), tail.forward(board));
+}
+
+test "TailHead.train changes only the terminal output head" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    base.b2[0] = 1;
+    const pristine = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(pristine);
+    pristine.* = base.*;
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    const opening_before = tail.terminal_b3;
+
+    var opening: Board = @splat(@splat(0));
+    opening[0][0] = 512;
+    _ = tail.train(opening, null, 1, 0.1);
+    try std.testing.expectEqual(opening_before, tail.terminal_b3);
+
+    var terminal: Board = @splat(@splat(0));
+    terminal[0][0] = 8192;
+    const before = tail.forward(terminal);
+    const err = tail.train(terminal, null, 1, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f64, 1) - before, err, 1e-12);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(pristine), std.mem.asBytes(&tail.base));
+    try std.testing.expect(tail.terminal_b3 != opening_before);
+    try std.testing.expect(tail.terminal_w3[0] != 0);
+    var cache: Cache = .{};
+    try std.testing.expectEqual(forward(base, opening, &cache), tail.forward(opening));
+}
+
+test "tail-head game training starts from risk dump but keeps the trunk frozen" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 8192;
+    board[3][3] = 0;
+    dump.offerRisk(board);
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    var rng = std.Random.DefaultPrng.init(41);
+    const result = try trainGameTailHeadOpts(tail, rng.random(), 0.003, null, .{
+        .restart_percent = 100,
+        .risk_restart = true,
+        .dump = &dump,
+    });
+    try std.testing.expect(result.moves > 0);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(base), std.mem.asBytes(&tail.base));
+    try std.testing.expect(tail.terminal_b3 != 0);
+    var cache: Cache = .{};
+    var opening: Board = @splat(@splat(0));
+    opening[0][0] = 1024;
+    try std.testing.expectEqual(forward(base, opening, &cache), tail.forward(opening));
+}
+
+test "tail-head weights round trip and stay separate from the single-net file" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/tail.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    tail.terminal_w3[3] = 0.5;
+    tail.terminal_b3 = -0.25;
+    try tail.saveFile(io, std.testing.allocator, path);
+    const loaded = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(loaded);
+    try loaded.loadFile(io, std.testing.allocator, path);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&tail.base), std.mem.asBytes(&loaded.base));
+    try std.testing.expectEqualSlices(f64, &tail.terminal_w3, &loaded.terminal_w3);
+    try std.testing.expectEqual(tail.terminal_b3, loaded.terminal_b3);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(tail_head_file_len + 1));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, tail_head_file_len), bytes.len);
+    try std.testing.expectEqualStrings("2048-TH\x00", bytes[0..8]);
+    try std.testing.expectError(error.WrongWeightFileSize, parse(bytes));
+}
+
+test "TailHead32 evaluation follows the same terminal selector" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    base.b3 = 0.125;
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    tail.terminal_b3 = 0.5;
+    const narrow = try std.testing.allocator.create(TailHead32);
+    defer std.testing.allocator.destroy(narrow);
+    narrow.initFrom(tail);
+
+    var opening: Board = @splat(@splat(0));
+    opening[0][0] = 2048;
+    var terminal = opening;
+    terminal[0][1] = 8192;
+    var cache: Cache = .{};
+    try std.testing.expectApproxEqAbs(valueAt(.{ .tail_head = tail }, opening, &cache), valueAt(.{ .tail_head32 = narrow }, opening, &cache), 1e-5);
+    try std.testing.expectApproxEqAbs(valueAt(.{ .tail_head = tail }, terminal, &cache), valueAt(.{ .tail_head32 = narrow }, terminal, &cache), 1e-5);
+}
+
+test "bestMove accepts TailHead values" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    var state = GameState.initEmpty();
+    state.board[0][0] = 8192;
+    try std.testing.expect(bestMoveValue(.{ .tail_head = tail }, state, .greedy) != null);
 }
 
 test "stageOfEmpties maps empty-cell counts to the 7 stages" {
