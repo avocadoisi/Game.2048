@@ -270,3 +270,12 @@ the same as the share sweep — the batch wants *more* deep starts, not more ope
 148,231.2 with reach8192 288/320 and 5,509,767 moves (-12.4%) vs 148,786.5 / 299 / 6,290,155 at 40%.
 Score is inside noise and the reach guardrail fails, so 40% stays; useful only if wall-clock becomes the
 hard constraint, where it buys ~12% of the training budget for one game of reach.
+
+## #432-435: re-tuning the recipe around the new share-50 mix
+| knob | result (320-game holdout) | verdict |
+| games 4,000 vs 3,250 | 146,125.9, reach8192 290 vs 299 | closed, budget peak stays 3,250 |
+| risk restart 30% | 145,168.2, 286 | closed, more deep starts wanted |
+| risk restart 50% | 148,231.2, 288, -12.4% moves | tie in score, loses reach -> 40% stays |
+| lr 4e-4 | 144,775.4, 291 | closed |
+The whole neighbourhood of the adopted point is now measured at decision power; only the mid-depth share
+(moved 30 -> 50) is a real gain, so further tuning must change a mechanism, not a knob.
