@@ -430,3 +430,9 @@ noise and mixing a weaker basin in does cost strength. Kept point unchanged: 150
 Ramp 70 -> 90 deep (composition held at 100 so only the split moves): 148,218.5 / 285 vs flat 150,274.1 /
 295 at 6,889,587 moves (vs 7,647,029). Every ramp variant tested loses, so the mix is not a curriculum
 question at this budget: both classes are needed in the same proportion for the whole run.
+
+## #467/#468: the start-mix schedule is closed from both directions
+None of the schedule variants beat flat: 70->90 gives 148,218.5 / 285; 70->50 gives 146,846.0 / 290
+(8.13M moves, longer games); ramp == base is bit-identical, so the mechanism is sound and the finding is
+real. Both classes have to be present in the same proportion the whole way. The `GAME2048_RESTART_RAMP`
+knob stays as an inert, tested surface (default 0).
