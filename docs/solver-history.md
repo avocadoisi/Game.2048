@@ -4037,3 +4037,52 @@ GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
   0 1 9000 0.003 1 phasepair 30 /tmp/issue402-terminal98.bin 1 - \
   ai/solver/nn_weights.bin
 ```
+
+## 2026-12-04: terminal 98% + opening 2% の reach 回復（#402）
+
+#399 は `8192+ / empties=1` へ 100% start すると wall を 83.1% 削減し score は 98.2% 保ったが、
+reach8192 を 37/40→33/40 に下げた。共有 hidden parameter の opening calibration を完全に失わない
+よう、同じ terminal pool を 98%、通常 start を 2% の game-level mixture へ下げるだけを試した。
+architecture / reward / spawn / search / lr / seed は変えない。
+
+100-game screen は 42,229 learning moves / 0.8 s で有限かつ score cliff の兆候はなかった。full
+5,000 games は次の通り。
+
+| arm | learning moves | wall | delta |
+| --- | ---: | ---: | ---: |
+| ordinary-start control | 12,799,987 | 309.4 s | — |
+| terminal98 + opening2 | **2,861,979** | **53.6 s** | moves **−77.641%** / wall **−82.677%** |
+
+candidate は 296,472 B、SHA-256 `f622e69ccfc990ce1db14a44edbcf433bcc51fed0f8605fcdcce8089ea5c365b`。
+通常開始の same-spawn paired 40 games で A=terminal98、B=shipped base とすると B−A は
+**−1,881.5 ± 7,532.7**（B better 17 / worse 22 / tie 1）。candidate と base の差は parity で、
+terminal100 に見られた paired advantage を再現するほどの大きさではない。
+
+同じ通常開始 seed 9000..9039 の 2-ply non-paired 結果は次の通り。
+
+| policy | avg score | reach4096 | reach8192 | leaves/move | ms/move | dead<2048 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| shipped base | 145,775.8 | 40/40 | 37/40 | 829.6 | 0.08 | 0/40 |
+| terminal98 | **148,402.1** | **39/40** | **36/40** | 826.5 | 0.08 | 0/40 |
+
+score ratio は **1.018016（+1.80%）**で、user の -10% floor と wall -80% target は両方通過した。
+terminal100 の reach8192=33/40 に対しては 3 game 回復したが、shipped base の 37/40 には 1 game
+届かない。`docs/measurement.md` の標準 no-reach-regression gate を外すため default には採用しない。
+また moves 削減は 77.641% で、user の 80% 指標は wall についてのみ達成である。
+
+**判定**: 2% opening を残すだけで score は base を上回り reach を terminal100 より改善できた。
+wall -80% と score -10% の user tradeoff には合うが、reach を完全回復する architecture-level
+isolation ではない。#404 phase probe はこの candidate でも opening 47.601%、middle 27.225%、terminal
+25.150% で policy が変わることを示しており、全層を共有する start-distribution tune である。
+endgame-only retraining の性質は #403 の frozen-trunk output head で別に検証する。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue402-terminal98.bin
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix 30 \
+  /tmp/issue402-terminal98.bin 1 - /tmp/issue402-terminal-e1.dmp 98
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0 2 pairw 30 /tmp/issue402-terminal98.bin 1 - \
+  ai/solver/nn_weights.bin
+```
