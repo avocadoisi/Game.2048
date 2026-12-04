@@ -10,6 +10,7 @@
 #   CONTROL_SHALLOW, CANDIDATE_SHALLOW    per-arm override
 #   CONTROL_VARIANT, CANDIDATE_VARIANT    builder per arm (default riskmix)
 #   GAMES, SHARE, EVAL_SEED, EVAL_RANGES  budget and holdout knobs (default holdout: 320 games)
+#   CONTROL_SHARE, CANDIDATE_SHARE        per-arm mid-depth share
 #                                         80 games carries ~4k of model-to-model noise (#422),
 #                                         so a decision needs 8 ranges (stderr ~1.5k)
 #   SPLIT_ENV                             extra env for both arms, e.g. GAME2048_SPLIT=mixture
@@ -26,19 +27,21 @@ eranges=${EVAL_RANGES:-8}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env
+  local dump shallow arm_env arm_share
   if [[ "$arm" == control ]]; then
+    arm_share=${CONTROL_SHARE:-$share}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
   else
+    arm_share=${CANDIDATE_SHARE:-$share}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
   fi
   [[ -f "$dump" && -f "$shallow" ]]
   cp ai/solver/nn_weights.bin "$out"
-  env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT=$share \
+  env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE=6 GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT=$arm_share \
     zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$games" 0 9000 0.0003 1 "$variant" 30 "$out" 1 par "$dump" 2 40 2>&1 | tee "/tmp/game2048-mix-$arm.log"
   local line
   line=$(grep "trained $games games," "/tmp/game2048-mix-$arm.log" | tail -1)
