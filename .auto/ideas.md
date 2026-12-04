@@ -418,3 +418,10 @@ open knobs.
 1.5e-4 -> 144,302.4 / reach8192 281; 3e-4 -> 150,274.1 / 295; 6e-4 -> 147,987.9 / 292 (all seed-paired
 2 3 4, 5,000 games, 70/30). Both sides fall, so the annealing schedule plus rate is already tuned and the
 knob is closed - the first knob in this campaign whose optimum survived the seed-paired screen unchanged.
+
+## #462-#464: batch, pool provenance and the shipped-in-soup are all closed
+batch 10 -> 146,168.1 / 289 (vs 6: 150,274.1 / 295). Fresh deep pool v8 (recorded from the kept model,
+6.0M dropped states vs 1.6M) -> 150,224.8 / 289: score ties, reach -6, so the deep class is generic.
+Averaging the shipped net into the three-seed soup -> 145,435.7: the +1k seen in the manual probe was
+noise and mixing a weaker basin in does cost strength. Kept point unchanged: 150,274.1 at 5,000 games,
+70/30 deep-to-mid, batch 6, lr 3e-4, pool v2, shallow v1.
