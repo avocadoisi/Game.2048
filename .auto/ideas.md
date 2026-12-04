@@ -286,3 +286,8 @@ Widened band (512..4096 / 6..8 empties, pool re-dumped from the shipped model): 
 9..13-empties class is the *cheap* part of the shortcut: what share 50 buys is more of those starts, and
 every step deeper pays compute without paying score. The `GAME2048_MID_TILE`/`MID_EMPTIES` knobs stay as
 a documented experiment surface with the measured defaults.
+
+## #437: arg 7 (replay_k) is a dead knob under the restart mix
+replay_k 50 vs 30 produced a bit-identical result (148,786.5, 6,290,155 moves, 1 fewer dead game aside).
+So the restart-stepped trainer ignores replay entirely — do not spend runs on it, and do not trust argv
+slots to be honoured by every variant family (same trap as train_seed in arg 5, #424).
