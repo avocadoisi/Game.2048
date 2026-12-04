@@ -377,3 +377,10 @@ Seed-paired (2 3 4), 3,250 games, plain `resume` vs the recipe: 141,767.4 / reac
 291 (and 9.4M vs 6.6M moves, 19.3 vs 14.9 s). So the deep restarts plus the mid-depth band are the real
 machinery, not decoration. Since the share curve on independent seeds is monotone decreasing
 (20 > 30 > 40 > 50 untested at 20), the next test is a lower share.
+
+## Manual probe: soup of the shipped file into the fine-tuned average
+3 seeds at share 30 -> mean 147,038.8 / reach8192 291 (identical to the harness control, which is a good
+determinism check). Mean of those three *plus* ai/solver/nn_weights.bin -> 148,085.4 / 293, reach4096
+319/320, reach16384 2/320, 0 dead. +1k is inside noise, but mixing the start file in never hurts and gives
+the most stable model measured (lowest stderr, no dead games). Worth folding into the recipe only as
+variance control, not as a strength claim.
