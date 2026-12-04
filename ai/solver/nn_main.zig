@@ -1359,6 +1359,27 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("PopArt is serial-only\n{s}", .{usage});
         return;
     }
+    // The optimizer (#417): `GAME2048_ADAM_LR=<lr>` replaces the merged-SGD step with one Adam step on
+    // the same merged gradient, so every parameter moves about `lr` per batch regardless of the
+    // gradient scale. The moments live for the whole run (a resumed run restarts them, which is fine
+    // offline). `par` merges the per-game gradients and then steps once, which is the batch Adam wants.
+    var adam_state: ?*nn.Adam = null;
+    if (init.environ_map.get("GAME2048_ADAM_LR")) |adam_lr| {
+        const lr = std.fmt.parseFloat(f64, adam_lr) catch {
+            std.debug.print("GAME2048_ADAM_LR must be a number, got `{s}`\n{s}", .{ adam_lr, usage });
+            return;
+        };
+        if (!(lr > 0 and lr <= 1)) {
+            std.debug.print("GAME2048_ADAM_LR must be in (0, 1], got {d}\n{s}", .{ lr, usage });
+            return;
+        }
+        const state = try init.gpa.create(nn.Adam);
+        state.* = .{};
+        adam_state = state;
+        opts.adam = state;
+        opts.adam_lr = lr;
+    }
+    defer if (adam_state) |state| init.gpa.destroy(state);
     opts.game_time_limit_ns = gameTimeLimitNs(.train, extended_time);
     // Refuse a shaped run mixed with a variant that retrains afterstates later or replaces the
     // TD target: those paths do not implement the shaped reward, and silently training on the raw

@@ -200,3 +200,13 @@ value function (the net is piecewise linear; the mean of two nets is not the mea
    5-23k on the same budget. The shared net exploits the cross-region value signal the split discards.
 Reproducible best today: **150,598.9** on the 80-game tape 29000 (the recorded 154,711.6 of #407 cannot be
 reproduced: its dumps are gone and a fresh shipped-weight dump only reaches 144.0k).
+
+## #415: the pool's concentration is the lever, not its diversity (closed)
+Recording the deep pool with `GAME2048_DUMP_STRIDE=32` (one afterstate in 32, so the 49,367 slots span
+all 1,000 games instead of the first ~500) scored 142,320.6 against 150,598.9 at the same budget:
+reach8192 69/80 vs 75/80. Do not chase pool diversity — the adopted pool's value comes from covering a
+narrow, consistent region of board space, and spreading the sample over the run's full play adds
+variance and pulls the start distribution away from that region. Also: a 13,000-game teacher (#414)
+gave a narrower-but-worse pool (148,113.9 on the v1 pool, still below the v2 baseline), so the pool
+bootstrap has exactly one useful round: from the current best model, first-`dump_cap` in training order.
+`GAME2048_DUMP_STRIDE` was removed with the revert; the finding is what matters.
