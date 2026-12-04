@@ -88,15 +88,10 @@ arm_run() { # arm variant
         zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
       if [[ "$passes" -eq 2 && "$pass" -eq 1 ]]; then
         cp "$target" "$target.pass1"
-        # Only the shallow class is re-recorded: `riskmix` *reads* its deep pool, so a fresh deep dump
-        # would need the `dump` variant and a different distribution. The shallow file is written from
-        # scratch, which is exactly what a refresh needs.
-        arm_dump=$dump
-        pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
-        rm -f "$pass_shallow"
         # Only the shallow class is re-recorded, and only the `dump` family saves the buffers: the save
-        # block lives inside `if (is_dump)`, so a `riskmix` run writes neither file. The deep file this
-        # pass writes is scratch (pass 2 keeps the shipped deep pool); the shallow file is the refresh.
+        # block lives inside `if (is_dump)`, so a `riskmix` run writes neither file, and the family is
+        # serial (`par` is rejected). The deep file this pass writes is scratch; pass 2 keeps the
+        # shipped deep pool. The shallow file is written from scratch, which is what a refresh needs.
         arm_dump=$dump
         pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
         rm -f "$pass_shallow" "/tmp/game2048-twopass-$arm-deep.dmp"
