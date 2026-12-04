@@ -242,6 +242,7 @@ const Variant = enum {
     mstd,
     dump,
     riskdump,
+    riskdump2,
     ft2,
     restart,
     mix10,
@@ -346,6 +347,9 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .tp2, .build = &buildTp2, .load_weights = true },
     .{ .variant = .d2, .build = &buildD2 },
     .{ .variant = .d3, .build = &buildD3 },
+    // `riskdump2` records the same balanced deep pool as `riskdump`, but from 2-ply self-play, the
+    // distribution the 2-ply evaluation actually visits (#419).
+    .{ .variant = .riskdump2, .build = &buildRiskDump2, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .dumpp2, .build = &buildDumpP2, .load_weights = true, .dump = true, .max_args = .dump },
     .{ .variant = .tch, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .tchadd, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch },
@@ -559,6 +563,11 @@ fn buildDump(ctx: *const BuildCtx) anyerror!nn.Options {
 
 fn buildRiskDump(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .dump_record = true, .risk_dump_record = true, .dump = ctx.dump, .selfplay = .greedy1 };
+}
+
+/// `riskdump2`: `riskdump`'s balanced deep pool recorded under 2-ply self-play (#419).
+fn buildRiskDump2(ctx: *const BuildCtx) anyerror!nn.Options {
+    return .{ .dump_record = true, .risk_dump_record = true, .dump = ctx.dump, .selfplay = .deep2 };
 }
 
 /// `dumpp2`: the same buffer from 2-ply self-play boards, the distribution the 2-ply eval
@@ -1253,7 +1262,7 @@ pub fn main(init: std.process.Init) !void {
     const is_oi16 = spec.variant == .oi16;
     // `dump` and `dumpp2` record the same buffer and are refused under `par` alike; their
     // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
-    const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump;
+    const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump or spec.variant == .riskdump2;
     const is_ft2 = spec.variant == .ft2;
     const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix;
     // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
@@ -2407,14 +2416,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",     "backward",  "replay",    "tnet",      "priority", "midgame", "midmix",    "sym",
-        "symlam",   "symbatch",  "rsym",      "rtgt",      "td1t",     "explore", "explore20", "open8",
-        "nstep",    "death",     "t2",        "p2",        "tp2",      "d2",      "d3",        "dumpp2",
-        "tch",      "tchadd",    "dist",      "dson",      "oi",       "oi16",    "resume",    "mstd",
-        "dump",     "riskdump",  "ft2",       "restart",   "mix10",    "mix25",   "riskmix25", "riskmix",
-        "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",   "pairesn",   "pairleaf",
-        "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",    "popart",    "popartresume",
-        "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
+        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
+        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
+        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
+        "dump",         "riskdump", "riskdump2", "ft2",       "restart",   "mix10",    "mix25",     "riskmix25",
+        "riskmix",      "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",     "pairesn",
+        "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",      "popart",
+        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2429,11 +2438,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2510,6 +2519,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "mstd", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "dump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskdump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
+        .{ .name = "riskdump2", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "ft2", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "restart", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "mix10", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
@@ -2697,6 +2707,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "mstd", .opts = .{} },
         .{ .name = "dump", .opts = .{ .dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "riskdump", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
+        .{ .name = "riskdump2", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .deep2 } },
         .{ .name = "ft2", .opts = .{ .deep_mix = true, .dump = &fixture.dump, .deep_every = 1 } },
         .{ .name = "restart", .opts = .{ .restart = true, .dump = &fixture.dump } },
         .{ .name = "mix10", .opts = .{ .restart_percent = 10, .dump = &fixture.dump } },
