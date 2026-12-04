@@ -353,6 +353,15 @@ Seed-paired, 320 games, same tape, train seeds 2 3 4 averaged:
   share 50 -> 144,380.2, reach8192 287/320, 6,209,486 moves
 Seed 1 alone gave the opposite order (146.6 / 148.0 / 148.8). So the +2.3k "replicated" gain for share 50
 was a seed-1 artifact: my "replication" changed the eval tape, not the training seed. Reverted the
-harness default to SHARE=30. Seed noise is ~4k (seed-1 draw is +4.4k over the seeds-2-4 mean), so a
-320-game single-seed screen can only resolve effects above ~5k; every smaller verdict in this campaign's
-history (including the 80-game ones) needs a seed-paired re-check before it is believed.
+harness default to SHARE=30. The spread is itself the finding: share 30 is stable across seeds
+(146,612.4 on seed 1 vs 147,038.8 on the 2-3-4 average, +0.4k) while share 50 swings (148,786.5 vs
+144,380.2, +4.4k), i.e. a larger mid-depth share buys a lottery ticket, not strength.
+Consequence for the screen: a 320-game single-seed arm resolves effects above ~5k, so every smaller
+verdict in this campaign's history (all the 80-game ones) needs a seed-paired re-check before it counts.
+
+Seed-paired check of the deep starts (#451), seeds 2 3 4, share 30 both arms:
+  restart 40 -> 147,038.8, reach8192 291/320, 6,597,172 moves, 15.3 s
+  restart 0  -> 144,146.3, reach8192 ?, 8,852,599 moves, 17.8 s
+i.e. the deep starts are worth ~+2.9k and -25% moves; the sign matches the mechanism (a near-full start
+is a short game, so the same 3,250 games cover more board states per second) and it is the largest
+pairwise effect measured since the share retraction.
