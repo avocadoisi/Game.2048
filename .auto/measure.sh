@@ -41,6 +41,7 @@ arm_run() { # arm variant
     arm_lr=${CONTROL_LR:-0.0003}
     arm_build=${CONTROL_BUILD:-}
     arm_start=${CONTROL_START:-ai/solver/nn_weights.bin}
+    arm_soup_start=${CONTROL_SOUP_START:-0}
     arm_pipeline=${CONTROL_PIPELINE:-single}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
@@ -54,6 +55,7 @@ arm_run() { # arm variant
     arm_lr=${CANDIDATE_LR:-0.0003}
     arm_build=${CANDIDATE_BUILD:-}
     arm_start=${CANDIDATE_START:-ai/solver/nn_weights.bin}
+    arm_soup_start=${CANDIDATE_SOUP_START:-0}
     arm_pipeline=${CANDIDATE_PIPELINE:-single}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
@@ -103,7 +105,10 @@ arm_run() { # arm variant
     done
     seed_files+=("$target")
   done
+  # `SOUP_START=1` averages the run's start file into the seed average (#464): the shipped net is a
+  # different basin from any single fine-tune, and mixing it in costs one more file in the average.
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
+  if [[ "${arm_soup_start:-0}" == 1 ]]; then python3 /tmp/nn_avg.py "$out" "$arm_start" "$out"; fi
   local line
   line=$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | tail -1)
   printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')"
