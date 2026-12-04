@@ -224,3 +224,13 @@ Same recipe and pool at 6,500 games scored 143,287.3 vs 150,598.9 at 3,250 (reac
 is a property of the *good* pool: from v2 the online phase is finished at 3,250 games and the extra
 games move the net away from it. Do not raise the budget on it; the lr schedule (linear to 0.1x over
 the run) is what makes the extra region destructive.
+
+## #422: an 80-game holdout cannot resolve this recipe (methodology, adopted)
+The score-vs-games curve of one run on one tape: shipped 136,562.3, 750 games 135,097.1, 1,500 143,286.5,
+2,250 145,969.8, 3,000 141,033.3, 3,250 150,598.9 (80 games, tape 29000). Neighbouring checkpoints of the
+same trajectory differ by ~5k, so every 3-9k A/B verdict recorded on 80 games was inside the noise band.
+Re-measured at 320 games (seeds 29000..29319, stderr ~1.9k) the mid-depth 30-vs-40 verdict FLIPPED:
+30% 146,612.4 vs 40% 148,615.2 (80 games had said 150,598.9 vs 144,266.9). The screen now defaults to
+`EVAL_RANGES=8` (320 games, ~205 s per arm) and per-arm knobs (`CONTROL_SHARE` etc.).
+Also: the tape prefix matters — the first 80 games read ~4k higher than the full 320, so absolute scores
+from different holdout widths are not comparable.
