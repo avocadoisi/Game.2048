@@ -39,6 +39,7 @@ arm_run() { # arm variant
     arm_restart=${CONTROL_RESTART:-40}
     arm_replay=${CONTROL_REPLAY:-30}
     arm_lr=${CONTROL_LR:-0.0003}
+    arm_build=${CONTROL_BUILD:-}
     arm_env=${CONTROL_ENV:-}
     dump=${CONTROL_DUMP:-$d}
     shallow=${CONTROL_SHALLOW:-$s}
@@ -49,6 +50,7 @@ arm_run() { # arm variant
     arm_restart=${CANDIDATE_RESTART:-40}
     arm_replay=${CANDIDATE_REPLAY:-30}
     arm_lr=${CANDIDATE_LR:-0.0003}
+    arm_build=${CANDIDATE_BUILD:-}
     arm_env=${CANDIDATE_ENV:-}
     dump=${CANDIDATE_DUMP:-$d}
     shallow=${CANDIDATE_SHALLOW:-$s}
@@ -66,7 +68,7 @@ arm_run() { # arm variant
     cp ai/solver/nn_weights.bin "$target"
     # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
     env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
-      zig build nn -Doptimize=ReleaseFast -Dnn-simd -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
+      zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
     seed_files+=("$target")
   done
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
@@ -75,7 +77,8 @@ arm_run() { # arm variant
   printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')"
   printf 'METRIC training_moves_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/')"
   # holdout score of the produced model, on the same spawn tape for both arms
-  zig build nn -Doptimize=ReleaseFast -- 0 40 "$eseed" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm.log"
+  # shellcheck disable=SC2086 # a build flag may be empty or a single -Dword
+  zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$eseed" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm.log"
   local score reach
   score=$(grep -o 'avg score=[0-9.]*' "/tmp/game2048-mix-eval-$arm.log" | tail -1 | cut -d= -f2)
   reach=$(grep -o 'reach4096=[0-9]*/[0-9]* reach8192=[0-9]*/[0-9]*' "/tmp/game2048-mix-eval-$arm.log" | tail -1)
