@@ -261,3 +261,7 @@ Control for future screens is now share 50; probe 60/70 before assuming 50 is th
 60%: 147,153.0 with reach8192 282/320, against 50%'s 148,786.5 / 299 at the same 3,250 games and 4% fewer
 moves still. The onset of the deep tail is what the recipe needs, but only half of it; do not push further
 without a new reason (the peak is inside 45-55%, and the reach drop at 60 is decisive, not a noise flip).
+
+## #433: at share 50 the risk restart share must not be lowered
+Risk 30% (openings back to 20% of games): 145,168.2, reach8192 286/320 vs 299 for risk 40%. The trend is
+the same as the share sweep — the batch wants *more* deep starts, not more openings — so probe 50%, not 30%.
