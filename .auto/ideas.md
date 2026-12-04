@@ -334,3 +334,8 @@ long from-scratch programme with its own lr schedule and curriculum, i.e. a diff
 3,250 more from it: 146,438.7 / reach8192 290 vs control 148,786.5 / 299. Two passes beat naive 6,500
 games (143.3k) but still lose to one pass, so the value in pool v2 is spent after 3,250 games and a
 refreshed shallow pool shifts starts deeper (longer games, fewer 8192). Do not chase a third pass.
+
+## #446: the lr tail floor is a narrow optimum, which is a warning
+lr_end 0.1 -> 148,786.5 / 299; 0.3 -> 141,876.4 / 272; 0 -> 142,618.5 / 272. Neighbours on both sides
+fall 5-7k, far outside a 1.5-2.1k stderr, so the headline number may be a lucky training realization
+rather than the recipe's mean. Before any further knob work, measure the spread over training seeds.
