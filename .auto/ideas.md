@@ -256,3 +256,8 @@ vs 50% **148,786.5** (reach8192 **299/320**, 6,290,155 moves, -4.2% moves). Repl
 (seeds 29320..29639): 146,308.3 / 281 vs **148,569.6** / 295, i.e. +2.26k and +14 games of reach8192.
 The 30-vs-40 comparison had been a tie (146,612 vs 148,615) because 40% is on the way to 50%, not a peak.
 Control for future screens is now share 50; probe 60/70 before assuming 50 is the peak.
+
+## #431: share 60% turns over — 50% is the peak
+60%: 147,153.0 with reach8192 282/320, against 50%'s 148,786.5 / 299 at the same 3,250 games and 4% fewer
+moves still. The onset of the deep tail is what the recipe needs, but only half of it; do not push further
+without a new reason (the peak is inside 45-55%, and the reach drop at 60 is decisive, not a noise flip).
