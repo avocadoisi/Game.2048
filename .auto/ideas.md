@@ -305,3 +305,12 @@ The reward here is a merge delta, i.e. dense, so a longer return does not fix cr
 makes each update bootstrap from a state 4 moves ahead, and the policy it learns dies sooner even though it
 trains 27% faster. TD(0) is the right estimator for this reward; `GAME2048_NSTEP` stays as an inert,
 tested knob (default 0, n=1 contract bit-identical).
+
+## #439: the warm start pins the architecture — activation swaps included
+-Dleaky=0.05 on the same warm start: 115,041.6, reach8192 211/320 (-22.7%). The file loads (shapes match) but
+the *function* does not: negative preactivations stop being zero, so every layer's output — and the learned
+V scale — shifts under the weights the recipe is fine-tuning. Same argument applies to `-Dh1/-Dh2` and
+`-Dfeat`: weight-incompatible, so they can only be measured from scratch, and a from-scratch 13,000-game
+run costs ~4x the clock for a model that historically peaks near 130k, i.e. it cannot beat the warm-started
+148.8k under score-per-training-second.
+=> Capacity is not reachable under this objective. If capacity ever matters, change the objective first.
