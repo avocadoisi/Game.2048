@@ -265,3 +265,8 @@ without a new reason (the peak is inside 45-55%, and the reach drop at 60 is dec
 ## #433: at share 50 the risk restart share must not be lowered
 Risk 30% (openings back to 20% of games): 145,168.2, reach8192 286/320 vs 299 for risk 40%. The trend is
 the same as the share sweep — the batch wants *more* deep starts, not more openings — so probe 50%, not 30%.
+
+## #434: risk restart 50% is a compute-cheaper tie, not a strength gain
+148,231.2 with reach8192 288/320 and 5,509,767 moves (-12.4%) vs 148,786.5 / 299 / 6,290,155 at 40%.
+Score is inside noise and the reach guardrail fails, so 40% stays; useful only if wall-clock becomes the
+hard constraint, where it buys ~12% of the training budget for one game of reach.
