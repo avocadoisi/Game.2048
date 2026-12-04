@@ -442,3 +442,8 @@ Expected-spawn target (average over every spawn outcome) with the mix recipe: 14
 training time (89 s vs 18 s), so the target loses 7.5k. The drawn spawn acts as useful target noise for a
 1-ply greedy policy: removing it makes the bootstrap smoother than the search the net feeds. Do not revisit
 target-noise removal (n-step #438 failed the same way for the same reason).
+
+## #471: tail weighting is closed too
+2x step on near-full boards: 147,623.2 / 283 vs 150,274.1 / 295. With 70% deep starts the budget is
+already spent late, so re-weighting only starves the mid boards the mix deliberately includes. The
+`GAME2048_TAIL_ALPHA` knob stays (default 0, bit-identical when unset).
