@@ -4252,3 +4252,9 @@ zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- 0 20 9000 0 2 pairw 30 /tmp
 
 抽出 script は `scripts/filter_nn_dump.py`、binary size / magic / class filter は
 `scripts/filter_nn_dump_test.py` で固定する。
+
+生成 model は `ai/solver/models/nn_terminal8192_e1_g5000_s1.bin` として `#399` から分離保存した
+（296,472 B、SHA-256 `6a3271df87407703a900a8e6add67200ff03dda2d6d0c878a48529007e337c55`）。
+metadata は同名 `.json`。これは experimental artifact で、同梱既定の `nn_weights.bin` には
+上書きしない。`scripts/deploy-pages.sh` は両ファイルを `models/` に配布するので、browser の既定
+solver と実験 net を名前で区別して download できる。

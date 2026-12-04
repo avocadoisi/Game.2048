@@ -1,3 +1,5 @@
+# ruff: noqa: INP001
+
 """Filter a 2048-DMP checkpoint pool without changing its binary format."""
 
 import argparse
