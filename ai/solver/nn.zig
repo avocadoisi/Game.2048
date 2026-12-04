@@ -3168,7 +3168,24 @@ fn popartIsPlainTd1(opts: Options) bool {
 /// variant that changes the update, the target or the policy would be silently ignored. `move_cap` and
 /// the game time limit bound one game instead of changing an update, so they are carried over.
 fn expectedSpawnIsPlainTd1(opts: Options) bool {
-    return std.meta.eql(opts, Options{ .expected_spawn = opts.expected_spawn, .expected_spawn_cells = opts.expected_spawn_cells, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns });
+    // The expected-spawn target replaces the sampled bootstrap, so every field that changes the
+    // update, the target or the policy must stay at its default. The start-mix fields
+    // (`restart_percent`, `shallow_percent`, the dumps) only choose which board a game begins on and
+    // run through the same per-move update, so they compose (#470); `move_cap` and the game time
+    // limit bound one game rather than an update.
+    return
+    // update shape
+    opts.target == .td1 and !opts.death and !opts.backward and opts.nstep <= 1 and
+        opts.replay_k == 0 and opts.priority == null and opts.distill == null and !opts.distill_only and
+        opts.teacher == null and opts.lambda <= 0 and !opts.rsym and !opts.rtgt and
+        !opts.transpose_updates and opts.popart == null and opts.shape_c == 0 and opts.target_net == null and
+        // policy and recording
+        opts.selfplay == .greedy1 and !opts.deep_mix and !opts.dump_record and !opts.risk_dump_record and
+        opts.explore == 0 and opts.warm_open == 0 and opts.sample == null and !opts.symmetry and
+        !opts.sym_batch and !opts.midgame and !opts.midmix and opts.tail_alpha == 0 and
+        opts.clamp == 0 and opts.grad_clip == 0 and opts.step_clip == 0 and opts.adam == null and
+        opts.risk_weight == 0 and opts.corner_weight == 0 and opts.rerank == null and
+        opts.omit_leaf_reward == false and opts.sym_leaf == false and opts.sweep_lambda == 0;
 }
 
 pub fn validateOptions(opts: Options) OptionsError!void {
@@ -10136,6 +10153,11 @@ test "expected spawn is opt-in and refuses variants it would silently ignore (#3
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .sample = 2 }));
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .backward = true }));
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .replay_k = 30 }));
+    // The start mix only picks a start board, so it composes with the expected-spawn target (#470);
+    // a policy or update change still does not.
+    var mix_buffer: Dump = .{};
+    try validateOptions(.{ .expected_spawn = true, .restart_percent = 70, .shallow_percent = 30, .dump = &mix_buffer, .shallow_dump = &mix_buffer });
+    try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .restart_percent = 70, .selfplay = .deep2 }));
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .priority = &pr }));
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .target_net = &target_net }));
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .nstep = 4 }));

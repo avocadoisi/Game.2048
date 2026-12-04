@@ -1264,6 +1264,13 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
     }
+    // Expected-spawn target on the start-mix recipe (#470). The drawn spawn is the largest source of
+    // variance in a TD target, and the mix trainer uses the same per-move update, so the average over
+    // every spawn outcome is allowed there too.
+    var expected_spawn = false;
+    if (init.environ_map.get("GAME2048_EXPSPAWN")) |on| {
+        expected_spawn = !std.mem.eql(u8, on, "0");
+    }
     // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
     // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
     if (init.environ_map.get("GAME2048_MID_TILE")) |tile| {
@@ -1586,6 +1593,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // `restart_ramp` moves the deep share from the argv value to the ramp target over the run, keeping
     // `restart_percent + shallow_percent` fixed so the opening share does not move (#466).
+    if (expected_spawn) opts.expected_spawn = true;
     const rampBase: u8 = opts.restart_percent;
     const rampTotal: u8 = @as(u8, @intCast(@as(u16, opts.restart_percent) + opts.shallow_percent));
     if (restart_ramp > 0 and restart_ramp > rampTotal) {
