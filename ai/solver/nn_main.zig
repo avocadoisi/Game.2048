@@ -1271,6 +1271,20 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("GAME2048_EXPSPAWN")) |on| {
         expected_spawn = !std.mem.eql(u8, on, "0");
     }
+    // Late-game step weight on the start-mix recipe (#471). `tailw` has always been its own variant,
+    // i.e. plain path only; the weight itself is generic, so it can be read from the env and added to
+    // whatever variant is running. 0 keeps every run bit-identical.
+    var tail_alpha: f64 = 0;
+    if (init.environ_map.get("GAME2048_TAIL_ALPHA")) |alpha| {
+        tail_alpha = std.fmt.parseFloat(f64, alpha) catch {
+            std.debug.print("GAME2048_TAIL_ALPHA must be a number in [0,16], got `{s}`\n", .{alpha});
+            return;
+        };
+        if (!(tail_alpha >= 0 and tail_alpha <= 16)) {
+            std.debug.print("GAME2048_TAIL_ALPHA must be in [0,16], got {d}\n", .{tail_alpha});
+            return;
+        }
+    }
     // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
     // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
     if (init.environ_map.get("GAME2048_MID_TILE")) |tile| {
@@ -1594,6 +1608,7 @@ pub fn main(init: std.process.Init) !void {
     // `restart_ramp` moves the deep share from the argv value to the ramp target over the run, keeping
     // `restart_percent + shallow_percent` fixed so the opening share does not move (#466).
     if (expected_spawn) opts.expected_spawn = true;
+    if (tail_alpha > 0) opts.tail_alpha = tail_alpha;
     const rampBase: u8 = opts.restart_percent;
     const rampTotal: u8 = @as(u8, @intCast(@as(u16, opts.restart_percent) + opts.shallow_percent));
     if (restart_ramp > 0 and restart_ramp > rampTotal) {
