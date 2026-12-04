@@ -4189,3 +4189,65 @@ start 分布が変わったので、過去に score で落ちた batch 8 を ste
 終わらない（control は 160 games を 96 s）。merge scale を 1、√8、2.3 のいずれにしても
 batch 8 は「1 つ目の holdout は通るが深いところで壊れる」same mechanism を再現したので、
 batch 8 は scale を変えても採用しない。batch 6 / scale 2 が上限。
+
+## 2026-12-05: 深い start を厚くすると同じ予算で強くなる（#455–#456）— 併せて seed 交絡の撤回（#446–#450）
+
+### まず撤回: 「mid-depth share 30 → 50 で +2.3k」は seed 1 の引きだった
+
+share を 30 / 40 / 50 に振った 320-game holdout は seed 1 では単調増加だった（146,612.4 /
+148,003.5 / 148,786.5、reach8192 286 / 294 / 299）が、train seed 2 3 4 の平均に変えると順序が
+反転した。
+
+| share | seed 1（旧） | seed 2 3 4 平均（新） | 平均のばらつき |
+| --- | --- | --- | --- |
+| 30 | 146,612.4 / 286 | **147,038.8 / 291** | ±0.4k（安定） |
+| 40 | 148,003.5 / 294 | 144,775.2 / 284 | — |
+| 50 | 148,786.5 / 299 | 144,380.2 / 287 | ±4.4k（当たり外れ） |
+
+share 50 は「平均は下がり、分散だけ増える」ので撤回し、既定を 30 に戻した。教訓は 2 つ:
+**80-game holdout の ±5k では 3–9k の差は判定できない**こと、そして
+**eval tape を替えるだけの追試は train seed 交絡を消さない**こと（前回「再現した」と書いたのは
+tape を替えただけで、seed は 1 のままだった）。以降の A/B は train seed 2 3 4 の平均で行う。
+
+### 本題: deep start を 70% にすると同じ 3,250 games で +2k、5,000 games で +3.2k
+
+| arm | 構成 | score（320 games, seed 2 3 4 平均） | reach8192 | 学習 moves | 学習 s |
+| --- | --- | --- | --- | --- | --- |
+| 旧採用 | riskmix 40 + mid 30, 3,250 games | 147,038.8 | 291 | 6,597,172 | 14.9 |
+| deep 70 | riskmix 70 + mid 30, 3,250 games | 149,291.6 | 286 | 4,830,091 | 12.0 |
+| **新採用** | riskmix 70 + mid 30, **5,000 games** | **150,274.1** | **295** | 7,647,029 | 18.9 |
+| 予算超過 | 同上 7,000 games | 147,125.1 | 278 | — | — |
+
+深い開始は 1 game が短い（70% の開始が既に深い）ので、同じゲーム数で moves が 25% 減り、
+その分だけ別の盤面を見られる。旧 3,250 games の「山」は 40% mix の壁時計に対する最適点で
+あって、データ量の最適点ではなかった。5,000 games は 3 ノード（3,250 / 5,000 / 7,000）で挟んでも
+鋭い山なので、ここが新しい予算の山。unseen holdout（seeds 29320..29639）でも
+**150,319.2 ± 1,390.5 / 289** と再現した。
+
+同時に閉じた軸（すべて seed 2 3 4 平均、320-game holdout）:
+
+| 軸 | 結果 | 機構 |
+| --- | --- | --- |
+| mid share 20 vs 30（deep 70 固定） | 147,951.4 vs 147,038.8 | 20–30 は飽和、差はノイズ |
+| deep 90 + mid 10 | 150,251.1 / 290 | score は同点、reach8192 が −5 で 30% の中間帯は必要 |
+| 平坦 mix 無し（plain resume） | 141,767.4 | deep start + mid 帯で **+5.3k**（この recipe の本体） |
+| lr 1.5e-4 / 3e-4 / 6e-4 | 144,302.4 / **150,274.1** / 147,987.9 | 両側が落ちる綺麗な局所最適 |
+| lr floor 0.2（`GAME2048_LR_END`） | 149,719.9 / 299 | score は tie、reach は +4。metric は score なので不採用 |
+| batch 10 | 146,168.1 | batch 6 が上限 |
+| 新しい deep pool（現行 model で再録、6.0M 捨て） | 150,224.8 / 289 | pool の出所は無関係、deep 盤面は汎用 |
+| 3-seed soup に同梱 net を混ぜる | 145,435.7 | 弱い basin を混ぜると落ちる（旧 recipe の +1k はノイズ） |
+| start mix のスケジュール（70→90、70→50） | 148,218.5 / 146,846.0 | 割合は最後まで一定が良い（`GAME2048_RESTART_RAMP`、既定 0） |
+| expected-spawn target（spawn 全平均） | 142,833.7 / 284、5 倍の時間 | 引いた spawn は**役に立つノイズ**。n-step と同じ理由で除去は逆効果 |
+| 2-pass expert iteration（pool 再録 → 再学習） | 146,438.7 / 290 | pool v2 の価値は 3,250 games で使い切る |
+
+`GAME2048_RESTART_RAMP`（deep share を走行中に動かす、`restart+shallow` は一定）と
+`GAME2048_EXPSPAWN`（mix 経路でも expected-spawn を使う）は実装・テスト済みで既定は無効。
+ramp は base と同じ値を渡すと重みが bit 一致するので、mechanism の検証は取れている。
+
+### 現行の採用 recipe
+
+`ai/solver/nn_weights.bin`（同梱 net）から、`riskmix` 70% + mid 30% を 5,000 games、
+batch 6、lr 3e-4 → 10% まで線形減衰、deep pool `/tmp/game2048-risk-v2.dmp`、
+mid pool `/tmp/game2048-shallow-both-v1.dmp`、seed 2 3 4 の平均。**320-game holdout で
+150,274.1 / reach8192 295**（同じ tape で同梱 net は 137,078.3 / 273）。
+3,250 games 版（149.3k / 12 s）は壁時計が厳しいときの代替。

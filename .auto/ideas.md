@@ -436,3 +436,9 @@ None of the schedule variants beat flat: 70->90 gives 148,218.5 / 285; 70->50 gi
 (8.13M moves, longer games); ramp == base is bit-identical, so the mechanism is sound and the finding is
 real. Both classes have to be present in the same proportion the whole way. The `GAME2048_RESTART_RAMP`
 knob stays as an inert, tested surface (default 0).
+
+## #470: the sampled spawn is load-bearing
+Expected-spawn target (average over every spawn outcome) with the mix recipe: 142,833.7 / 284 at 5x the
+training time (89 s vs 18 s), so the target loses 7.5k. The drawn spawn acts as useful target noise for a
+1-ply greedy policy: removing it makes the bootstrap smoother than the search the net feeds. Do not revisit
+target-noise removal (n-step #438 failed the same way for the same reason).
