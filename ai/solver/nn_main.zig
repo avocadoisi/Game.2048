@@ -1372,6 +1372,21 @@ pub fn main(init: std.process.Init) !void {
     // the same merged gradient, so every parameter moves about `lr` per batch regardless of the
     // gradient scale. The moments live for the whole run (a resumed run restarts them, which is fine
     // offline). `par` merges the per-game gradients and then steps once, which is the batch Adam wants.
+    // Checkpoint interval in games (#422): the default 5,000 is above every budget this repo trains at,
+    // so a short run can only be inspected after its last game. A smaller interval writes
+    // `<weights>.<games>` snapshots, which is how the score-vs-games curve is measured.
+    var ckpt_every: usize = 5000;
+    if (init.environ_map.get("GAME2048_CKPT_EVERY")) |every| {
+        const n = std.fmt.parseInt(usize, every, 10) catch {
+            std.debug.print("GAME2048_CKPT_EVERY must be a positive integer, got `{s}`\n{s}", .{ every, usage });
+            return;
+        };
+        if (n == 0 or n > 100_000) {
+            std.debug.print("GAME2048_CKPT_EVERY must be in 1..100000, got {d}\n{s}", .{ n, usage });
+            return;
+        }
+        ckpt_every = n;
+    }
     var adam_state: ?*nn.Adam = null;
     if (init.environ_map.get("GAME2048_ADAM_LR")) |adam_lr| {
         const lr = std.fmt.parseFloat(f64, adam_lr) catch {
@@ -1545,9 +1560,15 @@ pub fn main(init: std.process.Init) !void {
                 // Refresh only after the merged batch is complete: every game in it saw the
                 // same target, and no thread observed a half-written copy.
                 if (is_tnet) target_sync.afterBatch(&net);
-                if ((g + games) % 5000 == 0) {
+                if ((g + games) % ckpt_every == 0) {
                     std.debug.print("train {d}/{d} last game score {d}\n", .{ g + games, train_games, last_score });
-                    try nn.save(&net, init.io, weights_path); // checkpoint
+                    if (ckpt_every == 5000) {
+                        try nn.save(&net, init.io, weights_path); // checkpoint
+                    } else {
+                        const snap = try std.fmt.allocPrint(init.gpa, "{s}.{d}", .{ weights_path, g + games });
+                        defer init.gpa.free(snap);
+                        try nn.save(&net, init.io, snap);
+                    }
                 }
             }
         } else {

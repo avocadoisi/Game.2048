@@ -9,7 +9,9 @@
 #   CONTROL_DUMP, CANDIDATE_DUMP          per-arm override (a pool-bootstrap then reads here)
 #   CONTROL_SHALLOW, CANDIDATE_SHALLOW    per-arm override
 #   CONTROL_VARIANT, CANDIDATE_VARIANT    builder per arm (default riskmix)
-#   GAMES, SHARE, EVAL_SEED, EVAL_RANGES  budget and holdout knobs
+#   GAMES, SHARE, EVAL_SEED, EVAL_RANGES  budget and holdout knobs (default holdout: 320 games)
+#                                         80 games carries ~4k of model-to-model noise (#422),
+#                                         so a decision needs 8 ranges (stderr ~1.5k)
 #   SPLIT_ENV                             extra env for both arms, e.g. GAME2048_SPLIT=mixture
 #   CONTROL_ENV, CANDIDATE_ENV            extra env for one arm, e.g. GAME2048_ADAM_LR=3e-4
 #   ARM                                   all | control | candidate
@@ -20,7 +22,7 @@ s=${SHALLOW_DUMP:-/tmp/game2048-shallow-both-v1.dmp}
 share=${SHARE:-30}
 games=${GAMES:-3250}
 eseed=${EVAL_SEED:-29000}
-eranges=${EVAL_RANGES:-2}
+eranges=${EVAL_RANGES:-8}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
