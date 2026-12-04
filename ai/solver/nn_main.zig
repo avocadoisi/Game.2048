@@ -1385,6 +1385,19 @@ pub fn main(init: std.process.Init) !void {
     // the merge multiplier applies to every variant that reached a batched path; the builders never
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
+    // `GAME2048_NSTEP` (#438): on the start-mix families the window lives in the mix trainer, so the
+    // knob also works there; `validateOptions` rejects the shapes that path cannot feed.
+    if (init.environ_map.get("GAME2048_NSTEP")) |n| {
+        const steps = std.fmt.parseInt(usize, n, 10) catch {
+            std.debug.print("GAME2048_NSTEP must be an integer, got `{s}`\n", .{n});
+            return;
+        };
+        if (steps < 1 or steps > nn.nstep_cap) {
+            std.debug.print("GAME2048_NSTEP must be in 1..{d}, got {d}\n", .{ nn.nstep_cap, steps });
+            return;
+        }
+        opts.nstep = steps;
+    }
     // `GAME2048_SHALLOW_DUMP` is the mid-depth pool (`nn.Dump` is ~1 MB, too much for the stack): a
     // `riskdump` run with `GAME2048_SHALLOW_RECORD=1` fills it, training reads it back with
     // `GAME2048_SHALLOW_PERCENT`. Both pools live in one file because the classes are disjoint.

@@ -3156,7 +3156,7 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump, NStepNeedsPlainTd1 };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
 /// bound on one game, not an update, so it is carried over.
@@ -3178,6 +3178,13 @@ pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
     if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
+    // The start-mix trainer adds its own window (#438); it only implements the plain TD(1) shape, and a
+    // priority buffer / distillation would silently stop being fed, so reject those combinations.
+    if (opts.nstep > 1 and usesMixStart(opts) and
+        (opts.replay_k != 0 or opts.priority != null or opts.distill != null or opts.distill_only or
+            opts.teacher != null or opts.lambda > 0 or opts.rsym or opts.rtgt or opts.transpose_updates or
+            opts.expected_spawn or opts.target != .td1 or opts.death or opts.backward))
+        return error.NStepNeedsPlainTd1;
     if (opts.shape_c == 0) return;
     if (opts.nstep > 0 or opts.backward or opts.replay_k != 0 or opts.priority != null or
         opts.target_net != null or opts.death or opts.teacher != null or
@@ -3749,7 +3756,7 @@ const Step = struct { after: Board, reward: f64 };
 
 /// Cap on the n-step lookahead the window allocates; the CLI variant uses 4.
 /// shortcut: longer returns than `nstep_cap` are treated as `nstep_cap`, raise the cap (8 * 72 bytes per game) if tried.
-const nstep_cap = 8;
+pub const nstep_cap = 8;
 
 /// Pending steps of an n-step return, oldest first. A step's target is known once the values of the n-1
 /// steps after it are: their rewards plus V of the next afterstate (0 at game over).
@@ -3820,7 +3827,7 @@ pub fn trainGameOpts(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Op
 }
 
 fn trainGameOptsUnchecked(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Options) GameResult {
-    if (opts.nstep > 0) return trainGameNStep(net, rng, lr, opts.nstep, opts.move_cap, opts.game_time_limit_ns);
+    if (opts.nstep > 0 and !usesMixStart(opts)) return trainGameNStep(net, rng, lr, opts.nstep, opts.move_cap, opts.game_time_limit_ns);
     if (opts.priority != null and !opts.death) return trainGamePerMove(net, rng, lr, diag, opts);
     if (!opts.backward and opts.replay_k == 0 and !opts.death) return trainGamePerMove(net, rng, lr, diag, opts);
     const start = gameStartTime(opts.game_time_limit_ns);
@@ -4102,6 +4109,13 @@ fn tdTerminalUpdate(net: *Net, cache: *Cache, p: Pick, spawned: GameState, lr: f
     return target;
 }
 
+/// The start-mix families (`restart`/`restart_percent`/`shallow_percent`) own their own trainer, so an
+/// `nstep` must be applied *there* (see `trainGamePerMove`) instead of on the plain `trainGameNStep`
+/// path, which always starts from an empty board (#438).
+fn usesMixStart(opts: Options) bool {
+    return opts.restart or opts.restart_percent > 0 or opts.shallow_percent > 0;
+}
+
 fn shouldRestart(percent: u8, draw: u8) bool {
     return percent != 0 and (percent >= 100 or draw < percent);
 }
@@ -4142,6 +4156,11 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
     var moves: u32 = 0;
     var trace: Net = undefined;
     if (opts.lambda > 0) trace = std.mem.zeroes(Net);
+    // n-step returns over the start-mix trainer (#438). `n = 0/1` never touches the window, so every
+    // older seed stays bit-identical; `n > 1` trains a step once `n` of its successors' rewards are in.
+    const nstep = opts.nstep;
+    var window: [nstep_cap]Step = undefined;
+    var window_len: usize = 0;
     while (true) {
         // See `Options.move_cap`: stop before the search, and before the pending step's update.
         if (opts.move_cap > 0 and moves >= opts.move_cap) {
@@ -4179,7 +4198,19 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
         };
         if (opts.shallow_dump_record) if (opts.shallow_dump) |buffer| buffer.offerShallow(pick.after);
         if (pending) |p| {
-            if (!opts.distill_only) {
+            if (!opts.distill_only and nstep > 1) {
+                // V of what follows the chain's last step: the afterstate of the move just picked.
+                const end = tdBootstrap(net, pick, state, opts, null);
+                window[window_len] = .{ .after = p.after, .reward = p.reward };
+                window_len += 1;
+                if (window_len == nstep) {
+                    var target = end;
+                    for (window[0..window_len]) |step| target += step.reward;
+                    trainStep(net, &cache, window[0].after, target, tailWeight(opts, state.board, lr), opts, &trace);
+                    std.mem.copyForwards(Step, window[0 .. window_len - 1], window[1..window_len]);
+                    window_len -= 1;
+                }
+            } else if (!opts.distill_only) {
                 // `state` is still the post-spawn board the pending step led into (this move has not been
                 // applied yet), which is the board the `search2` and `teacher` targets evaluate.
                 const target = tdUpdate(net, &cache, p, pick, state, lr, rng, opts, &trace);
@@ -4204,7 +4235,18 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
         _ = state.move(pick.dir, rng);
     }
     if (pending) |p| {
-        if (!opts.distill_only) {
+        if (!opts.distill_only and nstep > 1) {
+            window[window_len] = .{ .after = p.after, .reward = p.reward };
+            window_len += 1;
+            // Game over truncates the returns: each leftover step trains on its own reward tail.
+            var i: usize = 0;
+            while (i < window_len) : (i += 1) {
+                var target: f64 = 0;
+                for (window[i..window_len]) |step| target += step.reward;
+                trainStep(net, &cache, window[i].after, target, tailWeight(opts, state.board, lr), opts, &trace);
+            }
+            window_len = 0;
+        } else if (!opts.distill_only) {
             const target = tdTerminalUpdate(net, &cache, p, state, lr, rng, opts, &trace);
             if (diag) |d| d.push(p.after, @abs(target - p.value), -p.value);
             if (pr) |b| b.push(.{ .after = p.after, .reward = p.reward, .next = p.after, .terminal = true, .err = @abs(target - p.value) });
@@ -7747,6 +7789,40 @@ test "nstep = 4 changes the weights, stays finite and is deterministic" {
     try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&plain), std.mem.asBytes(&four)));
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&four), std.mem.asBytes(&again));
     for (std.mem.bytesAsSlice(f64, std.mem.asBytes(&four))) |w| try std.testing.expect(std.math.isFinite(w));
+}
+
+test "nstep > 1 keeps a start mix, stays finite and is deterministic (#438)" {
+    if (!width.slow_tests) return error.SkipZigTest;
+    var buffer: Dump = .{};
+    var risky: Board = @splat(@splat(2));
+    risky[0][0] = 2048;
+    risky[core.BoardSize - 1][core.BoardSize - 1] = 0;
+    buffer.offerRisk(risky);
+    const one: Net = std.mem.zeroes(Net);
+    const opts: Options = .{ .restart_percent = 40, .risk_restart = true, .dump = &buffer, .nstep = 4 };
+    var prng = std.Random.DefaultPrng.init(11);
+    var a = one;
+    var b = one;
+    _ = try trainGameOpts(&a, prng.random(), 0.003, null, opts);
+    var prng2 = std.Random.DefaultPrng.init(11);
+    _ = try trainGameOpts(&b, prng2.random(), 0.003, null, opts);
+    for (flat(&a)) |w| try std.testing.expect(std.math.isFinite(w));
+    try std.testing.expectEqualSlices(f64, flat(&a), flat(&b));
+    // the window has to change the weights: TD(0) on the same start and seed is a different update
+    var prng3 = std.Random.DefaultPrng.init(11);
+    var c = one;
+    _ = try trainGameOpts(&c, prng3.random(), 0.003, null, .{ .restart_percent = 40, .risk_restart = true, .dump = &buffer });
+    try std.testing.expect(!std.mem.eql(f64, flat(&a), flat(&c)));
+    // n = 1 on the same start mix must reproduce the TD(0) weights bit for bit
+    var prng4 = std.Random.DefaultPrng.init(11);
+    var d = one;
+    _ = try trainGameOpts(&d, prng4.random(), 0.003, null, .{ .restart_percent = 40, .risk_restart = true, .dump = &buffer, .nstep = 1 });
+    try std.testing.expectEqualSlices(f64, flat(&c), flat(&d));
+}
+
+test "nstep > 1 rejects the mix shapes it cannot feed (#438)" {
+    try std.testing.expectError(error.NStepNeedsPlainTd1, validateOptions(.{ .restart_percent = 40, .nstep = 4, .distill_only = true }));
+    try std.testing.expectError(error.NStepNeedsPlainTd1, validateOptions(.{ .restart = true, .dump = undefined, .nstep = 4, .distill_only = true }));
 }
 
 test "nstep = 0 equals the default path" {
