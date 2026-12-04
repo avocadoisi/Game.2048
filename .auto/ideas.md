@@ -249,3 +249,10 @@ from different holdout widths are not comparable.
 - none identified in the fine-tune axis; all remaining knobs move the score by less than two standard errors.
   A genuinely larger lever would have to change the target (n-step / lambda), the search used to generate the
   training games, or the network capacity — all three are closed in docs/solver-history.md for other reasons.
+
+## #430: mid-depth start share 50% is the first replicated gain (adopted)
+320-game holdout, both arms identical except the share: 30% 146,612.4 (reach8192 286/320, 6,565,392 moves)
+vs 50% **148,786.5** (reach8192 **299/320**, 6,290,155 moves, -4.2% moves). Replicated on a fresh tape
+(seeds 29320..29639): 146,308.3 / 281 vs **148,569.6** / 295, i.e. +2.26k and +14 games of reach8192.
+The 30-vs-40 comparison had been a tie (146,612 vs 148,615) because 40% is on the way to 50%, not a peak.
+Control for future screens is now share 50; probe 60/70 before assuming 50 is the peak.

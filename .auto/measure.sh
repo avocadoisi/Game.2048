@@ -24,7 +24,7 @@ set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 d=${DUMP:-/tmp/game2048-risk-v2.dmp}
 s=${SHALLOW_DUMP:-/tmp/game2048-shallow-both-v1.dmp}
-share=${SHARE:-30}
+share=${SHARE:-50}
 games=${GAMES:-3250}
 eseed=${EVAL_SEED:-29000}
 eranges=${EVAL_RANGES:-8}
