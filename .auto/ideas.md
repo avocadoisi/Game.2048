@@ -234,3 +234,18 @@ Re-measured at 320 games (seeds 29000..29319, stderr ~1.9k) the mid-depth 30-vs-
 `EVAL_RANGES=8` (320 games, ~205 s per arm) and per-arm knobs (`CONTROL_SHARE` etc.).
 Also: the tape prefix matters — the first 80 games read ~4k higher than the full 320, so absolute scores
 from different holdout widths are not comparable.
+
+## Decision-grade state (320-game holdout, seeds 29000..29319, stderr ~1.4-2.1k)
+- shipped `ai/solver/nn_weights.bin`: **137,078.3**, reach8192 273/320
+- adopted recipe (3,250 games, batch 6, SHARE 30, lr 3e-4, seed 1, pool v2): **146,612.4**, reach8192 286/320
+  => fine-tuning is worth +9.5k / +13 games, the only change in this campaign that is real at power.
+- pool v1 instead of v2: 148,003.5 (the "pool bootstrap" gain was noise)
+- four-seed weight soup: 148,342.0 on tape 29000 but 146,205.9 vs 146,308.3 on tape 29320 = tie at 4x cost
+- SHARE 40: 148,615.2 vs 146,612.4 = tie, ~2% fewer moves
+- lr annealed to zero (`GAME2048_LR_END=0`): 142,618.5, reach8192 272/320 => the residual tail lr is load-bearing, do not anneal out
+- everything else measured this session (pool from 13k teacher, 2-ply pool, stride-thinned pool, Adam 1e-4/3e-4,
+  6,500 games, hard split build/depth, additive residual, gated mixture, SWA) is a real loss or a tie.
+## Open directions with a plausible >4k effect
+- none identified in the fine-tune axis; all remaining knobs move the score by less than two standard errors.
+  A genuinely larger lever would have to change the target (n-step / lambda), the search used to generate the
+  training games, or the network capacity — all three are closed in docs/solver-history.md for other reasons.
