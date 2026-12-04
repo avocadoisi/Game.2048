@@ -392,3 +392,10 @@ beats the old headline. The reach check failed by 5 games (286 vs 291), which is
 noise but blocks a keep; the monotone trend 0 (144.1) -> 40 (147.0) -> 70 (149.3) says to push further, and
 the 18% cheaper rate says the 3,250-game budget was tuned for the expensive 40% mix, so re-open the games
 budget at restart 70.
+
+## #456 KEEP: the budget peak moved with the mix - 5,000 games at 70% deep starts
+Seed-paired (2 3 4), both arms restart 70: 5,000 games -> **150,274.1**, reach8192 295/320, 7,647,029 moves,
+18.9 s vs 3,250 games -> 149,291.6, 286, 4,830,091 moves, 11.6 s. So the old 3,250 peak was a clock
+optimum of the 40% mix, not a data optimum: cheap deep games buy more of both. Harness defaults moved to
+GAMES=5000 and RESTART=70. Next: push the budget again (7,000) and the restart share (90) at the new
+baseline; both directions are still monotone in the measurements so far.

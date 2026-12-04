@@ -25,7 +25,7 @@ cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 d=${DUMP:-/tmp/game2048-risk-v2.dmp}
 s=${SHALLOW_DUMP:-/tmp/game2048-shallow-both-v1.dmp}
 share=${SHARE:-30}
-games=${GAMES:-3250}
+games=${GAMES:-5000}
 eseed=${EVAL_SEED:-29000}
 eranges=${EVAL_RANGES:-8}
 
@@ -36,7 +36,7 @@ arm_run() { # arm variant
     arm_share=${CONTROL_SHARE:-$share}
     arm_games=${CONTROL_GAMES:-$games}
     arm_batch=${CONTROL_BATCH:-6}
-    arm_restart=${CONTROL_RESTART:-40}
+    arm_restart=${CONTROL_RESTART:-70}
     arm_replay=${CONTROL_REPLAY:-30}
     arm_lr=${CONTROL_LR:-0.0003}
     arm_build=${CONTROL_BUILD:-}
@@ -49,7 +49,7 @@ arm_run() { # arm variant
     arm_share=${CANDIDATE_SHARE:-$share}
     arm_games=${CANDIDATE_GAMES:-$games}
     arm_batch=${CANDIDATE_BATCH:-6}
-    arm_restart=${CANDIDATE_RESTART:-40}
+    arm_restart=${CANDIDATE_RESTART:-70}
     arm_replay=${CANDIDATE_REPLAY:-30}
     arm_lr=${CANDIDATE_LR:-0.0003}
     arm_build=${CANDIDATE_BUILD:-}
