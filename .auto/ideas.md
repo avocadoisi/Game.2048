@@ -405,3 +405,11 @@ baseline; both directions are still monotone in the measurements so far.
 budget curve at restart 70 is 3,250 (149.3) -> 5,000 (150.3) -> 7,000 (147.1): a peak, not a plateau.
 Budget axis closed. Note the shape matches the old 3,250 peak at restart 40, just scaled by the cheaper
 mix - fewer, better-placed games beat more games, which is the same lesson as the pool-concentration test.
+
+## #459: the mix composition is at a plateau, and the mid class earns its 30%
+90% deep with the mid class cut to 10% (same cost, 6.5M moves): 150,251.1 / reach8192 290 vs 70/30 ->
+150,274.1 / 295. Score ties, reach falls 5, so the 512-2048 mid starts are still pulling their weight even
+when deep starts dominate. The composition axis is closed at 70/30 (restart + share cannot exceed 100, so
+that point leaves no plain openings at all).
+Next: the batch and lr were tuned at the old 40% mix over 3,250 games; at 5,000 deep games they are the
+open knobs.
