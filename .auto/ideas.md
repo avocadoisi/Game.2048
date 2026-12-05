@@ -487,3 +487,9 @@ The six-seed soup scored 150,813.7 on tape 29000 and 144,701.7 on tape 29320 (sa
 board), while the three-seed soup scored 150,274.1 / 150,319.2. A single-tape metric therefore rewards
 tape luck, which is exactly what "do not overfit the benchmark" forbids. `.auto/measure.sh` now takes
 `EVAL_SEEDS` (space-separated) and reports the mean over the tapes as `score_320g`.
+
+## #482 result: the instrument catches the tape-lucky keep
+Two-tape mean, identical recipe: three seeds **150,296.7** (150,274.1 / 150,319.2) vs six seeds
+**147,757.7** (150,813.7 / 144,701.7). So #477's 150,813.7 was tape luck and the honest level of the
+recipe is **150.3k**, unchanged since #456. The runner's best pointer still reads 150,813.7 and will
+stay until an arm beats it on the mean; future arms should be read against 150,296.7.
