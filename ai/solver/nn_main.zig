@@ -1336,6 +1336,19 @@ pub fn main(init: std.process.Init) !void {
         }
         nn.mid_min_empties = e;
     }
+    // The self-play policy of the per-move trainer, including the start-mix one (#484): the served
+    // policy is the 2-ply search, but every mix arm so far trained on 1-ply greedy moves. `GAME2048_SELFPLAY=p2`
+    // sets `Options.selfplay = .deep2`, which only changes which boards a game visits, not the update.
+    if (init.environ_map.get("GAME2048_SELFPLAY")) |sp| {
+        if (std.mem.eql(u8, sp, "p2")) {
+            nn.selfplay_override = .deep2;
+        } else if (std.mem.eql(u8, sp, "greedy") or std.mem.eql(u8, sp, "greedy1")) {
+            nn.selfplay_override = null;
+        } else {
+            std.debug.print("GAME2048_SELFPLAY must be greedy1 or p2, got `{s}`\n", .{sp});
+            return;
+        }
+    }
     // Which half of the mid-depth pool a run draws from (#483): `GAME2048_SHALLOW_HALF="1,0"` is the
     // 512..1024 half only, `"0,1"` the 1024..2048 half only, `"1,1"` (default) the recorded mix.
     if (init.environ_map.get("GAME2048_SHALLOW_HALF")) |half| {
@@ -1465,6 +1478,13 @@ pub fn main(init: std.process.Init) !void {
     // the merge multiplier applies to every variant that reached a batched path; the builders never
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
+    // `GAME2048_SELFPLAY=p2` (#484): the served policy is the 2-ply search, but every start-mix arm so
+    // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
+    // override only changes which nodes a game visits, not the update; the recording variants have to
+    // stay greedy (their pools are defined on the greedy distribution), so they ignore it.
+    if (nn.selfplay_override) |sp| {
+        if (!is_dump and !is_tch) opts.selfplay = sp;
+    }
     // `GAME2048_NSTEP` (#438): on the start-mix families the window lives in the mix trainer, so the
     // knob also works there; `validateOptions` rejects the shapes that path cannot feed.
     if (init.environ_map.get("GAME2048_NSTEP")) |n| {

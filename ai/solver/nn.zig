@@ -2902,6 +2902,11 @@ pub const Target = enum { td1, search2 };
 /// Self-play policy of the per-move trainer; see `Options.selfplay`.
 pub const SelfPlay = enum { greedy1, deep2 };
 
+/// Process-wide self-play policy override (#484). `null` leaves each variant's own choice alone, so every
+/// older seed stays bit-identical; `nn_main` sets it from `GAME2048_SELFPLAY=p2` so the start-mix trainer
+/// can visit the boards the served 2-ply policy visits without a new variant.
+pub var selfplay_override: ?SelfPlay = null;
+
 /// Default upper bound on the moves of one self-play game. A healthy game ends in a few
 /// thousand moves, so this is far past anything normal; a game that reaches it is pathological.
 pub const default_move_cap: u32 = 100_000;
