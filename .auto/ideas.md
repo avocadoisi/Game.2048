@@ -520,3 +520,10 @@ stay until an arm beats it on the mean; future arms should be read against 150,2
   blows past |w| > 1e6 inside the budget.
 - A trustworthy version needs value normalisation or a hard target clamp (`opts.clamp` exists, no env knob), not a
   sync interval. Until then: train on the one-ply value (TD(0)), which is measured best anyway (#438/#470).
+
+## Fourth tape, never used for any decision (#491, 2026-12-05)
+Clean 320-board tape seeds 29960..30279, both artifacts measured once, 2-ply, 40 games x 8 ranges:
+- kept soup `/tmp/kept-150k.bin`: 149,230.3 +- 1497.7, reach4096 319, reach8192 290, reach16384 3, 6,217 moves
+- shipped `ai/solver/nn_weights.bin`: 136,455.7 +- 1594.9, reach4096 318, reach8192 266, reach16384 0, 5,735 moves
++12,775 score and +24 reach8192 = 8.5 stderr. Four disjoint tapes now agree that the recipe is worth +12.8k to +13.2k,
+so the ship case does not depend on the tuning tapes.
