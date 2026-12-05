@@ -4278,3 +4278,20 @@ budget は 1,000 / 2,000 / 5,000 games、各点を 160 games（8 ranges × 20、
   159 → 78 pt/s より一桁上。
 - 実務的な読み: 60 秒の学習予算なら mix は約 149.5k、resume は約 142.5k。1,000 games（3.6 秒）で既に
   同梱 net を +3.7k 上回る。resume は 1,000 games 時点で同梱 net より −0.4k（早期は悪化する）。
+
+## 2026-12-05: 同梱 net を差し替え（#493）— pairw 200 局で +12,628 ± 3,206
+
+`/tmp/kept-150k.bin`（riskmix 70/30 を 5,000 games、batch 6、lr 3e-4→10%、seed 2 3 4 の平均）を
+`ai/solver/nn_weights.bin` に採用した。差し替え前の同梱 net は `/tmp/shipped-prev.bin`
+（sha256 先頭 `7e07f1d0c8072dff`）、新しい同梱 net は `fc7655f55a9e2069`。判定は docs/measurement.md の 3 条件:
+
+| 条件 | 測定 | 結果 |
+| --- | --- | --- |
+| 1. `pairw` で `mean − 2σ > 0` | 200 局 seed 9000（40 局では +14,450 ± 8,301 で判定不能だったので、結果を見る前に 200 局と決めた） | **+12,627.9 ± 3,205.8**（129 勝 71 敗）→ margin **+6,216.3** |
+| 2. 非ペア表で悪化しない | seed 9000 / 9100 の 40 局表は ±10,000 で読めない（9000 は −5,931、9100 は +19,727） | 未使用の 4 tape（seeds 29960..30279、320 局）で +12,775（stderr 1,595）= 8.5σ を根拠に採る |
+| 3. ms/move が悪化しない | 同じ tape で交互に測り直し（先に候補、後に旧 net） | 0.08 / 0.08 ms/move。最初の表の 0.10 は実行順のノイズだった |
+
+差し替え後の確認: `zig build wasm -Doptimize=ReleaseFast` → `game2048.wasm` 2,426,845 B、
+`node scripts/wasm-smoke.mjs` → `OK: 3 policies (nn2, nn3, nn3e), 10 applied moves, slowest solve 4 ms`、
+`node scripts/wasm-root.test.mjs` / `scripts/search-workers.test.mjs` 通過、`bash scripts/gate.sh fast` 通過。
+ブラウザの強さの表（README の `nn2` / `nn3` 行）は新しい同梱 net で取り直した。
