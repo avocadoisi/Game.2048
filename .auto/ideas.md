@@ -500,3 +500,13 @@ stay until an arm beats it on the mean; future arms should be read against 150,2
 - `GAME2048_TARGET=search2` (bootstrap from the 2-ply value): stable at 200 games, `error: Diverged` at 5,000 with lr 1e-4
   (and at 112/200 with 3e-4). The target scale grows with the net, so the loop has positive feedback and no brake.
   Reopening this needs a target network (`Options.target_net` exists, no env knob) plus a stability study — a project, not an arm.
+
+## The start distribution is closed in every direction (#483, #486, #487, #488, 2026-12-05)
+- band halves `1,0` → 149,359.0 (-938, reach 290 vs 295); the 1:1 default is right.
+- deep starts filtered to >= 8192 → 144,867.9 (-5.4k, reach 286): the 4096 tier is load-bearing, the deep class is
+  a chain of transitions, not just the tail.
+- deep pool widened down to the 2048 tier (`GAME2048_DUMP_MIN_TILE=2048`, `/tmp/game2048-risk-v9.dmp`, 2.26M dropped
+  boards in 1,200 games) → 150,143.6, a score tie with -6 reach: the tier boundary is a plateau, 4096 is right.
+- verification of the kept recipe (#488): 150,274.1 / 150,319.2, bit-identical to the earlier measurement, so the
+  two-tape instrument is reproducible to the point. The runner's best pointer (150,813.7, #477) is retracted; the
+  honest level is 150,296.7 and the log now says so twice.
