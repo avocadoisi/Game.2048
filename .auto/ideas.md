@@ -456,3 +456,8 @@ batch 4 -> 148,913.7 / 288 at 21.3 s (more steps, same data, slower). 6 is the l
 2048 : 4096 : 8192+ = 1 : 1 : 2 -> 147,996.0 / 287 (7.05M moves) vs 150,274.1 / 295. Leaning the
 draw on the 8192+ bucket shortens games but starves the 4096 class, so the three bucket shares are at
 their optimum; `GAME2048_RISK_WEIGHTS` stays as an inert surface (default 1,1,1, bit-identical).
+
+## #474: the deep bucket balance is a peak, not a slope
+2048 : 4096 : 8192+ = 2 : 1 : 1 -> 147,688.6 / 292 (8.06M moves, longer games). With #473 that closes
+both directions, so 1:1:1 is the optimum and every input of the mix (share, restart, bucket balance,
+pool provenance, band) is now measured.
