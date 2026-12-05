@@ -2591,7 +2591,7 @@ pub fn playWithStatsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats
 /// `playWithStatsValue` with the search options.
 pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats, opts: Options) PlayResult {
     const start = gameStartTime(opts.game_time_limit_ns);
-    var state = GameState.gameStart(rng);
+    var state = if (opts.start_board) |board| GameState{ .board = board, .score = 0 } else GameState.gameStart(rng);
     var moves: u32 = 0;
     var timed_out = false;
     var move_stats: Stats = .{};
@@ -3084,6 +3084,12 @@ pub const Options = struct {
     /// one forward pass: less evaluation noise at 8x the leaf cost. The 1-ply modes (`.greedy`/`.chance`)
     /// have no `Search` and are unchanged.
     sym_leaf: bool = false,
+    /// Eval-only start: play the game from this board (score 0) instead of the two-tile opening.
+    /// The two opening spawns are then not drawn, so the spawn stream of the game differs from a
+    /// from-scratch game; nothing in training sets it, so every training path stays bit-identical.
+    /// Used by the ladder evaluation (#494): a game that starts at 4096 measures the 4096 -> 8192 arc
+    /// with the moves of that arc alone instead of paying for the 6,000 moves before it.
+    start_board: ?Board = null,
     /// Omit only a move reward whose next chance node resolves directly to a leaf.
     omit_leaf_reward: bool = false,
     /// Reuse completed `Search.value` / `Search.chance` nodes inside one top-level search. The table is
@@ -3497,6 +3503,27 @@ pub const Dump = struct {
     /// The `index`-th stored afterstate, decoded back to tiles.
     pub fn boardAt(self: *const Dump, index: usize) Board {
         return decodeBoard(&self.entries[index]);
+    }
+
+    /// Every stored board whose max tile is the ladder rung `rung`, copied into `out` in pool order.
+    /// Rungs 1024 / 2048 / 4096 need an exact max tile; `8192` means "8192 or deeper", because the deep
+    /// pool's third bucket holds every board above 4096 (#494). Returns how many were written.
+    pub fn rungBoards(self: *const Dump, rung: core.Tile, out: []Board) usize {
+        var n: usize = 0;
+        for (self.shallow_entries[0..self.shallow_count]) |*entry| n = self.pushRung(rung, decodeBoard(entry), out, n);
+        for (self.mid_entries[0..self.mid_count]) |*entry| n = self.pushRung(rung, decodeBoard(entry), out, n);
+        for (0..self.len) |i| n = self.pushRung(rung, self.boardAt(i), out, n);
+        return n;
+    }
+
+    fn pushRung(self: *const Dump, rung: core.Tile, board: Board, out: []Board, n: usize) usize {
+        _ = self;
+        if (n == out.len) return n;
+        const max = core.maxTile(board);
+        const hit = if (rung >= 8192) max >= rung else max == rung;
+        if (!hit) return n;
+        out[n] = board;
+        return n + 1;
     }
 
     /// Uniform draw of one stored afterstate, counted so the 50/50 mix of `ft2` is observable.
@@ -10339,4 +10366,60 @@ test "drawRisk honours the bucket weights and stays uniform by default" {
     // A zero weight is never drawn: only the 8192+ bucket survives.
     risk_bucket_weights = .{ 0, 0, 1 };
     for (0..100) |_| try std.testing.expectEqual(@as(usize, 2), riskBucket(buffer.drawRisk(prng.random())).?);
+}
+
+test "rungBoards picks one rung out of every pool class (#494)" {
+    var buffer: Dump = .{};
+    // Shallow half: max 1024 with 13 empty cells.
+    var shallow: Board = @splat(@splat(0));
+    shallow[0][0] = 1024;
+    shallow[0][1] = 2;
+    shallow[0][2] = 4;
+    buffer.offerShallow(shallow);
+    // Mid half: max 2048 with 8 empty cells.
+    var mid: Board = @splat(@splat(2));
+    mid[0][0] = 2048;
+    mid[3] = @splat(0);
+    mid[2][0] = 0;
+    mid[2][1] = 0;
+    mid[2][2] = 0;
+    mid[2][3] = 0;
+    buffer.offerShallow(mid);
+    // Deep pool: 4096 and 8192 with five empty cells (buckets 1 and 2).
+    var deep: Board = @splat(@splat(2));
+    deep[0][0] = 4096;
+    deep[3][0] = 0;
+    deep[3][1] = 0;
+    deep[3][2] = 0;
+    deep[3][3] = 0;
+    deep[2][3] = 0;
+    var deeper: Board = deep;
+    deeper[0][0] = 8192;
+    buffer.offerRisk(deep);
+    buffer.offerRisk(deeper);
+
+    var out: [8]Board = undefined;
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(1024, &out));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(2048, &out));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(4096, &out));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(8192, &out));
+    try std.testing.expectEqual(@as(usize, 0), buffer.rungBoards(512, &out));
+    // 8192 means "8192 or deeper", so the 4096 board must not be picked for it.
+    try std.testing.expectEqual(@as(core.Tile, 8192), core.maxTile(out[0]));
+}
+
+test "start_board plays from that board instead of the opening (#494)" {
+    var net: Net = std.mem.zeroes(Net);
+    var prng = std.Random.DefaultPrng.init(3);
+    const full = playValueOpts(.{ .single = &net }, prng.random(), .greedy, .{});
+    // Two empty cells: the game can only run until the board fills.
+    var board: Board = @splat(@splat(2));
+    board[3][3] = 0;
+    board[3][2] = 0;
+    var prng2 = std.Random.DefaultPrng.init(3);
+    const res = playValueOpts(.{ .single = &net }, prng2.random(), .greedy, .{ .start_board = board });
+    // The rung game is the tail of a game, so it is strictly shorter than the full one at this seed.
+    try std.testing.expect(res.moves < full.moves);
+    try std.testing.expect(res.moves > 0);
+    try std.testing.expect(core.maxTile(res.board) >= 2);
 }

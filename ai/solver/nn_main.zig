@@ -1885,6 +1885,39 @@ pub fn main(init: std.process.Init) !void {
     }
     const results = results_buf[0..result_count];
     const games = eval_games * seed_ranges;
+    // Ladder evaluation (#494): with `GAME2048_EVAL_RUNG` set, every eval game starts from a stored
+    // board whose max tile is that rung instead of the two-tile opening. The boards come from a pool
+    // (`GAME2048_EVAL_POOL`, else `GAME2048_DUMP`) in pool order, so every row and every net plays the
+    // same starts: the comparison is paired on the board, not only on the seed. A rung whose reach rate
+    // is saturated (1024 and 2048 for a strong net) carries no information, so a measurement starts at
+    // the deepest saturated rung and pays only for the arc above it.
+    var rung_starts: ?[]const core.Board = null;
+    if (init.environ_map.get("GAME2048_EVAL_RUNG")) |rung_text| {
+        const rung = std.fmt.parseInt(core.Tile, rung_text, 10) catch {
+            std.debug.print("GAME2048_EVAL_RUNG must be a tile (1024, 2048, 4096, 8192), got `{s}`\n", .{rung_text});
+            return;
+        };
+        const pool_path = init.environ_map.get("GAME2048_EVAL_POOL") orelse init.environ_map.get("GAME2048_DUMP") orelse {
+            std.debug.print("GAME2048_EVAL_RUNG needs GAME2048_EVAL_POOL (or GAME2048_DUMP)\n", .{});
+            return;
+        };
+        const rung_buffer = try init.arena.allocator().create(nn.Dump);
+        rung_buffer.* = .{};
+        rung_buffer.load(init.io, init.gpa, pool_path) catch |err| {
+            std.debug.print("error: cannot read rung pool {s}: {s}\n{s}", .{ pool_path, @errorName(err), usage });
+            return;
+        };
+        const starts = try init.arena.allocator().alloc(core.Board, games);
+        const found = rung_buffer.rungBoards(rung, starts);
+        if (found == 0) {
+            std.debug.print("error: rung pool {s} holds no board with max tile {d}\n", .{ pool_path, rung });
+            return;
+        }
+        // Cycle the rung boards so every game has a start even when the pool is smaller than `games`.
+        for (found..games) |i| starts[i] = starts[i % found];
+        rung_starts = starts;
+        std.debug.print("eval rung: tile={d} distinct_starts={d} pool={s}\n", .{ rung, found, pool_path });
+    }
     // One search per core already: splitting each move over four threads as well only oversubscribes
     // the box (#92), so the root pool is for the single-game path. An explicit
     // `GAME2048_ROOT_THREADS=1` still wins, so a measurement can turn the pool off for one game.
@@ -2042,7 +2075,7 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
-    const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options };
+    const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options, starts: ?[]const core.Board };
     // Game i uses seed eval_seed + i (= eval_seed + range*eval_games + g); games run in parallel.
     const playGame = struct {
         fn f(c: EvalCtx, i: usize) nn.PlayResult {
@@ -2055,6 +2088,7 @@ pub fn main(init: std.process.Init) !void {
                 .nn => |row| blk: {
                     var row_opts = evaluationOptions(row.opts, false);
                     row_opts.game_time_limit_ns = c.opts.game_time_limit_ns;
+                    if (c.starts) |starts| row_opts.start_board = starts[i];
                     // `leaf` is eval-only: rows 2 and 4 take its omit-leaf option, and row 4
                     // keeps its TT-off baseline from the table.
                     if (row.leaf_override) row_opts.omit_leaf_reward = c.opts.omit_leaf_reward;
@@ -2067,7 +2101,7 @@ pub fn main(init: std.process.Init) !void {
         r.range_scores = try init.arena.allocator().alloc(f64, seed_ranges);
         const res_all = try init.arena.allocator().alloc(nn.PlayResult, games);
         const start = std.Io.Clock.awake.now(init.io);
-        parallel.map(nn.PlayResult, res_all, EvalCtx{ .vfn = eval_value, .spec = r.spec, .eval_seed = eval_seed, .opts = opts }, playGame);
+        parallel.map(nn.PlayResult, res_all, EvalCtx{ .vfn = eval_value, .spec = r.spec, .eval_seed = eval_seed, .opts = opts, .starts = rung_starts }, playGame);
         var allow_extension = !extended_time;
         var has_timeout = false;
         for (res_all) |result| {

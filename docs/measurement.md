@@ -206,3 +206,33 @@ on-policy（greedy 自己対戦の軌道）でしか学習できない（#224）
 ADOPT の条件は (a) `mean − 2*stderr > 0`、(b) 両 seed で `avg_score >= A × 0.97` /
 `8192 到達 >= A − 1 局` / `ms/move <= A × 1.20`、(c) `better > worse`。A と B に同じ net を渡すと
 REJECT（margin +0.0、0/0）になり、自己判定が効いていることを確認済み。
+
+## 梯子評価（#494）— full game ではなく rung から始める
+
+強豪 net は 2048 / 4096 をほぼ 100% 到達するので、full game の 6,000 手のうち前半は比較に何も足さない。
+評価を「到達済みの盤面から」始めれば、その予算を上の arc に全部使える。
+
+- `GAME2048_EVAL_RUNG=<tile>` と `GAME2048_EVAL_POOL=<pool>` で、評価局は pool の該当 rung の盤面から始まる
+  （`Dump.rungBoards` と `Options.start_board`。訓練経路は触らないので既存 seed の重みは bit 一致のまま）。
+- 盤面は pool 順に配るので、row をまたいでも net をまたいでも同じ盤面＝**board で paired**。
+- `scripts/ladder-eval.sh <weights> [pool]` が rung ごとの表を出す（`RUNGS` / `GAMES` / `RANGES` / `SEED`）。
+
+実測（同梱 net と差し替え前 net、320 局/rung、pool `/tmp/game2048-risk-v2.dmp`）:
+
+| rung | net | P(8192 \| rung) | P(16384 \| rung) | 秒 | moves |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4096 | 差し替え前 | 267/320 (83.4%) | 0 | 87.8 | 3,612 |
+| 4096 | 同梱 | **296/320 (92.5%)** | 0 | 99.2 | 4,078 |
+| 8192 | 差し替え前 | 320/320 | 1/320 | 52.8 | 2,211 |
+| 8192 | 同梱 | 320/320 | 0/320 | 64.7 | 2,524 |
+
+- 合成則 `P(8192) = P(4096) * P(8192 | 4096) = 0.997 * 0.925 = 92.2%` は full game 実測 90.6% と一致
+  （差 1.6pp、320 局の標準誤差と同程度）。
+- 差は **4096 → 8192 の arc に全部ある**（+9.1pp ≒ 3.5σ、`reach16384` は両 net ともほぼ 0）。full game の
+  +7.5pp と同じ結論を、2 net で 188 秒（full game 2 本なら約 400 秒）で言える。
+- rung 局の `score` は 0 から始まるので full game の score とは比較できない。**score は full game、reach は rung**。
+- **pool は測る net と同じ世代で録る。** 旧 net の pool で測った 16384 arc は 0/320、同梱 net で録り直した
+  pool（`/tmp/game2048-risk-v9.dmp`）では 2/320、full game では 3/320 で、1% の水準で pool の出所が見える。
+- 飽和した rung から始める（1024 / 2048 は 100% なので情報が無い）。今の同梱 net なら 4096 が起点。
+- 注意: `nn` の第 13 引数（0 始まりで 12）は評価 row のフィルタ（`2` = 2-ply の `deep`）であって学習ノブではない。
+  `70` を渡すと `error: rows must be a comma list of row indices` で落ちる。
