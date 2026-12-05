@@ -3342,6 +3342,12 @@ pub const risk_bucket_cap = dump_cap / risk_bucket_count;
 /// Relative weight of each deep bucket (2048 / 4096 / 8192+) in `drawRisk` (#473). All ones is the
 /// historical uniform draw, and that draw is bit-identical to it, so a run opts in explicitly.
 pub var risk_bucket_weights: [risk_bucket_count]usize = @splat(1);
+
+/// Deep starts below this tile are refused by `drawRisk` (#486); `0` disables the filter. The pool mixes
+/// boards from every tile class, and the tail of the score comes from the late game, so a run can choose to
+/// begin only where the tiles are already high.
+pub var risk_min_tile: core.Tile = 0;
+pub const risk_min_tries: usize = 8;
 pub const risk_max_empties: usize = 6;
 
 /// Real low-space late-game checkpoint class for #392. Roomy and terminal boards are excluded.
@@ -3502,7 +3508,23 @@ pub const Dump = struct {
     }
 
     /// Draw one occupied stage first, then one real board uniformly inside that stage.
+    /// Draw a deep start, optionally refusing boards below `risk_min_tile` (#486). The filter retries a
+    /// bounded number of times, so a pool that holds no board above the threshold still returns a start
+    /// instead of looping; with `risk_min_tile == 0` no extra draw happens and every older seed is
+    /// bit-identical.
     pub fn drawRisk(self: *Dump, rng: std.Random) Board {
+        if (risk_min_tile == 0) return self.drawRiskOnce(rng);
+        var fallback: Board = undefined;
+        var tries: usize = 0;
+        while (tries < risk_min_tries) : (tries += 1) {
+            const board = self.drawRiskOnce(rng);
+            fallback = board;
+            if (core.maxTile(board) >= risk_min_tile) return board;
+        }
+        return fallback;
+    }
+
+    fn drawRiskOnce(self: *Dump, rng: std.Random) Board {
         var occupied: [risk_bucket_count]usize = undefined;
         var weights: [risk_bucket_count]usize = undefined;
         var n: usize = 0;
@@ -10207,6 +10229,37 @@ test "expected spawn is opt-in and refuses variants it would silently ignore (#3
     // batches it like `base`.
     try validateOptions(.{ .expected_spawn = true, .move_cap = 500, .game_time_limit_ns = 0 });
     try validateBatchOptions(.{ .expected_spawn = true });
+}
+
+test "drawRisk refuses deep starts below the requested tile (#486)" {
+    var buffer: Dump = std.mem.zeroes(Dump);
+    // `offerRisk` only takes boards with 4..6 empty cells, so the fixture keeps five empty.
+    var low: Board = @splat(@splat(2));
+    low[0][0] = 4096;
+    low[3][0] = 0;
+    low[3][1] = 0;
+    low[3][2] = 0;
+    low[3][3] = 0;
+    low[2][3] = 0;
+    var high: Board = low;
+    high[0][0] = 8192;
+    // 4096 and 8192 with five empty cells: the pool buckets by max tile, so they differ (1 and 2).
+    try std.testing.expect(riskBucket(low) != null and riskBucket(high) != null);
+    buffer.offerRisk(low);
+    buffer.offerRisk(high);
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    risk_min_tile = 0;
+    defer risk_min_tile = 0;
+    var saw_low = false;
+    for (0..64) |_| {
+        if (core.maxTile(buffer.drawRisk(rng)) == 4096) saw_low = true;
+    }
+    try std.testing.expect(saw_low);
+    risk_min_tile = 8192;
+    for (0..64) |_| {
+        try std.testing.expectEqual(@as(core.Tile, 8192), core.maxTile(buffer.drawRisk(rng)));
+    }
 }
 
 test "drawShallow takes the half weights and never draws a zero half (#483)" {

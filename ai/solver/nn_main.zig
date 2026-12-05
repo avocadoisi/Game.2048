@@ -1482,6 +1482,16 @@ pub fn main(init: std.process.Init) !void {
     // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
     // override only changes which nodes a game visits, not the update; the recording variants have to
     // stay greedy (their pools are defined on the greedy distribution), so they ignore it.
+    // `GAME2048_RISK_MIN_TILE` (#486): refuse deep starts whose max tile is below this value, so a run can
+    // begin only where the tiles are already high. `0` (default) disables the filter and keeps every
+    // older seed bit-identical.
+    if (init.environ_map.get("GAME2048_RISK_MIN_TILE")) |t| {
+        const tile = std.fmt.parseInt(u32, t, 10) catch {
+            std.debug.print("GAME2048_RISK_MIN_TILE must be a tile value, got `{s}`\n", .{t});
+            return;
+        };
+        nn.risk_min_tile = @intCast(tile);
+    }
     // `GAME2048_TARGET=search2` (#485): bootstrap every step from the 2-ply search value instead of the
     // 1-ply net value, i.e. learn from the search the served policy uses. Only the bootstrap changes.
     if (init.environ_map.get("GAME2048_TARGET")) |t| {
