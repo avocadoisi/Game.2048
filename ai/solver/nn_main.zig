@@ -1482,6 +1482,16 @@ pub fn main(init: std.process.Init) !void {
     // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
     // override only changes which nodes a game visits, not the update; the recording variants have to
     // stay greedy (their pools are defined on the greedy distribution), so they ignore it.
+    // `GAME2048_DUMP_MIN_TILE` (#487): the shallowest max tile a recorded deep start may hold. The pool
+    // saturates at the 4096 tier upwards, so lowering this to 2048 widens the deep class downwards into
+    // boards that are crowded but still young; `4096` is the default and keeps every older pool identical.
+    if (init.environ_map.get("GAME2048_DUMP_MIN_TILE")) |t| {
+        const tile = std.fmt.parseInt(u32, t, 10) catch {
+            std.debug.print("GAME2048_DUMP_MIN_TILE must be a tile value, got `{s}`\n", .{t});
+            return;
+        };
+        nn.dump_min_tile = @intCast(tile);
+    }
     // `GAME2048_RISK_MIN_TILE` (#486): refuse deep starts whose max tile is below this value, so a run can
     // begin only where the tiles are already high. `0` (default) disables the filter and keeps every
     // older seed bit-identical.

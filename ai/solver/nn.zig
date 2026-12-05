@@ -3332,7 +3332,7 @@ fn deepSampleTarget(net: *const Net, board: Board, rng: std.Random, mode: Mode) 
 /// 16 bytes — one byte per cell, row-major, holding log2 of the tile (0 = empty, so a 4096 is 12 and
 /// an 8192 is 13). Tiles are powers of two, so the round trip is exact.
 pub const dump_magic = "2048-DMP";
-pub const dump_min_tile: core.Tile = 4096;
+pub var dump_min_tile: core.Tile = 4096;
 /// 1 MiB of entries: far more deep positions than one training run needs, small enough to heap-allocate.
 pub const dump_cap: usize = 1 << 16;
 pub const dump_header_len = 12;
