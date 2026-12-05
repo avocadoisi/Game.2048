@@ -1482,6 +1482,18 @@ pub fn main(init: std.process.Init) !void {
     // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
     // override only changes which nodes a game visits, not the update; the recording variants have to
     // stay greedy (their pools are defined on the greedy distribution), so they ignore it.
+    // `GAME2048_TARGET=search2` (#485): bootstrap every step from the 2-ply search value instead of the
+    // 1-ply net value, i.e. learn from the search the served policy uses. Only the bootstrap changes.
+    if (init.environ_map.get("GAME2048_TARGET")) |t| {
+        if (std.mem.eql(u8, t, "search2")) {
+            opts.target = .search2;
+        } else if (std.mem.eql(u8, t, "td1")) {
+            opts.target = .td1;
+        } else {
+            std.debug.print("GAME2048_TARGET must be td1 or search2, got `{s}`\n", .{t});
+            return;
+        }
+    }
     if (nn.selfplay_override) |sp| {
         if (!is_dump and !is_tch) opts.selfplay = sp;
     }
