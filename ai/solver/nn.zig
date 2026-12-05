@@ -3368,6 +3368,13 @@ pub var mid_min_empties: usize = 7;
 pub const mid_max_empties: usize = 8;
 pub var mid_max_tile: core.Tile = 2048;
 pub const mid_cap: usize = shallow_cap;
+
+/// Weight of each half of the mid-depth band in `drawShallow`: `{ shallow, mid }`. The pool records the
+/// 512..1024 half and the 1024..2048 half separately and the draw is uniform over both, so a run gets
+/// the two halves in the proportion it recorded; this knob changes that proportion at load time, which
+/// is the only way to lean on one half without re-recording (#483). `{ 1, 1 }` keeps the historical
+/// single-draw path, so every older seed stays bit-identical.
+pub var shallow_half_weights: [2]usize = .{ 1, 1 };
 pub const shallow_magic = "2048-SHW";
 /// `u32` mid count in front of the entries and a `u64` dropped counter after them.
 const mid_trailer_len = 4 + 8;
@@ -3530,9 +3537,22 @@ pub const Dump = struct {
         const total = self.shallow_count + self.mid_count;
         std.debug.assert(total > 0);
         _ = self.draws.fetchAdd(1, .monotonic);
-        const index = rng.uintLessThan(usize, total);
-        if (index < self.shallow_count) return decodeBoard(&self.shallow_entries[index]);
-        return decodeBoard(&self.mid_entries[index - self.shallow_count]);
+        const weights = shallow_half_weights;
+        if (weights[0] == 1 and weights[1] == 1) {
+            // Historical path: one draw over both halves, so the stream is unchanged for every seed.
+            const index = rng.uintLessThan(usize, total);
+            if (index < self.shallow_count) return decodeBoard(&self.shallow_entries[index]);
+            return decodeBoard(&self.mid_entries[index - self.shallow_count]);
+        }
+        // Weighted half choice: one draw over `w_shallow * shallow_count + w_mid * mid_count`, then a
+        // uniform pick inside the half, so a zero weight never lands on that half and no rejection loop
+        // is needed.
+        const shallow_slots = weights[0] * self.shallow_count;
+        const slots = shallow_slots + weights[1] * self.mid_count;
+        std.debug.assert(slots > 0);
+        const pick = rng.uintLessThan(usize, slots);
+        if (pick < shallow_slots) return decodeBoard(&self.shallow_entries[pick / weights[0]]);
+        return decodeBoard(&self.mid_entries[(pick - shallow_slots) / weights[1]]);
     }
 
     /// The shallow pool as its own file, so a run can carry a risk pool and a mid-depth pool without
@@ -10182,6 +10202,50 @@ test "expected spawn is opt-in and refuses variants it would silently ignore (#3
     // batches it like `base`.
     try validateOptions(.{ .expected_spawn = true, .move_cap = 500, .game_time_limit_ns = 0 });
     try validateBatchOptions(.{ .expected_spawn = true });
+}
+
+test "drawShallow takes the half weights and never draws a zero half (#483)" {
+    var buffer: Dump = .{};
+    // The shallow half wants max 512..1024 with 9..13 empties, the mid half 1024..2048 with 7..8.
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 512;
+    board[0][1] = 2;
+    board[0][2] = 4;
+    buffer.offerShallow(board);
+    buffer.offerShallow(board);
+    board = @splat(@splat(2));
+    board[0][0] = 1024;
+    board[3] = @splat(0);
+    board[2][0] = 0;
+    board[2][1] = 0;
+    board[2][2] = 0;
+    buffer.offerShallow(board);
+    try std.testing.expect(buffer.shallow_count > 0);
+    try std.testing.expect(buffer.mid_count > 0);
+
+    var prng = std.Random.DefaultPrng.init(3);
+    const saved = shallow_half_weights;
+    defer shallow_half_weights = saved;
+
+    shallow_half_weights = .{ 1, 0 };
+    for (0..64) |_| {
+        const drawn = buffer.drawShallow(prng.random());
+        try std.testing.expectEqual(@as(core.Tile, 512), drawn[0][0]);
+    }
+    shallow_half_weights = .{ 0, 1 };
+    for (0..64) |_| {
+        const drawn = buffer.drawShallow(prng.random());
+        try std.testing.expectEqual(@as(core.Tile, 1024), drawn[0][0]);
+    }
+    // `1,1` keeps the historical single draw over both halves.
+    shallow_half_weights = .{ 1, 1 };
+    var seen_shallow = false;
+    var seen_mid = false;
+    for (0..64) |_| {
+        const drawn = buffer.drawShallow(prng.random());
+        if (drawn[0][0] == 512) seen_shallow = true else seen_mid = true;
+    }
+    try std.testing.expect(seen_shallow and seen_mid);
 }
 
 test "drawRisk honours the bucket weights and stays uniform by default" {

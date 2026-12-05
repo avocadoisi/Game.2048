@@ -1336,6 +1336,24 @@ pub fn main(init: std.process.Init) !void {
         }
         nn.mid_min_empties = e;
     }
+    // Which half of the mid-depth pool a run draws from (#483): `GAME2048_SHALLOW_HALF="1,0"` is the
+    // 512..1024 half only, `"0,1"` the 1024..2048 half only, `"1,1"` (default) the recorded mix.
+    if (init.environ_map.get("GAME2048_SHALLOW_HALF")) |half| {
+        var parts = std.mem.splitScalar(u8, half, ',');
+        const first = std.fmt.parseInt(usize, parts.next() orelse "", 10) catch {
+            std.debug.print("GAME2048_SHALLOW_HALF must be `shallow,mid`, got `{s}`\n", .{half});
+            return;
+        };
+        const second = std.fmt.parseInt(usize, parts.next() orelse "", 10) catch {
+            std.debug.print("GAME2048_SHALLOW_HALF must be `shallow,mid`, got `{s}`\n", .{half});
+            return;
+        };
+        if (first > 8 or second > 8 or (first == 0 and second == 0)) {
+            std.debug.print("GAME2048_SHALLOW_HALF weights are 0..8 and not both zero, got `{s}`\n", .{half});
+            return;
+        }
+        nn.shallow_half_weights = .{ first, second };
+    }
     const lr_decay: f64 = 1 - lr_end;
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
