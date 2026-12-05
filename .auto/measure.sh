@@ -83,14 +83,18 @@ arm_run() { # arm variant
     # pools, re-record *both* start classes from that model, then fine-tune a second `games` from it on
     # the refreshed starts. It costs two passes of games and one extra recording pass, so the secondary
     # time metric is what decides whether it pays.
-    if [[ "${arm_pipeline:-}" == twopass ]]; then passes=2; fi
+    # `PIPELINE=restart` (#479) runs a second stint of the same length from the stint-1 model with the
+    # lr schedule restarted, so the decayed tail of pass 1 is followed by a fresh 3e-4 -> 10% anneal
+    # instead of the near-zero steps that make a longer single stint worse (#457). No recording pass:
+    # the pools stay as they are, which is the only difference from `twopass`.
+    if [[ "${arm_pipeline:-}" == twopass || "${arm_pipeline:-}" == restart ]]; then passes=2; fi
     local pass pass_dump=$dump
     local pass_shallow=$shallow
     for ((pass = 1; pass <= passes; pass++)); do
       # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
       env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_RESTART_RAMP="$arm_ramp" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
         zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
-      if [[ "$passes" -eq 2 && "$pass" -eq 1 ]]; then
+      if [[ "${arm_pipeline:-}" == twopass && "$pass" -eq 1 ]]; then
         cp "$target" "$target.pass1"
         # Only the shallow class is re-recorded, and only the `dump` family saves the buffers: the save
         # block lives inside `if (is_dump)`, so a `riskmix` run writes neither file, and the family is
