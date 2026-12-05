@@ -1675,6 +1675,25 @@ pub fn main(init: std.process.Init) !void {
         });
     }
     // The initial snapshot is the starting net; the first batch trains against it.
+    // `GAME2048_TARGET_EVERY=N` (#489): refresh a frozen copy of the net every N merged batches and use it
+    // for the bootstrap, on any variant. The mix trainer needs this for `GAME2048_TARGET=search2`, whose
+    // leaf values chase the live net; `tnet` is the variant that always does this.
+    var search_sync = false;
+    if (!is_tnet) {
+        if (init.environ_map.get("GAME2048_TARGET_EVERY")) |n| {
+            const every = std.fmt.parseInt(usize, n, 10) catch {
+                std.debug.print("GAME2048_TARGET_EVERY must be a positive integer, got `{s}`\n", .{n});
+                return;
+            };
+            if (every == 0) {
+                std.debug.print("GAME2048_TARGET_EVERY must be a positive integer, got 0\n", .{});
+                return;
+            }
+            search_sync = true;
+            target_sync = TargetSync.init(&net, every);
+            opts.target_net = &target_sync.net;
+        }
+    }
     if (is_tnet) target_sync = TargetSync.init(&net, target_every);
     // Optimistic initialization only rescales the random init, so it stays out of `nn.Options`.
     if (is_oi) nn.scaleInit(&net, 4) else if (is_oi16) nn.scaleInit(&net, 16);
@@ -1761,7 +1780,7 @@ pub fn main(init: std.process.Init) !void {
                 if (!nn.weightsFinite(&net)) return diverged(g + games, train_games, weights_path);
                 // Refresh only after the merged batch is complete: every game in it saw the
                 // same target, and no thread observed a half-written copy.
-                if (is_tnet) target_sync.afterBatch(&net);
+                if (is_tnet or search_sync) target_sync.afterBatch(&net);
                 if ((g + games) % ckpt_every == 0) {
                     std.debug.print("train {d}/{d} last game score {d}\n", .{ g + games, train_games, last_score });
                     if (ckpt_every == 5000) {

@@ -4402,7 +4402,11 @@ fn tdBootstrap(net: *const Net, next: Pick, spawned: GameState, opts: Options, n
             valueOf(net, next.after)
         else
             next.value,
-        .search2 => search2Value(.{ .single = net }, symState(spawned, next_sym), sharedValueCache(), opts.sym_leaf),
+        // A frozen target prices the search leaves too (#489): with the live net the 2-ply target chases
+        // itself, because every improvement raises the value the next update aims at, so `search2` on the
+        // mix trainer diverged at 112..360 games. With `target_net` set the search is evaluated by the
+        // frozen copy and the loop has the brake `tnet` gives the plain TD target.
+        .search2 => search2Value(.{ .single = opts.target_net orelse net }, symState(spawned, next_sym), sharedValueCache(), opts.sym_leaf),
     };
 }
 
