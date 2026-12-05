@@ -466,3 +466,10 @@ pool provenance, band) is now measured.
 Seeds 5 6 7 on the identical kept recipe: 147,955.1 / 286 reach8192 vs seeds 2 3 4: 150,274.1 / 295
 (same tape, same move counts within 0.5%). So the headline is a favourable draw of the seeds, not a
 level; the fix is a wider soup, not another knob. Next: 6 seeds (2..7) in one arm.
+
+## Trap: `nn 200` trains the shipped weights
+A bare `nn <games>` (or any partial argument list) trains with the default variant and the default
+`weights_path`, which is `ai/solver/nn_weights.bin` — the shipped net. That is what killed control in
+#479 (both arms dead at 8.1k / 8.65k, last game score 12). Restored with `git checkout --
+ai/solver/nn_weights.bin`; verified 137,266.8 on one 40-game range, which is the historical number.
+Never hand a short command line to the binary; the full list or nothing.
