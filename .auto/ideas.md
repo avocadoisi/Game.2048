@@ -493,3 +493,10 @@ Two-tape mean, identical recipe: three seeds **150,296.7** (150,274.1 / 150,319.
 **147,757.7** (150,813.7 / 144,701.7). So #477's 150,813.7 was tape luck and the honest level of the
 recipe is **150.3k**, unchanged since #456. The runner's best pointer still reads 150,813.7 and will
 stay until an arm beats it on the mean; future arms should be read against 150,296.7.
+
+## Search targets need a brake (#484, #485, 2026-12-05)
+- `GAME2048_SELFPLAY=p2` (train on the boards the served 2-ply policy visits): 128,150.7 vs 148,097.1, 2,358 s vs 17 s. The play
+  distribution is not the gap; 2-ply play also costs ~140x the wall clock for 2x the moves.
+- `GAME2048_TARGET=search2` (bootstrap from the 2-ply value): stable at 200 games, `error: Diverged` at 5,000 with lr 1e-4
+  (and at 112/200 with 3e-4). The target scale grows with the net, so the loop has positive feedback and no brake.
+  Reopening this needs a target network (`Options.target_net` exists, no env knob) plus a stability study — a project, not an arm.
