@@ -510,3 +510,13 @@ stay until an arm beats it on the mean; future arms should be read against 150,2
 - verification of the kept recipe (#488): 150,274.1 / 150,319.2, bit-identical to the earlier measurement, so the
   two-tape instrument is reproducible to the point. The runner's best pointer (150,813.7, #477) is retracted; the
   honest level is 150,296.7 and the log now says so twice.
+
+## Learn-from-search is closed: the target is seed-fragile even with a brake (#489, #490)
+- `GAME2048_TARGET_EVERY=N` freezes a copy of the net every N merged batches and prices `search2` leaves with it
+  (`tdBootstrap`'s search arm now uses `opts.target_net orelse net`).
+- seed 1 at lr 3e-4 and 1e-4 trained 5,000 games clean (200-229 s, 6.2-7.1M moves) in a manual probe, but in the
+  harness seed 2 hit `error: Diverged` at **both** 3e-4 and 1e-4. So the divergence is not only the moving target
+  and not only the step size: the 2-ply target's scale exceeds what the warm start expects, and one seed in three
+  blows past |w| > 1e6 inside the budget.
+- A trustworthy version needs value normalisation or a hard target clamp (`opts.clamp` exists, no env knob), not a
+  sync interval. Until then: train on the one-ply value (TD(0)), which is measured best anyway (#438/#470).
