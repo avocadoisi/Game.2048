@@ -451,3 +451,8 @@ already spent late, so re-weighting only starves the mid boards the mix delibera
 ## #472: batch 6 confirmed from below as well
 batch 4 -> 148,913.7 / 288 at 21.3 s (more steps, same data, slower). 6 is the local optimum with
 10 closed above and 4 below, so the merged batch is fully mapped at this recipe.
+
+## #473: the uniform deep-bucket draw is not a lever
+2048 : 4096 : 8192+ = 1 : 1 : 2 -> 147,996.0 / 287 (7.05M moves) vs 150,274.1 / 295. Leaning the
+draw on the 8192+ bucket shortens games but starves the 4096 class, so the three bucket shares are at
+their optimum; `GAME2048_RISK_WEIGHTS` stays as an inert surface (default 1,1,1, bit-identical).
