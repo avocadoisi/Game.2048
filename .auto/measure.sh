@@ -119,11 +119,20 @@ arm_run() { # arm variant
   line=$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | tail -1)
   printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')"
   printf 'METRIC training_moves_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/')"
-  # holdout score of the produced model, on the same spawn tape for both arms
-  # shellcheck disable=SC2086 # a build flag may be empty or a single -Dword
-  zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$eseed" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm.log"
-  local score reach
-  score=$(grep -o 'avg score=[0-9.]*' "/tmp/game2048-mix-eval-$arm.log" | tail -1 | cut -d= -f2)
+  # Holdout score of the produced model, on the same spawn tape for both arms. `EVAL_SEEDS` (#482)
+  # plays the same 320-game block on several tapes and averages them: a single 320-game tape carries
+  # 1.4-2.1k of sampling error, and two artifacts of the same recipe can differ by 6k on one tape while
+  # agreeing on another, so the primary metric is the mean over the tapes (each tape is disjoint, so the
+  # mean is one measurement of the artifact, not of the tape).
+  local score reach tapes=${EVAL_SEEDS:-$eseed} tape scores=() i=0
+  for tape in $tapes; do
+    i=$((i + 1))
+    # shellcheck disable=SC2086 # a build flag may be empty or a single -Dword
+    zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm-$i.log"
+    scores+=("$(grep -o 'avg score=[0-9.]*' "/tmp/game2048-mix-eval-$arm-$i.log" | tail -1 | cut -d= -f2)")
+  done
+  score=$(printf '%s\n' "${scores[@]}" | awk '{s+=$1; n+=1} END {printf "%.1f", s/n}')
+  cp "/tmp/game2048-mix-eval-$arm-1.log" "/tmp/game2048-mix-eval-$arm.log"
   reach=$(grep -o 'reach4096=[0-9]*/[0-9]* reach8192=[0-9]*/[0-9]*' "/tmp/game2048-mix-eval-$arm.log" | tail -1)
   printf 'METRIC score_%s=%s\n' "$arm" "$score"
   eval "score_$arm=\$score"

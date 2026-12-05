@@ -473,3 +473,17 @@ A bare `nn <games>` (or any partial argument list) trains with the default varia
 #479 (both arms dead at 8.1k / 8.65k, last game score 12). Restored with `git checkout --
 ai/solver/nn_weights.bin`; verified 137,266.8 on one 40-game range, which is the historical number.
 Never hand a short command line to the binary; the full list or nothing.
+
+## #481: distillation into a wider net does not transfer
+A 3-ply teacher priced all 65,535 deep pool boards in 42 s, and 11.7M regression steps fit a 192x48 net
+to those labels in 127 s (`dson`, teacher file = `<dump>.tch`, `distill_every 1`), yet play stays at
+15.0k at 0.5M and 12M steps: only deep boards are labelled, so the early game is arbitrary and the fit
+never gets rank-accurate enough for 1-ply play. Fine-tuning that net with the mix collapsed to 2.4k
+(237k moves). Closed until someone writes a distillation loss schedule; the from-scratch capacity
+measurement (+12% at equal games, #452) stands unbuilt.
+
+## #482: one 320-game tape is not the instrument
+The six-seed soup scored 150,813.7 on tape 29000 and 144,701.7 on tape 29320 (same artifact, same
+board), while the three-seed soup scored 150,274.1 / 150,319.2. A single-tape metric therefore rewards
+tape luck, which is exactly what "do not overfit the benchmark" forbids. `.auto/measure.sh` now takes
+`EVAL_SEEDS` (space-separated) and reports the mean over the tapes as `score_320g`.
