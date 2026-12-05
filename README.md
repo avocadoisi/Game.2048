@@ -155,6 +155,11 @@ zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 \
 39,697。得点は 130,000〜180,000 に 30/40 局が入る（旧 64/32 net の行より手数が長く、1 手あたりの
 コストも約 2 倍）。
 
+> 同梱 net は 2026-12-05 に差し替えた（[docs/solver-history.md](docs/solver-history.md) の #493）。
+> 下の表とこの段落の `nn` / `nn2` / `nn3` 行は**差し替え前の net** の数字なので、強さの目安としては
+> 1 段低く読む。取り直しは `zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 nn,nn2,nn3`
+> （3-ply の行は 1 時間以上かかる）。
+
 | 手法 | avg score | 到達 | 速度 (games/s) |
 |---|---:|---:|---:|
 | `nn3`（committed weights, 3-ply） | 147,279 | 8192 | 0.02 |
