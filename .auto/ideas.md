@@ -461,3 +461,8 @@ their optimum; `GAME2048_RISK_WEIGHTS` stays as an inert surface (default 1,1,1,
 2048 : 4096 : 8192+ = 2 : 1 : 1 -> 147,688.6 / 292 (8.06M moves, longer games). With #473 that closes
 both directions, so 1:1:1 is the optimum and every input of the mix (share, restart, bucket balance,
 pool provenance, band) is now measured.
+
+## #476: the three-seed average still has ~2.3k of seed luck
+Seeds 5 6 7 on the identical kept recipe: 147,955.1 / 286 reach8192 vs seeds 2 3 4: 150,274.1 / 295
+(same tape, same move counts within 0.5%). So the headline is a favourable draw of the seeds, not a
+level; the fix is a wider soup, not another knob. Next: 6 seeds (2..7) in one arm.
