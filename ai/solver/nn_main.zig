@@ -1252,6 +1252,37 @@ fn parseSeedRanges(arg: ?[]const u8) ?u32 {
     return std.fmt.parseInt(u32, a, 10) catch null;
 }
 
+/// The board game `i` of an eval row starts from: the rung pool board when the row plays from the
+/// pool, else the two-tile opening its own seed produces. `scripts/stage-stats.py` pairs two traces on
+/// this board, so it has to be the board the game really played from, not a pool board a row ignored.
+fn startBoard(spec: EvalRowSpec, starts: ?[]const core.Board, eval_seed: u64, i: usize) core.Board {
+    if (starts) |pool| {
+        if (spec == .nn) return pool[i];
+    }
+    var prng = std.Random.DefaultPrng.init(eval_seed + i);
+    return core.GameState.gameStart(prng.random()).board;
+}
+
+/// FNV-1a over the 16 tiles, low byte first, so the value does not depend on the host byte order.
+fn boardHash(board: core.Board) u64 {
+    var hash: u64 = 0xcbf29ce484222325;
+    for (board) |row| for (row) |tile| {
+        var value = tile;
+        for (0..@sizeOf(core.Tile)) |_| {
+            hash ^= value & 0xff;
+            hash *%= 0x100000001b3;
+            value >>= 8;
+        }
+    };
+    return hash;
+}
+
+/// One `GAME2048_EVAL_TRACE=1` line. `h` stays last: the fields before it are parsed by position and
+/// by name in `scripts/stage-eval.sh` and `scripts/stage-stats.py`.
+fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d}", .{ i, result.max_tile, result.score, result.moves, hash }) catch unreachable;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     // `zig build nn` without `--` used to run the defaults (2000 games, write weights_path = the shipped
@@ -2186,7 +2217,11 @@ pub fn main(init: std.process.Init) !void {
         }
         if (has_timeout) return evalTimeLimitResults(r.name, res_all, opts.game_time_limit_ns.?, allow_extension, extended_time);
         if (nn.trace_eval) {
-            for (res_all, 0..) |result, i| std.debug.print("trace i={d} best={d} score={d} moves={d}\n", .{ i, result.max_tile, result.score, result.moves });
+            var buf: [128]u8 = undefined;
+            for (res_all, 0..) |result, i| {
+                const board = startBoard(r.spec, rung_starts, eval_seed, i);
+                std.debug.print("{s}\n", .{traceLine(&buf, i, result, boardHash(board))});
+            }
         }
         stats.rangeTotals(nn.PlayResult, Eval, r, res_all, eval_games);
         r.elapsed_ns = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
@@ -3221,4 +3256,32 @@ test "clip puts the cap in the field its mode names (#315)" {
     const norm = try buildClip(&norm_ctx);
     try std.testing.expectEqual(@as(f64, 0.25), norm.grad_clip);
     try std.testing.expectEqual(@as(f64, 0), norm.step_clip);
+}
+
+test "the trace line carries the start board hash as its last field (#411)" {
+    var buf: [128]u8 = undefined;
+    const result = nn.PlayResult{ .score = 123_456, .max_tile = 8192, .moves = 4321 };
+    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42", traceLine(&buf, 7, result, 42));
+}
+
+test "the start board hash is fnv1a over the 16 tiles, low byte first (#411)" {
+    const board: core.Board = .{ .{ 2, 0, 0, 0 }, .{ 0, 4, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 1024 } };
+    try std.testing.expectEqual(@as(u64, 11059496608130613263), boardHash(board));
+    try std.testing.expectEqual(@as(u64, 13380826962402805797), boardHash(std.mem.zeroes(core.Board)));
+    // the same tiles in other cells are another board
+    const moved: core.Board = .{ .{ 4, 0, 0, 0 }, .{ 0, 2, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 1024 } };
+    try std.testing.expectEqual(@as(u64, 5905060378576134447), boardHash(moved));
+}
+
+test "the hashed board is the one the game started from (#411)" {
+    const pool: []const core.Board = &.{.{ .{ 2, 0, 0, 0 }, .{ 0, 4, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 1024 } }};
+    const nn_row: EvalRowSpec = .{ .nn = .{ .mode = .deep } };
+    try std.testing.expectEqual(boardHash(pool[0]), boardHash(startBoard(nn_row, pool, 1000, 0)));
+
+    var prng = std.Random.DefaultPrng.init(1000);
+    const opening = boardHash(core.GameState.gameStart(prng.random()).board);
+    try std.testing.expectEqual(opening, boardHash(startBoard(nn_row, null, 1000, 0)));
+    // an expectimax row ignores the pool, so it starts from the opening its own seed produces
+    try std.testing.expectEqual(opening, boardHash(startBoard(.{ .expectimax = 2 }, pool, 1000, 0)));
+    try std.testing.expect(boardHash(startBoard(nn_row, null, 1000, 1)) != opening);
 }
