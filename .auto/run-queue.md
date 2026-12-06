@@ -1,0 +1,79 @@
+# run 待ちキュー
+
+CPU を使う検証・学習・計測は **1 本ずつ**回す（`.pi/skills/tdd-2048/SKILL.md` の「Parallel implementation, serial
+measurement」、`docs/measurement.md`）。コード修正は worktree で並列に進め、ここに積んだ run は順番に回す。
+issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメントに残す（`docs/issues.md`）。
+
+## ルール
+
+- 1 本ずつ。並列にしない（wall と ms/move が意味を失う）。始める前に `uptime` で負荷を見る。
+- 学習は 4 時間上限、候補 1 件につき学習 2 回・最終評価 1 セット（#336、`docs/measurement.md`）。
+- 回したら採否と数値を issue に残し、`train:wait` を外す（close するなら先に外す）。
+- 前提のコードが merge するまで回さない。前提が崩れたらこの表を直す。
+
+## 1. すぐ回せる（コードは main に入済み）
+
+| issue | 種別 | 回すもの | 前提 |
+| --- | --- | --- | --- |
+| #454 | 検証 | `scripts/rung-chain.sh ai/solver/nn_weights.bin /tmp/game2048-risk-v2.dmp`（80 局 paired、連鎖予測 vs フル実測、reach8192 ±2pp） | #412 の merge 後が望ましい（rung 8192 の開始盤面に 16384+ が混じると到達が自動成功になる） |
+| #448 | 計測 | `nn.zig` の slow 60 本を `zig build test -Dtest-filter <name>` で 1 本ずつ計時し、`docs/measurement.md` に表を足す | なし（`nn_slow_test.zig` への分割は実装フェーズ） |
+| #443 | 検証 | `zig build wasm -Doptimize=ReleaseFast` + `scripts/wasm-smoke.mjs`（`.reach` の形式検査） | `policy_info` と smoke は実装済みに見える。差分を確認して、残りが docs だけなら run 不要で close 候補 |
+
+## 2. コード merge 後に回す検証
+
+| issue | 種別 | 回すもの | 前提 |
+| --- | --- | --- | --- |
+| #449 | 検証 | 既定レシピ（5,000 局 × seed 2/3/4）の重みが bit-identical か（`ARM=control ./.auto/measure.sh` の成果物 SHA-256）、holdout 150,274.1 / 150,319.2 | 4 ノブ削除の merge |
+| #445 | 検証 | 同上（`ft2` と `deep_*` 削除後） | 削除の merge |
+| #432 | 検証 | `zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 nn,nn2`（直列と全 run 一致、wall を README / `docs/measurement.md` に反映） | root pool 修正の merge |
+| #451 | 検証 | `/tmp/nn_avg.py` が無い状態で 3 seed screen（`ARM=control ./.auto/measure.sh` / `.auto/soup.sh`）が通る | `scripts/nn_avg.py` の merge |
+| #414 | 計測 | 3,250 局 1 run の実現分布（`METRIC start_<band>_<tile>_<empties>=n`） | 実装の merge |
+| #413 | 学習 | reservoir 版 pool と現行 pool の A/B（3,250 局 × seed 2/3/4、320 局 holdout） | 実装の merge |
+| #418 | 検証 | 同一 pool・seed・重みで 40 局の通常実行 / early stop が一致、`4096 -> 8192` 160 局の wall 削減 | 実装の merge |
+| #409 | 検証 | rung 2048 の `total` がフルゲーム `score_320g` を再現するか（70/30 net と shipped で検算、±2%） | 実装の merge（#416 と同時でもよい） |
+| #410 | 検証 | 過去の #496 / #497 の trace で、二値と moves 端点の verdict が食い違う事例を 1 つ示す | 実装の merge、trace の有無 |
+| #419 | 検証 | control の rung trace を fresh 2 回で byte 一致 → cache miss / hit で一致 → 鍵の要素を 1 つ変えると miss → 実 screen 3 本の hit 率と総 wall | 実装の merge |
+| #440 | 検証 | control arm を fresh 2 回で SHA-256 と評価行が一致 → cache hit で同じ数字 → 鍵の要素で miss → 連続 3 screen の wall | 実装の merge |
+| #423 | 検証 | 新 seed 方式で 1/2/4/8 スレッドの各ペアが bit-identical、20 ペアの pairw で 1 スレッドと 8 スレッドが一致し wall が 1/2 以下 | 実装の merge |
+| #424 | 検証 | 160 局 arc で dynamic の wall と CPU time（static 比）、各 game の trace / score / best / stage verdict の一致 | 実装の merge |
+
+## 3. 計測（measure）
+
+| issue | 回すもの | 前提 |
+| --- | --- | --- |
+| #408 | seen / unseen の 320 枚で `tail_score` と `reach8192` の差（1 アーム ≈150 s） | `EVAL_POOL != DUMP` の実装 |
+| #434 | `-Dnn-simd` / `-Dnn-f32` / `GAME2048_ROOT_THREADS=1` を軸ごとに `resume 30 ... 0,2` で回し ms/move の表、0.404 を再現する構成の特定 | なし |
+| #435 | `scripts/wasm-nn-bench.mjs` で `?workers=1` on/off の p50 / p95 / max、Chromium 1 局の score 一致と longest task | なし |
+| #421 | control / candidate 由来の 2 pool × 2 net の 2x2 表（ショート 40 局 → 必要なら 160 / 320） | #408 と整合 |
+| #426 | `max >= 8192` を終局まで記録し、角離脱イベントを分類（`avoidable` 200 個以上、または飽和の証明） | なし（#427 / #428 の前提） |
+
+## 4. 学習・探索（explore）
+
+| issue | 回すもの | 前提 |
+| --- | --- | --- |
+| #442 | kept soup と shipped を row 2 / row 9 の両方で 320 局（`zig build nn -Doptimize=ReleaseFast -- 0 40 <seed> 0 8 riskmix 30 <weights> 1 - <pool> 40 <row>`） | `/tmp/kept-150k.bin` の存在 |
+| #420 | 保存済み trace の offline replay（40 / 80 / 160 局の区画）→ 未使用 seed / pool で fixed-160 との verdict 一致 | trace の存在 |
+| #441 | 既存 320 局 trace の offline replay（truncated Wald SPRT、δ1 = +4k / +8k）→ live の early fail | trace の存在、#411 の結論 |
+| #433 | `phase_h4` と `phase_h4_mass` の 40 局 → `pairrow 8 <新row>` を 4 シード（row 8 の参照値を同じ 4 シードで先に取る） | 実装 |
+| #436 | rung 8192 の arc（`scripts/stage-eval.sh` の `8192:160`）と rung 2048 の `tail_score_320` を downgrade off/on で同じ pool・seed | 実装 |
+| #422 | f32 一層目の 2-cell LUT を opt-in microbench（ns/leaf、構築時間、メモリ、値・着手一致） | なし |
+| #429 | 2 盤面 packed leaves の microbench（ns/葉、bit 一致、1.3 倍未満ならそこで閉じる） | なし |
+| #425 | int8 SIMD leaf の kernel microbench（native / wasm、命令列、値誤差） | なし |
+| #415 | quota on/off の A/B（3,250 局 × seed 2/3/4、320 局 holdout） | 実装 |
+| #417 | MC target mix 0 / 50%（3,250 局 × seed 2/3/4、320 局 holdout） | #416 の実装 |
+| #438 | priority replay あり/なし（5,000 局 × seed 1 → 効けば seed 2/3/4 の 320 局 screen） | 実装 |
+| #439 | temporal coherence on/off（5,000 局 × seed 2/3/4、seed-paired 320 局 screen） | 実装 |
+| #437 | search2 target の 3 案 × 200 局（発散の有無）→ 生き残った案だけ 5,000 局 × seed 2/3/4 | 実装 |
+| #430 | per-move Adam（20k × adam_lr 1e-5 / 1e-4 / 1e-3、SGD 対照）→ 勝った点だけ 100k + `pairw` | 実装 |
+| #427 | 修復 start pool と multi-step target（ショート: 未使用の修復 pool で recovery@128 / 生存@128 → 本検証: full game 320 paired） | #426 の結果（`avoidable` イベント） |
+| #428 | potential-based shaping（報酬の総和・探索順位・terminal のテスト → ショート → full game 320 paired） | #426 の結果 |
+
+## 5. CPU 以外の待ち
+
+- #431: 人間上位（16384+）の棋譜集め。外部データ待ちで CPU は使わない。取れたら #426 の分類に渡す。
+
+## 6. コード側（run 不要）
+
+- 実行中（wave 1）: #447 `src/core.zig` / #452 `nn_main.zig` / #446 `nn.zig` / #432 `bench.zig`・`parallel.zig`・`nn.zig` / #451 `scripts/nn_avg.py`・`.auto`
+- 次波（同じファイルを触るので wave 1 の merge 後に 1 本ずつ）: #411・#412（`nn_main.zig` の trace + `scripts/stage-stats.py`）、#450・#444（`nn_main.zig`）、#445・#449・#448（`nn.zig` / `nn_main.zig` / `build.zig` / `gate.sh`）、#416（`nn.zig` の pool ヘッダ）
+- 判定待ち: #453（`scripts/record-bench.sh` を消すか残すか）、#443（実装済みの確認）
