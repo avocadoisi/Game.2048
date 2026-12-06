@@ -1384,12 +1384,8 @@ fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64, start_max: c
 const Env = struct {
     /// `GAME2048_LR_END`: where the linear decay lands.
     lr_end: f64 = 0.1,
-    /// `GAME2048_RESTART_RAMP`: the deep-start share at the last game.
-    restart_ramp: u8 = 0,
     /// `GAME2048_EXPSPAWN`: the expected-spawn target on the start-mix recipe.
     expected_spawn: bool = false,
-    /// `GAME2048_TAIL_ALPHA`: the late-game step weight added to whatever variant runs.
-    tail_alpha: f64 = 0,
     /// `GAME2048_ALLOW_SHIPPED_WRITE`: replace the shipped net on purpose.
     allow_shipped_write: bool = false,
     /// `GAME2048_SHALLOW_DUMP`: the mid-depth pool, and the file it came from.
@@ -1473,41 +1469,11 @@ fn readBootEnv(init: std.process.Init, env: *Env) EnvStop!void {
         }
         widen_from = widen_path;
     }
-    // Where the deep-start share lands at the last game (#466). The start mix is drawn per game from
-    // `restart_percent` and `shallow_percent`, so a ramp keeps their sum fixed and only shifts weight
-    // from the mid class into the deep one: 0 keeps the argv split for the whole run.
-    if (map.get("GAME2048_RESTART_RAMP")) |target| {
-        env.restart_ramp = try envInt(u8, "GAME2048_RESTART_RAMP", "a percentage in 0..100", target, "");
-        try envRange("GAME2048_RESTART_RAMP must be in 0..100, got {d}\n", env.restart_ramp <= 100, .{env.restart_ramp});
-    }
     // Expected-spawn target on the start-mix recipe (#470). The drawn spawn is the largest source of
     // variance in a TD target, and the mix trainer uses the same per-move update, so the average over
     // every spawn outcome is allowed there too.
     if (map.get("GAME2048_EXPSPAWN")) |on| {
         env.expected_spawn = !std.mem.eql(u8, on, "0");
-    }
-    // Late-game step weight on the start-mix recipe (#471). `tailw` has always been its own variant,
-    // i.e. plain path only; the weight itself is generic, so it can be read from the env and added to
-    // whatever variant is running. 0 keeps every run bit-identical.
-    if (map.get("GAME2048_TAIL_ALPHA")) |alpha| {
-        env.tail_alpha = try envFloat("GAME2048_TAIL_ALPHA", "a number in [0,16]", alpha, "");
-        try envRange("GAME2048_TAIL_ALPHA must be in [0,16], got {d}\n", env.tail_alpha >= 0 and env.tail_alpha <= 16, .{env.tail_alpha});
-    }
-    // Deep bucket weights (#473): the mix draws 2048 / 4096 / 8192+ checkpoints uniformly, which
-    // decides how deep the average start is. `GAME2048_RISK_WEIGHTS="1,1,2"` leans on 8192+.
-    if (map.get("GAME2048_RISK_WEIGHTS")) |risk_spec| {
-        var it = std.mem.splitScalar(u8, risk_spec, ',');
-        var weights: [nn.risk_bucket_count]usize = @splat(1);
-        for (0..nn.risk_bucket_count) |i| {
-            const field = it.next() orelse
-                return envRefuse("GAME2048_RISK_WEIGHTS needs {d} comma-separated weights\n", .{nn.risk_bucket_count});
-            weights[i] = try envInt(usize, "GAME2048_RISK_WEIGHTS", "non-negative integers", field, "");
-            try envRange("GAME2048_RISK_WEIGHTS entries must be 0..1000, got {d}\n", weights[i] <= 1000, .{weights[i]});
-        }
-        var sum: usize = 0;
-        for (weights[0..nn.risk_bucket_count]) |w| sum += w;
-        if (sum == 0) return envRefuse("GAME2048_RISK_WEIGHTS needs at least one non-zero weight\n", .{});
-        nn.risk_bucket_weights = weights;
     }
     // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
     // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
@@ -1575,13 +1541,6 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         } else {
             return envRefuse("GAME2048_TARGET must be td1 or search2, got `{s}`\n", .{t});
         }
-    }
-    // `GAME2048_NSTEP` (#438): on the start-mix families the window lives in the mix trainer, so the
-    // knob also works there; `validateOptions` rejects the shapes that path cannot feed.
-    if (map.get("GAME2048_NSTEP")) |n| {
-        const steps = try envInt(usize, "GAME2048_NSTEP", "an integer", n, "");
-        try envRange("GAME2048_NSTEP must be in 1..{d}, got {d}\n", steps >= 1 and steps <= nn.nstep_cap, .{ nn.nstep_cap, steps });
-        opts.nstep = steps;
     }
     // `GAME2048_SHALLOW_DUMP` is the mid-depth pool: a `riskdump` run with `GAME2048_SHALLOW_RECORD=1`
     // fills it, training reads it back with `GAME2048_SHALLOW_PERCENT`. Both pools live in one file
@@ -1965,16 +1924,6 @@ pub fn main(init: std.process.Init) !void {
         });
         return;
     }
-    // `restart_ramp` moves the deep share from the argv value to the ramp target over the run, keeping
-    // `restart_percent + shallow_percent` fixed so the opening share does not move (#466).
-    if (env.expected_spawn) opts.expected_spawn = true;
-    if (env.tail_alpha > 0) opts.tail_alpha = env.tail_alpha;
-    const rampBase: u8 = opts.restart_percent;
-    const rampTotal: u8 = @as(u8, @intCast(@as(u16, opts.restart_percent) + opts.shallow_percent));
-    if (env.restart_ramp > 0 and env.restart_ramp > rampTotal) {
-        std.debug.print("GAME2048_RESTART_RAMP must not exceed the start mix total {d}\n", .{rampTotal});
-        return;
-    }
     if (train_games > 0) {
         var rng = std.Random.DefaultPrng.init(train_seed);
         const start = std.Io.Clock.awake.now(init.io);
@@ -2015,15 +1964,7 @@ pub fn main(init: std.process.Init) !void {
             while (g < train_games) : (g += @min(batch_size, train_games - g)) {
                 const games = @min(batch_size, train_games - g);
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                var ramp_opts = opts;
-                if (env.restart_ramp > 0) {
-                    const delta: f64 = @as(f64, @floatFromInt(env.restart_ramp)) - @as(f64, @floatFromInt(rampBase));
-                    const deep_f: f64 = @as(f64, @floatFromInt(rampBase)) + delta * frac;
-                    const deep: u8 = @intFromFloat(@round(@max(0.0, @min(deep_f, @as(f64, @floatFromInt(rampTotal))))));
-                    ramp_opts.restart_percent = @min(deep, rampTotal);
-                    ramp_opts.shallow_percent = rampTotal - ramp_opts.restart_percent;
-                }
-                const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, ramp_opts);
+                const batch = try nn.trainBatchOpts(&net, train_seed, g, games, learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
                 last_score = batch.score;
                 total_moves += batch.moves;
 
@@ -2054,15 +1995,7 @@ pub fn main(init: std.process.Init) !void {
             for (0..train_games) |g| {
                 // linear decay to 10% of the start rate: big steps early, fine tuning late
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
-                var ramp_opts = opts;
-                if (env.restart_ramp > 0) {
-                    const delta: f64 = @as(f64, @floatFromInt(env.restart_ramp)) - @as(f64, @floatFromInt(rampBase));
-                    const deep_f: f64 = @as(f64, @floatFromInt(rampBase)) + delta * frac;
-                    const deep: u8 = @intFromFloat(@round(@max(0.0, @min(deep_f, @as(f64, @floatFromInt(rampTotal))))));
-                    ramp_opts.restart_percent = @min(deep, rampTotal);
-                    ramp_opts.shallow_percent = rampTotal - ramp_opts.restart_percent;
-                }
-                const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, ramp_opts);
+                const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
                 last_score = game.score;
                 total_moves += game.moves;
                 if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
