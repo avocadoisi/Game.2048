@@ -115,10 +115,13 @@ arm_run() { # arm variant
   # different basin from any single fine-tune, and mixing it in costs one more file in the average.
   if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
   if [[ "${arm_soup_start:-0}" == 1 ]]; then python3 /tmp/nn_avg.py "$out" "$arm_start" "$out"; fi
-  local line
-  line=$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | tail -1)
-  printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.* in ([0-9.]+) s .*/\1/')"
-  printf 'METRIC training_moves_%s=%s\n' "$arm" "$(printf '%s' "$line" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/')"
+  # Every stint counts: a two-pass pipeline trains `arm_games` twice per seed, so taking the last line
+  # would report half the cost (that is how `PIPELINE=restart` looked 2x cheaper than it was, #492).
+  local stints
+  stints=$(grep -c "trained $arm_games games," "/tmp/game2048-mix-$arm.log" || true)
+  printf 'METRIC training_stints_%s=%s\n' "$arm" "$stints"
+  printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | sed -E 's/.* in ([0-9.]+) s .*/\1/' | awk '{s+=$1; n+=1} END {printf "%.1f", s}')"
+  printf 'METRIC training_moves_%s=%s\n' "$arm" "$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/' | awk '{s+=$1; n+=1} END {printf "%.0f", s}')"
   # Holdout score of the produced model, on the same spawn tape for both arms. `EVAL_SEEDS` (#482)
   # plays the same 320-game block on several tapes and averages them: a single 320-game tape carries
   # 1.4-2.1k of sampling error, and two artifacts of the same recipe can differ by 6k on one tape while
