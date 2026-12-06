@@ -56,7 +56,7 @@ run_row() { # $1 = rung (0 = full game, i.e. the env must stay unset), prints th
   fi
   env "${rung_env[@]}" \
     zig build nn -Doptimize=ReleaseFast \
-    -- 0 "$games" "$seed" 0 "$ranges" "$variant" 30 "$weights" 1 - "$pool" 40 "$rows" >"$log" 2>&1 || {
+    -- 0 "$games" "$seed" 0 "$ranges" "$variant" 30 "$weights" 1 - "$pool" 40 "$rows" > "$log" 2>&1 || {
     echo "eval failed for rung $rung:" >&2
     tail -5 "$log" >&2
     rm -f "$log"
@@ -66,8 +66,8 @@ run_row() { # $1 = rung (0 = full game, i.e. the env must stay unset), prints th
   rm -f "$log"
 }
 
-field() { sed -E "s/.*$1=([0-9.]+).*/\1/" <<<"$2"; }
-count() { sed -E "s/.*reach$1=([0-9]+)\/.*/\1/" <<<"$2"; }
+field() { sed -E "s/.*$1=([0-9.]+).*/\1/" <<< "$2"; }
+count() { sed -E "s/.*reach$1=([0-9]+)\/.*/\1/" <<< "$2"; }
 pct() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", (b > 0 ? 100 * a / b : 0) }'; }
 
 declare -A score_of seconds_of r4096 r8192 r16384 total_of
@@ -76,7 +76,7 @@ for rung in $rungs; do
   row=$(run_row "$rung")
   score_of[$rung]=$(field 'avg score' "$row")
   seconds_of[$rung]=$(field elapsed "$row")
-  total_of[$rung]=$(sed -E 's/.*reach4096=[0-9]+\/([0-9]+).*/\1/' <<<"$row")
+  total_of[$rung]=$(sed -E 's/.*reach4096=[0-9]+\/([0-9]+).*/\1/' <<< "$row")
   r4096[$rung]=$(count 4096 "$row")
   r8192[$rung]=$(count 8192 "$row")
   r16384[$rung]=$(count 16384 "$row")
@@ -118,7 +118,7 @@ if [[ $full == 1 ]]; then
   f4096=$(count 4096 "$frow")
   f8192=$(count 8192 "$frow")
   f16384=$(count 16384 "$frow")
-  ftotal=$(sed -E 's/.*reach4096=[0-9]+\/([0-9]+).*/\1/' <<<"$frow")
+  ftotal=$(sed -E 's/.*reach4096=[0-9]+\/([0-9]+).*/\1/' <<< "$frow")
   fscore=$(field 'avg score' "$frow")
   printf '\nfull game, same %s games, same seed\n' "$games"
   printf '%-10s %10s %10s %8s\n' quantity predicted measured ratio
