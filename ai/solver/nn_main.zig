@@ -1248,6 +1248,12 @@ fn loadDump(dump: *nn.Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8
     std.debug.print("dump {s}: {d} deep afterstates\n", .{ path, dump.len });
 }
 
+/// The record a recorded pool carries about the run that wrote it, so an eval can refuse a pool from
+/// another generation. `train_games` is the count the run finished with: the pool is written after it.
+fn stampPool(dump: *nn.Dump, net: *const nn.Net, train_seed: u64, variant_label: []const u8, train_games: u32) void {
+    dump.recorder = .{ .weights_hash = nn.weightsHash(net), .train_seed = train_seed, .variant = variant_label, .games = train_games };
+}
+
 /// Mid-depth checkpoint pool for the shallow-start share. Same file format as `loadDump`, but the
 /// class is a range inside the file, not the whole buffer: a pool with no shallow entry is an error
 /// because the start share would silently fall back to openings.
@@ -2015,6 +2021,7 @@ pub fn main(init: std.process.Init) !void {
         if (spec.distill != .none) std.debug.print("distill: {d} teacher samples, {d} regression steps\n", .{ teachers.len, teachers.draws });
         if (spec.dump_io == .write) {
             const path = dump_path.?;
+            stampPool(&dump, &net, train_seed, variant_label, train_games);
             try dump.save(init.io, init.gpa, path);
             std.debug.print("dump: {d} deep afterstates ({d} dropped) -> {s}\n", .{ dump.len, dump.dropped, path });
             if (opts.shallow_dump_record) if (env.shallow_path) |shallow_file| {
@@ -2733,6 +2740,36 @@ test "usage text lists the restart variant" {
 test "usage text lists the dump variant and its dump_path slot" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "dump    (#159") != null);
     try std.testing.expect(std.mem.indexOf(u8, usage, "[dump_path]") != null);
+}
+
+test "a pool nn_main records reads back with the run that wrote it (#416)" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/pool.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    var board: core.Board = @splat(@splat(2));
+    board[0][0] = 4096;
+    board[3][3] = 0;
+    var dump: nn.Dump = .{};
+    dump.offer(board);
+
+    var prng = std.Random.DefaultPrng.init(11);
+    const net = nn.Net.init(prng.random());
+    stampPool(&dump, &net, 7, "riskdump", 5000);
+    try dump.save(io, std.testing.allocator, path);
+
+    var loaded: nn.Dump = .{};
+    try loaded.load(io, std.testing.allocator, path);
+    const record = loaded.provenance.?;
+    try std.testing.expectEqual(nn.weightsHash(&net), record.weights_hash);
+    try std.testing.expectEqual(@as(u64, 7), record.train_seed);
+    try std.testing.expectEqual(@as(u64, 5000), record.games);
+    try std.testing.expectEqualStrings("riskdump", std.mem.sliceTo(&record.variant, 0));
+    try std.testing.expectEqual(board, loaded.boardAt(0));
 }
 
 test "usage text lists the mstd variant" {
