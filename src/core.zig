@@ -72,6 +72,23 @@ pub const GameState = struct {
     }
 
     fn slideOne(self: *GameState, comptime direction: Direction) MoveResult {
+        return self.slideImpl(false, direction);
+    }
+
+    /// Slide for a board whose tiles are all powers of two, which is every board the search builds
+    /// (`spawnRandomTile` adds 2 or 4 and merges only double). Skips the per-cell power-of-two test
+    /// that `slide` keeps for callers holding arbitrary tile values.
+    pub fn slideTrusted(self: *GameState, direction: Direction) MoveResult {
+        return switch (direction) {
+            inline else => |d| self.slideTrustedOne(d),
+        };
+    }
+
+    fn slideTrustedOne(self: *GameState, comptime direction: Direction) MoveResult {
+        return self.slideImpl(true, direction);
+    }
+
+    fn slideImpl(self: *GameState, comptime trusted: bool, comptime direction: Direction) MoveResult {
         // Two passes over the four lines on purpose: packing all four keys first leaves four
         // independent table loads for the second pass, and a line merge is dominated by the load
         // (`row_table` is 192 KiB, so it comes from L2). Doing pack-merge-write per line instead
@@ -83,14 +100,20 @@ pub const GameState = struct {
             inline for (0..BoardSize) |offset| {
                 const p = cellAt(direction, line_index, offset);
                 const value = self.board[p.row][p.col];
-                dirty |= value & (value -% 1);
+                if (comptime trusted) {
+                    std.debug.assert(value == 0 or std.math.isPowerOfTwo(value));
+                } else {
+                    dirty |= value & (value -% 1);
+                }
                 const exp: u16 = @as(u4, @truncate(@ctz(value)));
                 key |= exp << @intCast(offset * 4);
             }
             keys[line_index] = key;
         }
         // A tile that is not a power of two, or one above 32768, cannot come from the table.
-        if (dirty != 0) return self.slideGeneralOne(direction);
+        if (comptime !trusted) {
+            if (dirty != 0) return self.slideGeneralOne(direction);
+        }
         inline for (keys) |key| {
             if (rowOverflows(key)) return self.slideGeneralOne(direction);
         }
@@ -110,54 +133,6 @@ pub const GameState = struct {
             }
             changed = changed or (row != key);
             // `1 << exp` with the exp == 0 slot subtracted back out: no branch for "no merge here".
-            score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
-                ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
-        }
-
-        self.score += score_delta;
-        return .{ .changed = changed, .spawned = false, .score_delta = score_delta };
-    }
-
-    /// Slide for a board whose tiles are all powers of two, which is every board the search builds
-    /// (`spawnRandomTile` adds 2 or 4 and merges only double). Skips the per-cell power-of-two test
-    /// that `slide` keeps for callers holding arbitrary tile values.
-    pub fn slideTrusted(self: *GameState, direction: Direction) MoveResult {
-        return switch (direction) {
-            inline else => |d| self.slideTrustedOne(d),
-        };
-    }
-
-    fn slideTrustedOne(self: *GameState, comptime direction: Direction) MoveResult {
-        var keys: [BoardSize]u16 = undefined;
-        inline for (0..BoardSize) |line_index| {
-            var key: u16 = 0;
-            inline for (0..BoardSize) |offset| {
-                const p = cellAt(direction, line_index, offset);
-                const value = self.board[p.row][p.col];
-                std.debug.assert(value == 0 or std.math.isPowerOfTwo(value));
-                const exp: u16 = @as(u4, @truncate(@ctz(value)));
-                key |= exp << @intCast(offset * 4);
-            }
-            keys[line_index] = key;
-        }
-        inline for (keys) |key| {
-            if (rowOverflows(key)) return self.slideGeneralOne(direction);
-        }
-
-        var changed = false;
-        var score_delta: u32 = 0;
-        inline for (0..BoardSize) |line_index| {
-            const key = keys[line_index];
-            const bytes = row_table[key];
-            const row: u16 = @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
-            const first: u8 = bytes[2] & 0xf;
-            const second: u8 = bytes[2] >> 4;
-            inline for (0..BoardSize) |offset| {
-                const exp: u4 = @truncate(row >> @intCast(offset * 4));
-                const p = cellAt(direction, line_index, offset);
-                self.board[p.row][p.col] = if (exp == 0) 0 else @as(Tile, 1) << exp;
-            }
-            changed = changed or (row != key);
             score_delta += ((@as(u32, 1) << @intCast(first)) - @intFromBool(first == 0)) +
                 ((@as(u32, 1) << @intCast(second)) - @intFromBool(second == 0));
         }
@@ -1180,6 +1155,61 @@ test "slide merges like move but never spawns" {
     try std.testing.expect(!result.spawned);
     try std.testing.expectEqual(@as(u32, 4), result.score_delta);
     try std.testing.expectEqual(@as(u32, 4), game.score);
+}
+
+test "slide takes the general path for tiles the table cannot encode" {
+    var odd = GameState{ .board = .{
+        .{ 3, 3, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    } };
+    const odd_result = odd.slide(.left);
+
+    try std.testing.expectEqual([BoardSize]Tile{ 6, 0, 0, 0 }, odd.board[0]);
+    try std.testing.expect(odd_result.changed);
+    try std.testing.expectEqual(@as(u32, 6), odd_result.score_delta);
+
+    var big = GameState{ .board = .{
+        .{ 32768, 32768, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    } };
+    const big_result = big.slide(.left);
+
+    try std.testing.expectEqual([BoardSize]Tile{ 65536, 0, 0, 0 }, big.board[0]);
+    try std.testing.expect(big_result.changed);
+    try std.testing.expectEqual(@as(u32, 65536), big_result.score_delta);
+}
+
+test "slide and slideTrusted agree on every line key, overflow rows included" {
+    for (0..65536) |key| {
+        var row_board: Board = std.mem.zeroes(Board);
+        var col_board: Board = std.mem.zeroes(Board);
+        for (0..BoardSize) |i| {
+            const exp: u4 = @truncate(key >> @intCast(i * 4));
+            const tile: Tile = if (exp == 0) 0 else @as(Tile, 1) << exp;
+            row_board[0][i] = tile;
+            col_board[i][0] = tile;
+        }
+        const cases = [_]struct { board: Board, direction: Direction }{
+            .{ .board = row_board, .direction = .left },
+            .{ .board = row_board, .direction = .right },
+            .{ .board = col_board, .direction = .up },
+            .{ .board = col_board, .direction = .down },
+        };
+        for (cases) |case| {
+            var general = GameState{ .board = case.board, .score = 7 };
+            var trusted = general;
+            const general_result = general.slide(case.direction);
+            const trusted_result = trusted.slideTrusted(case.direction);
+            try std.testing.expectEqual(general_result.changed, trusted_result.changed);
+            try std.testing.expectEqual(general_result.score_delta, trusted_result.score_delta);
+            try std.testing.expectEqual(general.board, trusted.board);
+            try std.testing.expectEqual(general.score, trusted.score);
+        }
+    }
 }
 
 test "mergeLine table matches the general path for every key, overflow rows included" {
