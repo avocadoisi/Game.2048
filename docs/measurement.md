@@ -108,3 +108,22 @@ with `c(2048->4096) = 1.0000`, `c(4096->8192) = 0.9375`, `c(8192->16384) = 0.012
   ヒットが 0〜1 回になりがち。**16384 の弧が本題のときだけ** `ARC_DEEP_GAMES=400`（~125 s）に上げる。
 - スコアは出せない（rung の対局は 0 点から始まる）ので、主指標は `tail_score_320` のまま。
   target 配分は**弧の指標**として併記する。
+
+## 2026-12-07: CI のテスト段は何分かかるか（#448）
+
+`scripts/gate.sh all` は 6 段（format / lint / **test** / **test-slow** / wasm / node tests）。実測は 2 通り:
+
+| 段 | キャッシュあり | キャッシュ無し（`--cache-dir /tmp/…`） | 内容 |
+| --- | ---: | ---: | --- |
+| `zig build test`（fast tier） | ~1 s | **9m28s** | 19 ターゲット / 478 本。コンパイルが約 2 分 × 19 本（並列）で支配的、run は合計 ~35 s |
+| `zig build test-slow` | 0.15 s | **2m51s** | 57 本。compile 1m + run 49s（最大の 1 本が 8s 級ではない） |
+| `zig build wasm -Doptimize=ReleaseFast` | — | **2m00s** | 2,427,952 B |
+| `node --test scripts/*.test.mjs` | 0.4 s | 0.4 s | 21 本 |
+| `scripts/gate.sh all` 全体 | **9m29s** | 約 15 分 | 上記の和 |
+
+- `docs/solver-history.md:1695` の「`zig build test` は約 50 分」は**古い**。Debug で 2 分 × 19 本の
+  コンパイルが並列に走るので、1 周は 10 分前後。CI の `timeout-minutes: 90` に対して余裕は 75 分以上。
+- `zig build test` を `-Dslow-tests=false` にしても早くならない（slow は別 root に移った）。pre-push が
+  軽いのは fast tier の **run** を省くのではなく、slow root を丸ごと走らせないから。
+- 58 → 57 本: `node table is cleared at the start of every top-level search (#263)` は `nn.zig:6347` に
+  同じ本文があり、そちらは private に触れるので slow root からは削除した（#458）。

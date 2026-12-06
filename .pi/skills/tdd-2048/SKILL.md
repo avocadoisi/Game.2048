@@ -11,7 +11,7 @@ Cycle and test discipline: `dev-philosophy`. Order of a change: `dev-workflow`.
 ## Commands
 
 - `zig build test` — every fast unit test, 19 targets (each also has its own `zig build test-<name>` step). CI runs it through `gate.sh all`
-- `zig build test-slow` — the 58 slow full-game/training regression tests, in their own root `ai/solver/nn_slow_test.zig` (imports `nn`, same options as `test-nn`). `gate.sh all` runs `test` and `test-slow`; `scripts/gate.test.mjs` pins that `all` calls both
+- `zig build test-slow` — the 57 slow full-game/training regression tests, in their own root `ai/solver/nn_slow_test.zig` (imports `nn`, same options as `test-nn`). `gate.sh all` runs `test` and `test-slow`; `scripts/gate.test.mjs` pins that `all` calls both
 - `zig build test -Dslow-tests=false` — fast tier: skips the slow regression tests that still live in the other roots (each returns `error.SkipZigTest`). This is what pre-push runs (`gate.sh push`)
 - `zig build run` — play · `zig build run -- serve 8080` — HTTP server
 - Zig **0.17.1** (`build.zig` uses `addPassthruArgs`; `std.Io`). `zig version` before building

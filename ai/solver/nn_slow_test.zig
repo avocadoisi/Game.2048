@@ -39,7 +39,6 @@ const default_move_cap = nn.default_move_cap;
 const Options = nn.Options;
 const validateOptions = nn.validateOptions;
 const Priority = nn.Priority;
-const dump_min_tile = nn.dump_min_tile;
 const Dump = nn.Dump;
 const trainGame = nn.trainGame;
 const trainGameOpts = nn.trainGameOpts;
@@ -123,27 +122,6 @@ test "deep3 returns only legal moves on random boards" {
             }
         }
     }
-}
-
-test "node table is cleared at the start of every top-level search (#263)" {
-    if (!nn.slow_tests) return error.SkipZigTest;
-    const weights = try parse(@embedFile("nn_weights.bin"));
-    const vfn: Value = .{ .single = &weights };
-    var cache: ValueCache = .{};
-    var stats: Stats = .{};
-    const table = sharedNodeCache();
-    // a depth no 3-ply search can store, so only the per-search clear can remove it
-    const stale = NodeCache.keyFor(late_board.board, .value, 200, 1);
-    table.put(stale, .{ .value = 123 });
-    _ = bestMoveWithCacheValueOpts(vfn, mid_board, .deep3, &stats, &cache, .{ .node_tt = true });
-    try std.testing.expect(table.get(stale, &stats) == null);
-
-    // explicit off: no probes and no clear, so the table is untouched
-    table.put(stale, .{ .value = 123 });
-    var off_stats: Stats = .{};
-    _ = bestMoveWithCacheValueOpts(vfn, mid_board, .deep3, &off_stats, &cache, .{ .node_tt = false });
-    try std.testing.expectEqual(@as(u64, 0), off_stats.node_probes);
-    try std.testing.expectEqual(@as(f64, 123), table.get(stale, &off_stats).?.value);
 }
 
 test "node cache keeps the chosen move along a game (#263/#266)" {
@@ -492,7 +470,7 @@ test "dump_record leaves the weights and the rng consumption unchanged" {
     try std.testing.expectEqual(recorded.score, again.score);
     try std.testing.expectEqual(recorded.moves, again.moves);
     // a fresh net stays shallow, so most games record nothing; whatever it does record must be deep enough
-    for (0..dump.len) |i| try std.testing.expect(core.maxTile(dump.boardAt(i)) >= dump_min_tile);
+    for (0..dump.len) |i| try std.testing.expect(core.maxTile(dump.boardAt(i)) >= nn.dump_min_tile);
 }
 
 test "explore plays random legal moves and explore 0 keeps the greedy game (#224)" {
@@ -556,10 +534,10 @@ test "ft2 mixes one deep draw per self-play step and is deterministic" {
     var plain_net = a;
     var dump: Dump = .{};
     var first: Board = @splat(@splat(0));
-    first[0][0] = dump_min_tile;
+    first[0][0] = nn.dump_min_tile;
     first[0][1] = 4;
     var second: Board = @splat(@splat(0));
-    second[2][2] = dump_min_tile * 2;
+    second[2][2] = nn.dump_min_tile * 2;
     second[3][0] = 2;
     dump.append(first);
     dump.append(second);
@@ -589,7 +567,7 @@ test "restart games are deterministic and start from a deep position" {
     var plain_net = a;
     var dump: Dump = .{};
     var stored: Board = @splat(@splat(0));
-    stored[0][0] = dump_min_tile;
+    stored[0][0] = nn.dump_min_tile;
     stored[0][1] = 128;
     dump.append(stored);
 

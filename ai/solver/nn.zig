@@ -1382,7 +1382,7 @@ pub const NodeCache = struct {
         };
     }
 
-    fn keyFor(board: Board, kind: NodeKind, depth: u8, cprob: f64) Key {
+    pub fn keyFor(board: Board, kind: NodeKind, depth: u8, cprob: f64) Key {
         return .{
             .cells = cellsOf(board),
             .cprob = if (cprobRelevant(kind, depth)) cprob else 0,
@@ -1800,7 +1800,7 @@ pub const Search = struct {
         return self.valueResultChildren(state.board, &children, &results, depth, cprob);
     }
 
-    fn value(self: *Search, state: GameState, depth: u8, cprob: f64) f64 {
+    pub fn value(self: *Search, state: GameState, depth: u8, cprob: f64) f64 {
         return self.valueResult(state, depth, cprob).value;
     }
 
