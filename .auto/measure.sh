@@ -28,6 +28,7 @@ share=${SHARE:-30}
 games=${GAMES:-5000}
 eseed=${EVAL_SEED:-29000}
 eranges=${EVAL_RANGES:-8}
+arc_pool=${ARC_POOL:-${DUMP:-/tmp/game2048-risk-v2.dmp}}
 
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
@@ -166,7 +167,6 @@ if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$scor
 if [[ "${ARC:-1}" == 1 && -f /tmp/game2048-mix-score-candidate.bin && -f /tmp/game2048-mix-score-control.bin ]]; then
   arc_log=/tmp/game2048-arc.log
   arc_stages=${ARC_STAGES:-2048:40 4096:160}
-  arc_pool=${ARC_POOL:-$d}
   if METRICS=1 STAGES="$arc_stages" RANGES="$eranges" POOL="$arc_pool" \
     ./scripts/stage-eval.sh /tmp/game2048-mix-score-candidate.bin /tmp/game2048-mix-score-control.bin "$arc_pool" > "$arc_log" 2>&1; then
     printf 'METRIC arc_verdict=1\n'
@@ -174,5 +174,20 @@ if [[ "${ARC:-1}" == 1 && -f /tmp/game2048-mix-score-candidate.bin && -f /tmp/ga
     printf 'METRIC arc_verdict=0\n'
   fi
   grep -E '^METRIC ' "$arc_log" | sed 's/^METRIC stage_eval_seconds=/METRIC arc_seconds=/' || true
+fi
+# Target-allocation arc block (#457): the same seconds spent as #455's `target` plan -- a minimal block
+# at rung 2048/4096 and the rest at rung 8192. At a 120 s budget this resolves P(16384) about 2.5-3x
+# better than a full game and P(8192) about 0.4x, so it is the deep-arc instrument, not a score. Read the
+# two arms side by side: `arc8192_320` is the 4096->8192 conditional, `arc16384_320` the 8192->16384 one.
+if [[ "${ARC_TARGET:-1}" == 1 ]]; then
+  for arc_arm in control candidate; do
+    arc_weights=/tmp/game2048-mix-score-$arc_arm.bin
+    [[ -f $arc_weights ]] || continue
+    PLANS=target METRIC=1 BUDGET="${ARC_BUDGET:-120}" PILOT="${ARC_PILOT:-4}" \
+      MIN_RUNG_GAMES="${ARC_RUNG4_GAMES:-80}" DEEP_GAMES="${ARC_DEEP_GAMES:-160}" \
+      RANGES="$eranges" POOL="$arc_pool" \
+      ./scripts/rung-budget.sh "$arc_weights" "$arc_pool" 2>/dev/null \
+      | sed -E "s/^METRIC arc8192_target=/METRIC arc8192_$arc_arm=/; s/^METRIC arc16384_target=/METRIC arc16384_$arc_arm=/" || true
+  done
 fi
 exit 0
