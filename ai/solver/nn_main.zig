@@ -913,6 +913,10 @@ fn loadTeachers(buffer: *nn.Teachers, io: std.Io, gpa: std.mem.Allocator, path: 
 /// Starting net for `main`: `weights_path` when resuming (or eval-only), otherwise a random init
 /// from `train_seed`. Returns whether the file was loaded.
 fn startNet(net: *nn.Net, io: std.Io, gpa: std.mem.Allocator, train_games: u32, from_file: bool, train_seed: u64, weights_path: []const u8) !bool {
+    if (widen_from) |widen_path| {
+        net.* = try nn.loadWidened(io, gpa, widen_path, widen_h1, widen_h2);
+        return true;
+    }
     if (train_games == 0 or from_file) {
         try nn.load(net, io, gpa, weights_path);
         return true;
@@ -921,6 +925,11 @@ fn startNet(net: *nn.Net, io: std.Io, gpa: std.mem.Allocator, train_games: u32, 
     net.* = nn.Net.init(init_rng.random());
     return false;
 }
+
+/// Narrow file to expand into this net's width (#498), and the width it was written at.
+var widen_from: ?[]const u8 = null;
+var widen_h1: u32 = nn.widen_h1_default;
+var widen_h2: u32 = nn.widen_h2_default;
 
 /// Starting staged value for `mstd`: `weights_path` when resuming (train_games 0) or otherwise 7 random
 /// inits from `train_seed`. Returns whether the file was loaded.
@@ -1249,6 +1258,28 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("GAME2048_LR_END must be in [0,1], got {d}\n", .{lr_end});
             return;
         }
+    }
+    // Net2wider start (#498): instead of loading a file of exactly this build's width, expand a narrow
+    // file into it so a wider net begins where the shipped one left off. Function preserving, so a
+    // 192x48 run with `GAME2048_WIDEN_FROM=ai/solver/nn_weights.bin` starts on the 128x32 value surface.
+    if (init.environ_map.get("GAME2048_WIDEN_FROM")) |widen_path| {
+        if (widen_path.len == 0) {
+            std.debug.print("GAME2048_WIDEN_FROM must be a weights path\n", .{});
+            return;
+        }
+        if (init.environ_map.get("GAME2048_WIDEN_H1")) |widen_h1_text| {
+            widen_h1 = std.fmt.parseInt(u32, widen_h1_text, 10) catch {
+                std.debug.print("GAME2048_WIDEN_H1 must be a width, got `{s}`\n", .{widen_h1_text});
+                return;
+            };
+        }
+        if (init.environ_map.get("GAME2048_WIDEN_H2")) |widen_h2_text| {
+            widen_h2 = std.fmt.parseInt(u32, widen_h2_text, 10) catch {
+                std.debug.print("GAME2048_WIDEN_H2 must be a width, got `{s}`\n", .{widen_h2_text});
+                return;
+            };
+        }
+        widen_from = widen_path;
     }
     // Where the deep-start share lands at the last game (#466). The start mix is drawn per game from
     // `restart_percent` and `shallow_percent`, so a ramp keeps their sum fixed and only shifts weight

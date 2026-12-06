@@ -127,6 +127,41 @@ pub const Net = extern struct {
     }
 };
 
+test "widen duplicates units with halved outgoing weights (#498)" {
+    // Source narrower than this build in both layers, so the expansion has work to do.
+    const h1_src: u32 = h1_size - h1_size / 4;
+    const h2_src: u32 = h2_size - h2_size / 4;
+    var prng = std.Random.DefaultPrng.init(4_980);
+    const rng = prng.random();
+    const src = try std.testing.allocator.alloc(f64, narrowLen(h1_src, h2_src));
+    defer std.testing.allocator.free(src);
+    for (src) |*w| w.* = rng.float(f64) - 0.5;
+    const net = try widen(src, h1_src, h2_src);
+    const extra1 = h1_size - h1_src;
+    const extra2 = h2_size - h2_src;
+    // Layer-1 duplicates carry the source's incoming weight and half of its outgoing one.
+    var at: usize = 0;
+    for (0..input_count) |a| {
+        try std.testing.expectEqual(src[at], net.w1[a][0]);
+        for (0..extra1) |k| try std.testing.expectEqual(net.w1[a][k], net.w1[a][h1_src + k]);
+        at += h1_src;
+    }
+    at += h1_src; // b1
+    for (0..h2_src) |b| {
+        for (0..extra1) |k| try std.testing.expectEqual(net.w2[b][k] * 2, src[at + k]);
+        for (0..extra1) |k| try std.testing.expectEqual(net.w2[b][k], net.w2[b][h1_src + k]);
+        at += h1_src;
+    }
+    // Layer-2 duplicates copy their row and halve their share of the output weight.
+    for (0..extra2) |k| {
+        try std.testing.expectEqual(net.w2[k], net.w2[h2_src + k]);
+        try std.testing.expectEqual(net.w3[k], net.w3[h2_src + k]);
+    }
+    // A source wider than the build is refused rather than silently truncated.
+    try std.testing.expectError(error.WidenTooWide, widen(src, h1_size + 1, h2_src));
+    try std.testing.expectError(error.WrongWeightFileSize, widen(src, h1_src, h2_src - 1));
+}
+
 fn uniform(rng: std.Random, scale: f64) f64 {
     return (rng.float(f64) * 2 - 1) * scale;
 }
@@ -4765,6 +4800,88 @@ pub fn load(net: *Net, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !vo
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(file_len + 1));
     defer gpa.free(bytes);
     net.* = try parse(bytes);
+}
+
+/// Source width the widen expansion reads by default: the shipped file's 128/32.
+pub const widen_h1_default: u32 = 128;
+pub const widen_h2_default: u32 = 32;
+
+/// Number of f64 weights in a narrow file of this width, in `Net` field order.
+pub fn narrowLen(h1: u32, h2: u32) usize {
+    return @as(usize, input_count) * h1 + h1 + @as(usize, h2) * h1 + h2 + h2 + 1 + @as(usize, feature_count) * h1;
+}
+
+/// net2wider (#498): expand a narrow file into this build's width, so a wider net can start where the
+/// shipped one left off instead of from random weights (from-scratch capacity lost by 16x, #452).
+///
+/// Every extra unit is a copy of an existing one with its outgoing weight halved, and the source's
+/// outgoing weight is halved with it. The function is unchanged because ReLU is positively homogeneous:
+/// `0.5 * (w . h) + 0.5 * (w . h) == w . h`, so the widened net reproduces the narrow one exactly and
+/// the fine-tuning starts on the same value surface with more room to move.
+pub fn widen(src: []const f64, h1: u32, h2: u32) !Net {
+    if (h1 > h1_size or h2 > h2_size) return error.WidenTooWide;
+    // Each extra unit duplicates one of the source's, so the source must have at least that many.
+    if (h1_size - h1 > h1 or h2_size - h2 > h2) return error.WidenTooWide;
+    if (src.len != narrowLen(h1, h2)) return error.WrongWeightFileSize;
+    const extra1 = h1_size - h1;
+    const extra2 = h2_size - h2;
+    var net: Net = std.mem.zeroes(Net);
+    var at: usize = 0;
+    for (0..input_count) |a| {
+        for (0..h1) |j| net.w1[a][j] = src[at + j];
+        for (0..extra1) |k| net.w1[a][h1 + k] = net.w1[a][k];
+        at += h1;
+    }
+    for (0..h1) |j| net.b1[j] = src[at + j];
+    for (0..extra1) |k| net.b1[h1 + k] = net.b1[k];
+    at += h1;
+    for (0..h2) |b| {
+        for (0..h1) |j| net.w2[b][j] = src[at + j];
+        for (0..extra1) |k| {
+            net.w2[b][k] *= 0.5;
+            net.w2[b][h1 + k] = net.w2[b][k];
+        }
+        at += h1;
+    }
+    // Layer-2 units copy their incoming row, so a wide net has the pairs its outgoing split expects.
+    for (0..extra2) |k| net.w2[h2 + k] = net.w2[k];
+    for (0..h2) |b| net.b2[b] = src[at + b];
+    for (0..extra2) |k| net.b2[h2 + k] = net.b2[k];
+    at += h2;
+    for (0..h2) |b| net.w3[b] = src[at + b];
+    at += h2;
+    net.b3 = src[at];
+    at += 1;
+    for (0..feature_count) |f| {
+        for (0..h1) |j| net.wf[f][j] = src[at + j];
+        for (0..extra1) |k| {
+            net.wf[f][k] *= 0.5;
+            net.wf[f][h1 + k] = net.wf[f][k];
+        }
+        at += h1;
+    }
+    for (0..extra2) |k| {
+        net.w3[k] *= 0.5;
+        net.w3[h2 + k] = net.w3[k];
+    }
+    return net;
+}
+
+/// `widen` straight from a narrow weight file (same header, narrower payload).
+pub fn loadWidened(io: std.Io, gpa: std.mem.Allocator, path: []const u8, h1: u32, h2: u32) !Net {
+    const len = narrowLen(h1, h2);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(header_len + len * 8 + 1));
+    defer gpa.free(bytes);
+    if (bytes.len != header_len + len * 8) return error.WrongWeightFileSize;
+    try checkVersionedHeader(bytes, file_magic, file_version, .{
+        .magic = error.BadWeightMagic,
+        .version = error.UnsupportedWeightVersion,
+        .endian = error.WrongEndianness,
+    });
+    const vals = try gpa.alloc(f64, len);
+    defer gpa.free(vals);
+    for (vals, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u64, bytes[header_len + i * 8 ..][0..8], .little));
+    return widen(vals, h1, h2);
 }
 
 fn flat(net: *Net) []f64 {
