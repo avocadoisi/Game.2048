@@ -23,6 +23,7 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 
 | issue | 種別 | 回すもの | 前提 |
 | --- | --- | --- | --- |
+| #452 | 検証 | `docs/measurement.md` の生コマンド 3 本がそのまま通ること: `pairw 30 ai/solver/nn_weights.bin 1 - /tmp/cand.bin`（20 局）、`resume 30 /tmp/cand.bin 1 - - - 0,2`、`base 30 /tmp/cand.bin 1 par`（20k ゲーム） | merge 済み（`9f88a80`）。`test-nn-main` 70/70 と `nn 200` の拒否は確認済み |
 | #446 | 検証 | `zig build test`（全ターゲット）、`zig build wasm -Doptimize=ReleaseFast`、`zig build test-nn "-Dtest-filter=node cache slot" -Dtarget=wasm32-freestanding`（コンパイルと slot テスト） | merge 済み（`5201d8e`）。native の 8 本は緑 |
 | #449 | 検証 | 既定レシピ（5,000 局 × seed 2/3/4）の重みが bit-identical か（`ARM=control ./.auto/measure.sh` の成果物 SHA-256）、holdout 150,274.1 / 150,319.2 | 4 ノブ削除の merge |
 | #445 | 検証 | 同上（`ft2` と `deep_*` 削除後） | 削除の merge |
