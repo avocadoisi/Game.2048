@@ -1921,9 +1921,14 @@ fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
 /// Single-threaded targets (the browser build) and the tests keep `1` and run the serial loop.
 pub const root_threads: usize = if (@import("builtin").single_threaded or @import("builtin").is_test) 1 else 4;
 
+/// Whether this build reaches the pool at all. `root_threads` is 1 in a test build, which would
+/// prune `rootMoveParallel`; keeping it compiled there is what lets a test set `root_pool_enabled`
+/// and run the pool's own path.
+const pool_compiled = root_threads > 1 or @import("builtin").is_test;
+
 /// Set false by a caller that already runs one search per core (a batch of games), so the root pool
-/// does not put four threads on every game. The tests keep it off for the same reason they want
-/// deterministic single-threaded timing.
+/// does not put four threads on every game. The tests keep it off by default, for the same reason
+/// they want deterministic single-threaded timing.
 pub var root_pool_enabled: bool = !@import("builtin").is_test;
 
 /// Per-game trace for the staged evaluation (#495): with this on, every eval game prints its own
@@ -1934,7 +1939,7 @@ pub var trace_eval: bool = false;
 
 /// Whether `deepMove` may split a move over the pool.
 fn rootPoolWanted() bool {
-    if (comptime root_threads == 1) return false;
+    if (comptime !pool_compiled) return false;
     return root_pool_enabled;
 }
 
@@ -1965,7 +1970,7 @@ const RootRun = struct {
     }
 };
 
-/// Per-direction value caches for the parallel root (touched only when `root_threads > 1`).
+/// Per-direction value caches for the parallel root (touched only by the search that holds the pool).
 var root_caches: [4]ValueCache = @splat(.{});
 
 /// Three persistent workers plus the caller as the fourth: the caller always takes direction 0, so a
@@ -1976,12 +1981,15 @@ const RootPool = struct {
     batch: *[4]RootRun = undefined,
     generation: std.atomic.Value(u64) = .init(0),
     pending: std.atomic.Value(usize) = .init(0),
+    busy: std.atomic.Value(u8) = .init(0),
+    closed: std.atomic.Value(u8) = .init(0),
     broken: bool = false,
 
     fn worker(self: *RootPool, index: usize) void {
         var seen: u64 = 0;
         while (true) {
-            while (self.generation.load(.acquire) == seen) std.Thread.yield() catch {};
+            while (self.generation.load(.acquire) == seen and self.closed.load(.acquire) == 0) std.Thread.yield() catch {};
+            if (self.closed.load(.acquire) != 0) return;
             seen = self.generation.load(.acquire);
             self.batch[1 + index].run();
             _ = self.pending.fetchSub(1, .acq_rel);
@@ -2000,6 +2008,27 @@ const RootPool = struct {
 
 var root_pool: RootPool = .{};
 var root_pool_ready: bool = false;
+
+/// Takes the pool for one search. The pool is process-wide, so the invariant it keeps is one search
+/// at a time: `batch` points into the holder's stack frame, `pending` counts the holder's workers and
+/// every `root_caches` slot is written by one of them, so a second thread that took it would read
+/// another thread's `runs` and count its branches in this `pending`. A caller that finds the pool
+/// taken runs its own serial loop, which picks the same move on one thread.
+fn claimRootPool() bool {
+    return root_pool.busy.swap(1, .acq_rel) == 0;
+}
+
+fn releaseRootPool() void {
+    root_pool.busy.store(0, .release);
+}
+
+/// Stops the workers and leaves the pool broken, so a later search runs every branch on its caller.
+/// Only a caller that is between batches may close it: a worker reads `closed` while it waits, never
+/// while it runs a branch, so closing mid-batch would strand `pending`.
+fn closeRootPool() void {
+    root_pool.closed.store(1, .release);
+    root_pool.broken = true;
+}
 
 /// Starts the workers on first use (from the calling thread, before a batch). A spawn failure marks
 /// the pool broken, and `rootMoveParallel` then runs every branch on the caller: slower, never wrong.
@@ -2073,10 +2102,13 @@ fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nod
     // search (a different value for the same key) keeps the shared cache and the serial loop. A
     // caller that already runs one search per core (a batch of games) turns the root pool off with
     // `GAME2048_ROOT_THREADS=1`, otherwise four threads per game oversubscribe the box.
-    if (comptime root_threads > 1) {
+    if (comptime pool_compiled) {
         // The pool runs one direction per worker, so it cannot see the runner-up's value and the
         // tie-margin deepening has nothing to compare: pad_margin asks for the serial loop (#383).
-        if (risk_weight == 0 and depth.pad_margin == 0 and rootPoolWanted()) return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+        if (risk_weight == 0 and depth.pad_margin == 0 and rootPoolWanted() and claimRootPool()) {
+            defer releaseRootPool();
+            return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+        }
     }
     var search = newSearch(vfn, cache, nodes, depth, sym_leaf, risk_weight);
     defer stats.* = search.stats;
@@ -10544,4 +10576,50 @@ test "start_board plays from that board instead of the opening (#494)" {
     try std.testing.expect(res.moves < full.moves);
     try std.testing.expect(res.moves > 0);
     try std.testing.expect(core.maxTile(res.board) >= 2);
+}
+
+test "a parallel batch of runs matches the serial loop with the root pool on (#432)" {
+    const net = try parse(@embedFile("nn_weights.bin"));
+    // A nearly full board plus one sampled spawn per chance node keeps a move at a few dozen leaves,
+    // so a whole game is a few hundred root searches: the pool's own path, at a price a unit test pays.
+    var board: Board = @splat(@splat(0));
+    board[0] = .{ 512, 256, 128, 64 };
+    board[1] = .{ 32, 16, 8, 4 };
+    board[2] = .{ 2, 4, 2, 0 };
+    board[3] = .{ 0, 2, 0, 0 };
+    const Ctx = struct {
+        net: *const Net,
+        opts: Options,
+        seed: u64,
+
+        fn run(c: @This(), r: usize) [2]PlayResult {
+            var prng = std.Random.DefaultPrng.init(c.seed + r);
+            var games: [2]PlayResult = undefined;
+            for (&games) |*game| game.* = playValueOpts(.{ .single = c.net }, prng.random(), .deep, c.opts);
+            return games;
+        }
+    };
+    const ctx: Ctx = .{ .net = &net, .opts = .{ .start_board = board, .sample = 1 }, .seed = 7 };
+
+    // the reference: one thread, pool off (the test default)
+    var serial: [4][2]PlayResult = undefined;
+    for (&serial, 0..) |*games, r| games.* = ctx.run(r);
+
+    root_pool_enabled = true;
+    defer {
+        root_pool_enabled = false;
+        closeRootPool();
+    }
+    var batch: [4][2]PlayResult = undefined;
+    parallel.map([2]PlayResult, &batch, ctx, Ctx.run);
+    // `ensureRootPool` is the pool path's own entry, so this is what says the batch really used it
+    try std.testing.expect(root_pool_ready);
+
+    for (serial, batch) |want, got| {
+        for (want, got) |w, g| {
+            try std.testing.expectEqual(w.score, g.score);
+            try std.testing.expectEqual(w.moves, g.moves);
+            try std.testing.expectEqual(w.max_tile, g.max_tile);
+        }
+    }
 }
