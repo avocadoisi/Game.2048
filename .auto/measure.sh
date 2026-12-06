@@ -125,10 +125,19 @@ arm_run() { # arm variant
   # agreeing on another, so the primary metric is the mean over the tapes (each tape is disjoint, so the
   # mean is one measurement of the artifact, not of the tape).
   local score reach tapes=${EVAL_SEEDS:-$eseed} tape scores=() i=0
+  # Mid-start evaluation (#496): `EVAL_RUNG` starts every eval game at that rung instead of the opening
+  # (rung 2048 reproduces the full game's reach exactly at 0.68x the time). The number it reports is then
+  # the *tail* score, so the metric is emitted as `tail_score_320`; `EVAL_RUNG=0` restores whole games and
+  # `score_320g`.
+  local eval_rung=${EVAL_RUNG:-2048}
+  local rung_env=()
+  if [[ "$eval_rung" != 0 ]]; then
+    rung_env=(GAME2048_EVAL_RUNG="$eval_rung" GAME2048_EVAL_POOL="$dump")
+  fi
   for tape in $tapes; do
     i=$((i + 1))
     # shellcheck disable=SC2086 # a build flag may be empty or a single -Dword
-    zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm-$i.log"
+    env "${rung_env[@]}" zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm-$i.log"
     scores+=("$(grep -o 'avg score=[0-9.]*' "/tmp/game2048-mix-eval-$arm-$i.log" | tail -1 | cut -d= -f2)")
   done
   score=$(printf '%s\n' "${scores[@]}" | awk '{s+=$1; n+=1} END {printf "%.1f", s/n}')
@@ -144,14 +153,14 @@ mode=${ARM:-all}
 [[ "$mode" == all || "$mode" == candidate ]] && arm_run candidate "${CANDIDATE_VARIANT:-riskmix}"
 # the primary metric is the candidate's holdout score; the control number is the same-run reference
 if [[ -n "${score_candidate:-}" ]]; then
-  printf 'METRIC score_320g=%s\n' "$score_candidate"
   printf 'METRIC holdout_score=%s\n' "$score_candidate"
+  if [[ "${EVAL_RUNG:-2048}" = 0 ]]; then printf 'METRIC score_320g=%s\n' "$score_candidate"; else printf 'METRIC tail_score_320=%s\n' "$score_candidate"; fi
 fi
 if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$score_control"; fi
 # Staged arc check (#495): opt-in (`ARC=1`). The cheap rungs answer "did the mid game survive?" and
 # "did the 4096->8192 arc move?" for about a third of the full-game cost, and they fail before spending
 # the expensive eval. The headline metric stays `score_320g`: a rung game starts at 0, so it has no score.
-if [[ "${ARC:-0}" == 1 && -f /tmp/game2048-mix-score-candidate.bin && -f /tmp/game2048-mix-score-control.bin ]]; then
+if [[ "${ARC:-1}" == 1 && -f /tmp/game2048-mix-score-candidate.bin && -f /tmp/game2048-mix-score-control.bin ]]; then
   arc_log=/tmp/game2048-arc.log
   arc_stages=${ARC_STAGES:-2048:40 4096:160}
   arc_pool=${ARC_POOL:-$d}

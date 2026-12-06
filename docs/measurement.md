@@ -263,3 +263,16 @@ board-by-board の対応（`trace i=... best=...`）で**厳密 McNemar** を出
   paired の実効 se は不一致対（`better` / `worse`）で決まるので、表の `se` を読むこと。
 - **pool は測る世代で録り直す**（前節の 1% バイアス）。`/tmp/game2048-risk-v2.dmp` には 2048 の盤面が 320 枚あり、
   `1024` は無い（`rungBoards` が 0 を返すとエラー終了する）。
+
+### 途中開始を既定にする（#496）
+
+`EVAL_RUNG`（既定 `2048`）で、`.auto/measure.sh` の評価は**毎回 rung 2048 から始まる**。rung 2048 は
+フル対局の reach を完全に再現し（292/320 対 292/320、0 死）、コストは 0.68 倍（151 s 対 224 s / 320 局）。
+rung 局の score は 0 から始まるので**tail score** になり、指標名も `tail_score_320` に変わった
+（フル対局に戻すときは `EVAL_RUNG=0` で `score_320g` を出す）。同じ盤面・同じ seed で両 arm を打つので
+比較は paired、`arc_verdict`（4096→8192 arc の段階評価）も同じ run で出る。
+
+- 実測（kept 70/30、2 tape 平均）: `tail_score_320` = **125,816.5**、rung 2048 の reach8192 は 292/320 と 298/320、
+  0 死。所要 15.6 分（train 2 x 19.6 s、eval 2 arm x 2 tape x 151 s、arc 168 s、checks 2.6 分）。
+- 判定は従来どおり same-run の control との比較で、絶対値 125.8k は `score_320g` の 150k とは桁が違う別物。
+  **過去の `score_320g` の記録と混ぜないこと。**
