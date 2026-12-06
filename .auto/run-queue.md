@@ -23,6 +23,7 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 
 | issue | 種別 | 回すもの | 前提 |
 | --- | --- | --- | --- |
+| #446 | 検証 | `zig build test`（全ターゲット）、`zig build wasm -Doptimize=ReleaseFast`、`zig build test-nn "-Dtest-filter=node cache slot" -Dtarget=wasm32-freestanding`（コンパイルと slot テスト） | merge 済み（`5201d8e`）。native の 8 本は緑 |
 | #449 | 検証 | 既定レシピ（5,000 局 × seed 2/3/4）の重みが bit-identical か（`ARM=control ./.auto/measure.sh` の成果物 SHA-256）、holdout 150,274.1 / 150,319.2 | 4 ノブ削除の merge |
 | #445 | 検証 | 同上（`ft2` と `deep_*` 削除後） | 削除の merge |
 | #432 | 検証 | `zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 nn,nn2`（直列と全 run 一致、wall を README / `docs/measurement.md` に反映） | root pool 修正の merge |
