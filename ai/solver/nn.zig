@@ -3503,6 +3503,123 @@ fn decodeBoard(cells: *const [dump_entry_len]u8) Board {
     return out;
 }
 
+/// The record a v2 pool file appends after its entries: which weights and recipe recorded it, and
+/// the band and bucket counts the pool holds. A file without the trailer is a v1 pool and says
+/// nothing about itself.
+///
+/// File layout (all little endian): 8-byte magic `2048-PRV`, u32 record version, u32 entry-format
+/// version, u64 `fnv1a` of the weight file, u64 train seed, u64 games elapsed when recorded,
+/// u64 dropped, u32 `dump_min_tile`, u32 `risk_min_tile`, u32 `risk_max_empties`, one u32 per risk
+/// bucket, then the variant label NUL-padded to `provenance_variant_len`.
+pub const provenance_magic = "2048-PRV";
+pub const provenance_version: u32 = 2;
+pub const provenance_entry_version: u32 = 1;
+pub const provenance_variant_len = 32;
+pub const provenance_len = provenance_magic.len + 4 + 4 + 4 * 8 + 4 * (3 + risk_bucket_count) + provenance_variant_len;
+
+pub const Provenance = struct {
+    weights_hash: u64,
+    train_seed: u64,
+    games: u64,
+    dropped: u64,
+    dump_min_tile: u32,
+    risk_min_tile: u32,
+    risk_max_empties: u32,
+    buckets: [risk_bucket_count]u32,
+    variant: [provenance_variant_len]u8,
+};
+
+/// What the recorder tells the pool about itself. `save` fills the band and the counts from the pool
+/// and the module knobs, so a record cannot claim a band the pool was not recorded with.
+pub const Recorder = struct {
+    weights_hash: u64,
+    train_seed: u64,
+    variant: []const u8,
+    games: u64,
+};
+
+/// Whether a pool may be used when the caller demands the weight-file hash `expected`. A v1 pool
+/// shows no hash at all, so it can never meet a demand.
+pub fn poolHashAccepted(record: ?Provenance, expected: u64) bool {
+    const have = record orelse return false;
+    return have.weights_hash == expected;
+}
+
+/// `GAME2048_REQUIRE_POOL_HASH` as a hash, with or without a `0x` prefix; null when `text` is not one.
+pub fn parsePoolHash(text: []const u8) ?u64 {
+    const hex = if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X")) text[2..] else text;
+    return std.fmt.parseInt(u64, hex, 16) catch null;
+}
+
+const PoolHashRequirement = struct {
+    /// The demanded hash; null when the variable is unset.
+    hash: ?u64 = null,
+    /// The variable is set but unusable: not a hash, or the environment could not be read.
+    invalid: bool = false,
+};
+
+fn requirementOf(text: []const u8) PoolHashRequirement {
+    const hash = parsePoolHash(text) orelse return .{ .invalid = true };
+    return .{ .hash = hash };
+}
+
+/// The weight-file hash a caller demands from the pool it loads. Zig 0.17 has no environment
+/// accessor a library can call — `std.process.Init` owns it, and `std.c` does not compile in this
+/// repo's non-libc Linux build — so the process environment is read from the platform's own source.
+fn poolHashRequirement(io: std.Io, gpa: std.mem.Allocator) PoolHashRequirement {
+    const name = "GAME2048_REQUIRE_POOL_HASH";
+    if (comptime @import("builtin").os.tag.isDarwin()) {
+        const raw = std.c.environ;
+        var count: usize = 0;
+        while (raw[count] != null) : (count += 1) {}
+        const environ: std.process.Environ = .{ .block = .{ .slice = raw[0..count :null] } };
+        const text = environ.getPosix(name) orelse return .{};
+        return requirementOf(text);
+    }
+    if (comptime @import("builtin").os.tag == .linux) {
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/environ", gpa, .limited(1 << 22)) catch return .{ .invalid = true };
+        defer gpa.free(raw);
+        var entries = std.mem.splitScalar(u8, raw, 0);
+        while (entries.next()) |entry| {
+            if (entry.len <= name.len or !std.mem.startsWith(u8, entry, name) or entry[name.len] != '=') continue;
+            return requirementOf(entry[name.len + 1 ..]);
+        }
+        return .{};
+    }
+    return .{};
+}
+
+fn decodeProvenance(bytes: []const u8) !Provenance {
+    var r = blob.Reader.init(bytes);
+    if (!std.mem.eql(u8, try r.take(provenance_magic.len), provenance_magic)) return error.BadProvenanceMagic;
+    if (try r.readU32() != provenance_version) return error.UnsupportedProvenanceVersion;
+    if (try r.readU32() != provenance_entry_version) return error.UnsupportedEntryVersion;
+    const weights_hash = try r.readU64();
+    const train_seed = try r.readU64();
+    const games = try r.readU64();
+    const dropped = try r.readU64();
+    const min_tile = try r.readU32();
+    const risk_min = try r.readU32();
+    const max_empties = try r.readU32();
+    var buckets: [risk_bucket_count]u32 = undefined;
+    for (&buckets) |*count| count.* = try r.readU32();
+    const variant = try r.take(provenance_variant_len);
+    if (std.mem.indexOfScalar(u8, variant, 0) == null) return error.BadProvenanceVariant;
+    var record: Provenance = .{
+        .weights_hash = weights_hash,
+        .train_seed = train_seed,
+        .games = games,
+        .dropped = dropped,
+        .dump_min_tile = min_tile,
+        .risk_min_tile = risk_min,
+        .risk_max_empties = max_empties,
+        .buckets = buckets,
+        .variant = undefined,
+    };
+    @memcpy(&record.variant, variant);
+    return record;
+}
+
 pub const Dump = struct {
     entries: [dump_cap][dump_entry_len]u8 = undefined,
     len: usize = 0,
@@ -3524,6 +3641,14 @@ pub const Dump = struct {
     mid_dropped: u64 = 0,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
+    /// The record a v2 file carried; null for a v1 file. Not part of the entries.
+    provenance: ?Provenance = null,
+    /// Set by whoever records the pool: without it `save` writes a v1 file.
+    recorder: ?Recorder = null,
+    /// `GAME2048_REQUIRE_POOL_HASH` as `load` resolved it; `rungBoards` refuses a pool that fails it.
+    required_hash: ?u64 = null,
+    /// That variable is set but unusable, so `rungBoards` cannot honour it.
+    required_hash_invalid: bool = false,
 
     /// Record `board` when its max tile reached `dump_min_tile`; shallower boards are ignored.
     pub fn offer(self: *Dump, board: Board) void {
@@ -3582,11 +3707,51 @@ pub const Dump = struct {
     /// Rungs 1024 / 2048 / 4096 need an exact max tile; `8192` means "8192 or deeper", because the deep
     /// pool's third bucket holds every board above 4096 (#494). Returns how many were written.
     pub fn rungBoards(self: *const Dump, rung: core.Tile, out: []Board) usize {
+        self.reportProvenance();
         var n: usize = 0;
         for (self.shallow_entries[0..self.shallow_count]) |*entry| n = self.pushRung(rung, decodeBoard(entry), out, n);
         for (self.mid_entries[0..self.mid_count]) |*entry| n = self.pushRung(rung, decodeBoard(entry), out, n);
         for (0..self.len) |i| n = self.pushRung(rung, self.boardAt(i), out, n);
         return n;
+    }
+
+    /// One line on the pool an eval is about to start from, and the refusal when the pool does not
+    /// meet `GAME2048_REQUIRE_POOL_HASH`. The refusal ends the process: the eval path that calls
+    /// this only prints an error and returns 0, so a pool from another generation has to stop here.
+    /// A test build says nothing, because `zig build` fails a test step whose binary writes to stderr.
+    fn reportProvenance(self: *const Dump) void {
+        if (@import("builtin").is_test) return;
+        if (self.provenance) |record| {
+            std.debug.print("pool provenance: v{d} entry={d} weights={x:0>16} seed={d} variant={s} games={d} min_tile={d} risk_min_tile={d} risk_max_empties={d} buckets={d}/{d}/{d} dropped={d}\n", .{
+                provenance_version,
+                provenance_entry_version,
+                record.weights_hash,
+                record.train_seed,
+                std.mem.sliceTo(&record.variant, 0),
+                record.games,
+                record.dump_min_tile,
+                record.risk_min_tile,
+                record.risk_max_empties,
+                record.buckets[0],
+                record.buckets[1],
+                record.buckets[2],
+                record.dropped,
+            });
+        } else {
+            std.debug.print("pool provenance: v1 none\n", .{});
+        }
+        if (self.required_hash_invalid) {
+            std.debug.print("error: GAME2048_REQUIRE_POOL_HASH is not a 64-bit hex hash (or the environment could not be read); refusing the pool\n", .{});
+            std.process.exit(1);
+        }
+        const expected = self.required_hash orelse return;
+        if (poolHashAccepted(self.provenance, expected)) return;
+        if (self.provenance) |record| {
+            std.debug.print("error: pool weights={x:0>16} is not the required GAME2048_REQUIRE_POOL_HASH={x:0>16}; refusing the pool\n", .{ record.weights_hash, expected });
+        } else {
+            std.debug.print("error: pool has no provenance record, so GAME2048_REQUIRE_POOL_HASH={x:0>16} cannot be met; refusing the pool\n", .{expected});
+        }
+        std.process.exit(1);
     }
 
     fn pushRung(self: *const Dump, rung: core.Tile, board: Board, out: []Board, n: usize) usize {
@@ -3737,10 +3902,41 @@ pub const Dump = struct {
         w.raw(std.mem.sliceAsBytes(self.entries[0..self.len]));
     }
 
+    fn encodeProvenance(self: *const Dump, recorder: Recorder, bytes: []u8) !void {
+        if (recorder.variant.len >= provenance_variant_len) return error.VariantTooLong;
+        var variant: [provenance_variant_len]u8 = @splat(0);
+        @memcpy(variant[0..recorder.variant.len], recorder.variant);
+        var w = blob.Writer.init(bytes);
+        w.raw(provenance_magic);
+        w.writeU32(provenance_version);
+        w.writeU32(provenance_entry_version);
+        w.writeU64(recorder.weights_hash);
+        w.writeU64(recorder.train_seed);
+        w.writeU64(recorder.games);
+        w.writeU64(self.dropped);
+        w.writeU32(dump_min_tile);
+        w.writeU32(risk_min_tile);
+        w.writeU32(@intCast(risk_max_empties));
+        for (self.entryBuckets()) |count| w.writeU32(count);
+        w.raw(&variant);
+    }
+
+    /// The risk buckets the stored entries fall into, counted from the boards themselves rather than
+    /// from `risk_counts`, which only `offerRisk` maintains.
+    fn entryBuckets(self: *const Dump) [risk_bucket_count]u32 {
+        var counts: [risk_bucket_count]u32 = @splat(0);
+        for (0..self.len) |i| if (riskBucket(self.boardAt(i))) |bucket| {
+            counts[bucket] += 1;
+        };
+        return counts;
+    }
+
     pub fn save(self: *const Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
-        const bytes = try gpa.alloc(u8, dump_header_len + self.len * dump_entry_len);
+        const v1_len = dump_header_len + self.len * dump_entry_len;
+        const bytes = try gpa.alloc(u8, v1_len + if (self.recorder != null) provenance_len else 0);
         defer gpa.free(bytes);
-        self.encodeInto(bytes);
+        self.encodeInto(bytes[0..v1_len]);
+        if (self.recorder) |recorder| try self.encodeProvenance(recorder, bytes[v1_len..]);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
     }
 
@@ -3749,23 +3945,34 @@ pub const Dump = struct {
         self.dropped = 0;
         self.risk_counts = .{ 0, 0, 0 };
         self.draws.store(0, .monotonic);
+        self.provenance = null;
+        self.required_hash = null;
+        self.required_hash_invalid = false;
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(dump_magic.len), dump_magic)) return error.BadDumpMagic;
         const count = try r.readU32();
         if (count > dump_cap) return error.DumpTooLarge;
-        if (bytes.len != dump_header_len + @as(usize, count) * dump_entry_len) return error.WrongDumpFileSize;
+        const v1_len = dump_header_len + @as(usize, count) * dump_entry_len;
+        // A v1 file ends after its entries. Anything else has to be exactly one record, so a
+        // truncated or foreign trailer is an error instead of a pool that silently claims no provenance.
+        if (bytes.len != v1_len and bytes.len != v1_len + provenance_len) return error.WrongDumpFileSize;
         try r.raw(std.mem.sliceAsBytes(self.entries[0..count]));
         self.len = count;
         for (0..count) |i| if (riskBucket(self.boardAt(i))) |bucket| {
             self.risk_counts[bucket] += 1;
         };
+        if (bytes.len == v1_len) return;
+        self.provenance = try decodeProvenance(bytes[v1_len..]);
     }
 
     pub fn load(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + dump_cap * dump_entry_len + 1));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + dump_cap * dump_entry_len + provenance_len + 1));
         defer gpa.free(bytes);
         try self.parse(bytes);
+        const requirement = poolHashRequirement(io, gpa);
+        self.required_hash = requirement.hash;
+        self.required_hash_invalid = requirement.invalid;
     }
 };
 
@@ -4787,6 +4994,22 @@ pub fn encode(net: *const Net) [file_len]u8 {
     var w = blob.Writer.init(out[header_len..]);
     writeWeights(&w, net);
     return out;
+}
+
+/// `fnv1a` over the weight file `encode` produces, so a pool can record which net played it and a
+/// caller can pin the hash it expects (`GAME2048_REQUIRE_POOL_HASH`).
+pub fn weightsHash(net: *const Net) u64 {
+    const bytes = encode(net);
+    return fnv1a64(&bytes);
+}
+
+fn fnv1a64(bytes: []const u8) u64 {
+    var hash: u64 = 0xcbf29ce484222325;
+    for (bytes) |byte| {
+        hash ^= byte;
+        hash *%= 0x100000001b3;
+    }
+    return hash;
 }
 
 /// Diagnostic: how many times `parse` ran on this thread (87 tests assert weights are
@@ -7338,6 +7561,142 @@ test "Dump parse rejects a wrong magic and a truncated file" {
     try std.testing.expectError(error.DumpTooShort, dump.parse("2048"));
     std.mem.writeInt(u32, bytes[8..12], @intCast(dump_cap + 1), .little);
     try std.testing.expectError(error.DumpTooLarge, dump.parse(&bytes));
+}
+
+test "a v2 pool carries its provenance and a v1 pool still reads" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const v2_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/v2.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(v2_path);
+    const v1_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/v1.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(v1_path);
+
+    // 4096 with one empty cell: the deep bucket the record's own counts have to report.
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 4096;
+    board[3][3] = 0;
+
+    var dump: Dump = .{};
+    dump.offer(board);
+    dump.dropped = 3;
+    dump.recorder = .{ .weights_hash = 0x0123456789abcdef, .train_seed = 7, .variant = "riskdump", .games = 5000 };
+    try dump.save(io, std.testing.allocator, v2_path);
+
+    // The 16-byte entries stay in front; the record is a trailer with its own magic.
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, v2_path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(dump_header_len + dump_entry_len + provenance_len, bytes.len);
+    try std.testing.expectEqualStrings(provenance_magic, bytes[dump_header_len + dump_entry_len ..][0..provenance_magic.len]);
+
+    var loaded: Dump = .{};
+    try loaded.load(io, std.testing.allocator, v2_path);
+    try std.testing.expectEqual(@as(usize, 1), loaded.len);
+    try std.testing.expectEqual(board, loaded.boardAt(0));
+    const record = loaded.provenance.?;
+    try std.testing.expectEqual(@as(u64, 0x0123456789abcdef), record.weights_hash);
+    try std.testing.expectEqual(@as(u64, 7), record.train_seed);
+    try std.testing.expectEqual(@as(u64, 5000), record.games);
+    try std.testing.expectEqual(@as(u64, 3), record.dropped);
+    try std.testing.expectEqualStrings("riskdump", std.mem.sliceTo(&record.variant, 0));
+    try std.testing.expectEqual(@as(u32, dump_min_tile), record.dump_min_tile);
+    try std.testing.expectEqual(@as(u32, risk_min_tile), record.risk_min_tile);
+    try std.testing.expectEqual(@as(u32, risk_max_empties), record.risk_max_empties);
+    try std.testing.expectEqual([_]u32{ 0, 1, 0 }, record.buckets);
+
+    // A pool recorded before the trailer existed is still a v1 pool: the same bytes, no record.
+    var plain: Dump = .{};
+    plain.offer(board);
+    try plain.save(io, std.testing.allocator, v1_path);
+    const plain_bytes = try std.Io.Dir.cwd().readFileAlloc(io, v1_path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(plain_bytes);
+    try std.testing.expectEqual(dump_header_len + dump_entry_len, plain_bytes.len);
+    var plain_loaded: Dump = .{};
+    try plain_loaded.load(io, std.testing.allocator, v1_path);
+    try std.testing.expectEqual(@as(usize, 1), plain_loaded.len);
+    try std.testing.expectEqual(board, plain_loaded.boardAt(0));
+    try std.testing.expect(plain_loaded.provenance == null);
+}
+
+test "a broken provenance record is a read error" {
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 4096;
+    board[3][3] = 0;
+    var dump: Dump = .{};
+    dump.offer(board);
+    dump.recorder = .{ .weights_hash = 1, .train_seed = 2, .variant = "dump", .games = 3 };
+
+    const v1_len = dump_header_len + dump_entry_len;
+    var bytes: [v1_len + provenance_len]u8 = undefined;
+    dump.encodeInto(bytes[0..v1_len]);
+    try dump.encodeProvenance(dump.recorder.?, bytes[v1_len..]);
+
+    var loaded: Dump = .{};
+    try loaded.parse(&bytes);
+    try std.testing.expectEqual(@as(u64, 1), loaded.provenance.?.weights_hash);
+
+    // Truncated record, and trailing bytes that are not a record at all.
+    try std.testing.expectError(error.WrongDumpFileSize, loaded.parse(bytes[0 .. bytes.len - 1]));
+    try std.testing.expectError(error.WrongDumpFileSize, loaded.parse(bytes[0 .. v1_len + 4]));
+
+    var bad_magic = bytes;
+    bad_magic[v1_len] ^= 0xff;
+    try std.testing.expectError(error.BadProvenanceMagic, loaded.parse(&bad_magic));
+
+    var bad_version = bytes;
+    std.mem.writeInt(u32, bad_version[v1_len + 8 ..][0..4], provenance_version + 1, .little);
+    try std.testing.expectError(error.UnsupportedProvenanceVersion, loaded.parse(&bad_version));
+
+    var bad_entry = bytes;
+    std.mem.writeInt(u32, bad_entry[v1_len + 12 ..][0..4], provenance_entry_version + 1, .little);
+    try std.testing.expectError(error.UnsupportedEntryVersion, loaded.parse(&bad_entry));
+
+    var bad_variant = bytes;
+    @memset(bad_variant[bytes.len - provenance_variant_len ..], 'x');
+    try std.testing.expectError(error.BadProvenanceVariant, loaded.parse(&bad_variant));
+
+    // A label the fixed field cannot hold is refused at write time, never truncated into the file.
+    const too_long: [provenance_variant_len]u8 = @splat('x');
+    dump.recorder = .{ .weights_hash = 1, .train_seed = 2, .variant = &too_long, .games = 3 };
+    try std.testing.expectError(error.VariantTooLong, dump.encodeProvenance(dump.recorder.?, bytes[v1_len..]));
+}
+
+test "the pool hash check accepts the expected hash and refuses another one" {
+    const record: Provenance = .{
+        .weights_hash = 0xdeadbeefcafe1234,
+        .train_seed = 1,
+        .games = 2,
+        .dropped = 0,
+        .dump_min_tile = 4096,
+        .risk_min_tile = 0,
+        .risk_max_empties = 6,
+        .buckets = .{ 0, 0, 0 },
+        .variant = @splat(0),
+    };
+    try std.testing.expect(poolHashAccepted(record, 0xdeadbeefcafe1234));
+    try std.testing.expect(!poolHashAccepted(record, 0xdeadbeefcafe1235));
+    // A v1 pool shows no hash at all, so a demanded one is never met.
+    try std.testing.expect(!poolHashAccepted(null, 0xdeadbeefcafe1234));
+
+    try std.testing.expectEqual(@as(?u64, 0xdeadbeefcafe1234), parsePoolHash("deadbeefcafe1234"));
+    try std.testing.expectEqual(@as(?u64, 0xdeadbeefcafe1234), parsePoolHash("0xDEADBEEFCAFE1234"));
+    try std.testing.expectEqual(@as(?u64, null), parsePoolHash(""));
+    try std.testing.expectEqual(@as(?u64, null), parsePoolHash("game2048"));
+}
+
+test "the weights hash is fnv1a over the encoded weight file" {
+    try std.testing.expectEqual(@as(u64, 0xcbf29ce484222325), fnv1a64(""));
+    try std.testing.expectEqual(@as(u64, 0xaf63dc4c8601ec8c), fnv1a64("a"));
+    try std.testing.expectEqual(@as(u64, 0x85944171f73967e8), fnv1a64("foobar"));
+
+    var net: Net = std.mem.zeroes(Net);
+    const bytes = encode(&net);
+    const first = weightsHash(&net);
+    try std.testing.expectEqual(fnv1a64(&bytes), first);
+    net.w1[0][0] = 1;
+    try std.testing.expect(first != weightsHash(&net));
 }
 
 test "restart starts on a stored deep board with one fresh spawn, deterministically" {

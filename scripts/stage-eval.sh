@@ -88,7 +88,13 @@ if [ "${FULL:-0}" = 1 ] && [ "$status" -eq 0 ]; then
 fi
 
 total=$(($(date +%s) - started))
-echo "staged evaluation: $total s, pool $pool, seed $seed, $ranges ranges"
+# The pool's own provenance line, taken from the eval that started from it: which weights, seed,
+# variant and band recorded the pool this run measured on.
+provenance=''
+if [ -f "$tmp/ctrl.log" ]; then
+  provenance=$(grep -m1 '^pool provenance: ' "$tmp/ctrl.log" || true)
+fi
+echo "staged evaluation: $total s, pool $pool, seed $seed, $ranges ranges${provenance:+, $provenance}"
 if [ "${METRICS:-0}" = 1 ]; then
   echo "METRIC stage_eval_seconds=$total"
 fi
