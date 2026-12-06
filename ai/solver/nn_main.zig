@@ -1818,10 +1818,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     }
-    // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
+    // the priority ring buffer, the dump and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
     const unsafe_nonrisk_restart = opts.restart or (opts.restart_percent > 0 and !opts.risk_restart);
-    if (use_par and (!parSupported(opts, spec.staged or is_tailhead) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
+    if (use_par and (!parSupported(opts, spec.staged or is_tailhead) or opts.dump_record or unsafe_nonrisk_restart or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
