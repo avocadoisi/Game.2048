@@ -5,10 +5,10 @@
 #   scripts/gate.sh lint              # shellcheck, ruff check, node --check
 #   scripts/gate.sh test              # zig build test (every fast unit test, CI)
 #   scripts/gate.sh test-slow         # zig build test-slow (the slow regression tests, CI)
-#   scripts/gate.sh test-fast         # zig build test -Dslow-tests=false (skip slow regression tests)
+#   scripts/gate.sh test-fast         # zig build nn + zig build test -Dslow-tests=false
 #   scripts/gate.sh test-node         # node --test scripts/*.test.mjs + wasm-sequence.mjs
 #   scripts/gate.sh fast              # format + lint (pre-commit)
-#   scripts/gate.sh push              # format + lint + test-fast (pre-push)
+#   scripts/gate.sh push              # format + lint + test-fast + the solver build (pre-push)
 #   scripts/gate.sh all               # format + lint + test + test-slow + wasm + test-node (CI)
 #   scripts/gate.sh install           # enable .githooks (core.hooksPath)
 #
@@ -80,9 +80,17 @@ test_python() {
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 -m unittest discover -s scripts -p '*_test.py'
 }
 
+# The ztests do not link the solver executable, so a reference to a deleted
+# field only breaks `zig build nn` (#445 left one and main stopped building).
+solver_gate() {
+  check_zig
+  zig build nn -Doptimize=ReleaseFast
+}
+
 test_gate() {
   check_zig
   test_python
+  solver_gate
   zig build test
 }
 
@@ -97,6 +105,7 @@ test_slow_gate() {
 test_fast_gate() {
   check_zig
   test_python
+  solver_gate
   zig build test -Dslow-tests=false
 }
 
