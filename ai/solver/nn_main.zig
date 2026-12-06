@@ -82,8 +82,7 @@ const usage =
     \\              dump    (#159: trains from weights_path like resume and also stores every afterstate
     \\                       with max tile >= 4096 into a bounded buffer, written to dump_path at the end)
     \\              riskdump (#392: balanced low-space 2048 / 4096 / 8192+ reachable checkpoints)
-    \\                       trains one uniformly drawn deep afterstate, so 50% of the updates stay on the
-    \\                       self-play trajectory (shallow positions included) and 50% land on the deep tail)
+    \\                       trains from weights_path like resume and stores those checkpoints to dump_path)
     \\              restart (#159: fine tuning that starts every self-play game on a uniformly drawn deep
     \\                       afterstate of dump_path plus one fresh spawn; otherwise trains like resume)
     \\              mix10   (#392: the same reachable dump starts 10% of games; the other 90% retain the
