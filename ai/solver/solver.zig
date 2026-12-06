@@ -152,7 +152,7 @@ pub const policy_info = [_]PolicyInfo{
     .{ .policy = .expectimax_id, .depth = 0, .ranked = false, .description = "時間予算付きの反復深化 + 確率枝刈り（#104）。depth 2から1ずつ深くし、予算内に終わった最後の深さの手を選ぶ。予算はdepth引数（ms、0なら既定値）", .score = "平均 75,202 点" },
     .{ .policy = .nn3, .depth = 0, .ranked = false, .description = "TD学習のMLP価値関数で3手先まで探索する（深い層の出現確率が1e-2未満の枝を落として再正規化）。既定のランキングには入れていない（重い）", .score = "平均 162,022 点", .speed = "4〜400 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=95,16384=1" },
     .{ .policy = .ntuple, .depth = 0, .ranked = false, .needs_table = true, .description = "n-tuple 表（量子化した int16、7 パターン）の1手先読み。表は 64 MiB あるので API と CLI 専用", .score = "平均 20,014 点" },
-    .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、葉は1手あたり2倍弱で済む（#135）。wasm 版だけ葉を f64 で評価し、値と節点のキャッシュを native と同じ大きさで持つ（#166、wasm では f32 の葉が4.8倍遅かった）", .score = "平均 167,457 点", .speed = "30〜100 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=100,16384=5" },
+    .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、葉は1手あたり2倍弱で済む（#135）。wasm 版だけ葉を f64 で評価し、値と節点のキャッシュを native と同じ大きさで持つ（#166、wasm では f32 の葉が4.8倍遅かった）。score と reach は同じ net の 80 局 paired フル対局の実測（#501）", .score = "平均 167,457 点", .speed = "30〜100 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=100,16384=5" },
 };
 
 // The table is indexed by `@intFromEnum`, so a missing, out-of-order or unexplained variant is a
