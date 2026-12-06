@@ -526,39 +526,6 @@ test "warm_open skips training for the random opening and still trains the rest 
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&warm_net), std.mem.asBytes(&again_net));
 }
 
-test "ft2 mixes one deep draw per self-play step and is deterministic" {
-    if (!nn.slow_tests) return error.SkipZigTest;
-    var init_rng = std.Random.DefaultPrng.init(11);
-    var a = Net.init(init_rng.random());
-    var b = a;
-    var plain_net = a;
-    var dump: Dump = .{};
-    var first: Board = @splat(@splat(0));
-    first[0][0] = nn.dump_min_tile;
-    first[0][1] = 4;
-    var second: Board = @splat(@splat(0));
-    second[2][2] = nn.dump_min_tile * 2;
-    second[3][0] = 2;
-    dump.append(first);
-    dump.append(second);
-
-    var rng_a = std.Random.DefaultPrng.init(12);
-    var rng_b = std.Random.DefaultPrng.init(12);
-    var rng_plain = std.Random.DefaultPrng.init(12);
-    const game = try trainGameOpts(&a, rng_a.random(), 0.001, null, .{ .deep_mix = true, .dump = &dump });
-    const again = try trainGameOpts(&b, rng_b.random(), 0.001, null, .{ .deep_mix = true, .dump = &dump });
-    _ = try trainGameOpts(&plain_net, rng_plain.random(), 0.001, null, .{});
-
-    // one deep draw per self-play step, and no draw at all without the dump: 50% self-play / 50% deep
-    try std.testing.expectEqual(@as(u64, game.moves) * 2, dump.draws.load(.monotonic));
-    // same seed -> same games and byte-identical weights
-    try std.testing.expectEqual(game.moves, again.moves);
-    try std.testing.expectEqual(game.score, again.score);
-    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
-    // the deep half is not a no-op: it changes the weights (and with them the rest of the game)
-    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&plain_net)));
-}
-
 test "restart games are deterministic and start from a deep position" {
     if (!nn.slow_tests) return error.SkipZigTest;
     var init_rng = std.Random.DefaultPrng.init(11);

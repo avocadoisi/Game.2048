@@ -82,7 +82,6 @@ const usage =
     \\              dump    (#159: trains from weights_path like resume and also stores every afterstate
     \\                       with max tile >= 4096 into a bounded buffer, written to dump_path at the end)
     \\              riskdump (#392: balanced low-space 2048 / 4096 / 8192+ reachable checkpoints)
-    \\              ft2     (#159: fine tuning from dump_path, loaded like resume; every self-play step also
     \\                       trains one uniformly drawn deep afterstate, so 50% of the updates stay on the
     \\                       self-play trajectory (shallow positions included) and 50% land on the deep tail)
     \\              restart (#159: fine tuning that starts every self-play game on a uniformly drawn deep
@@ -132,9 +131,7 @@ const usage =
     \\  replay_k      afterstates re-trained per game for variant replay|tnet (default 30)
     \\  weights_path  file to load (train_games 0) or write (default ai/solver/nn_weights.bin); use a temp path for variant runs
     \\  train_seed    seed for weight init and self-play games (default 1, omitted = same weights as before #56)
-    \\  dump_path     file for the deep-position buffer (#159); required by dump variants|ft2|restart, after a "-" par slot
-    \\  deep_every    (#207) for ft2: one deep update per this many self-play moves (default 1 = the #159
-    \\                mix, which diverges; 4..8 copies what the stable offline twin `dist` uses).
+    \\  dump_path     file for the deep-position buffer (#159); required by dump variants|restart, after a "-" par slot
     \\                For tch: the teacher search mode, `deep3` (default) or `h4` (3-ply + 4-ply in the endgame)
     \\  batch_scale   (#137) multiplier on the merged batch delta for `par` runs (default = sqrt of the
     \\                batch size, #203; `-` = 1 = the old mean, `8` = the #208 linear rule). Sits after
@@ -288,7 +285,6 @@ const Variant = enum {
     dump,
     riskdump,
     riskdump2,
-    ft2,
     restart,
     mix10,
     mix25,
@@ -324,7 +320,7 @@ const Variant = enum {
 
 /// Which arm of the old `max_args` if-chain a variant used. `rows` is the arm shared by the variants
 /// that read the eval-row slot; the others carry one variant-specific ceiling.
-const MaxArgs = enum { clip, value, rows, ft2_tch, dump, pairw_pairleaf, pairrow };
+const MaxArgs = enum { clip, value, rows, teacher, dump, pairw_pairleaf, pairrow };
 
 /// The teacher pass over a dump: `tch` replaces `<dump_path>.tch`, `tchadd` appends to it.
 const TeacherKind = enum { none, write, append };
@@ -442,8 +438,8 @@ const variant_specs = [_]VariantSpec{
     // distribution the 2-ply evaluation actually visits (#419).
     .{ .variant = .riskdump2, .build = &buildRiskDump2, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
     .{ .variant = .dumpp2, .build = &buildDumpP2, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
-    .{ .variant = .tch, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch, .teacher = .write, .dump_io = .read },
-    .{ .variant = .tchadd, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch, .teacher = .append, .dump_io = .read },
+    .{ .variant = .tch, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .teacher, .teacher = .write, .dump_io = .read },
+    .{ .variant = .tchadd, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .teacher, .teacher = .append, .dump_io = .read },
     .{ .variant = .dist, .build = &buildDist, .load_weights = true, .dump = true, .rows = false, .max_args = .value, .distill = .with_td },
     .{ .variant = .dson, .build = &buildDson, .load_weights = true, .dump = true, .rows = false, .max_args = .value, .reads_replay_k = true, .distill = .only },
     .{ .variant = .oi, .build = &buildPlain, .init_scale = 4 },
@@ -453,12 +449,11 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .mstd, .build = &buildPlain, .staged = true },
     .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
     .{ .variant = .riskdump, .build = &buildRiskDump, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
-    .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch, .dump_io = .read },
     .{ .variant = .restart, .build = &buildRestart, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
     .{ .variant = .mix10, .build = &buildMix10, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
     .{ .variant = .mix25, .build = &buildMix25, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
     .{ .variant = .riskmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
-    .{ .variant = .riskmix, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch, .dump_io = .read },
+    .{ .variant = .riskmix, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .teacher, .dump_io = .read },
     .{ .variant = .adam, .build = &buildAdam, .rows = false, .max_args = .value, .adam = true },
     .{ .variant = .tailw, .build = &buildTailw, .rows = false, .max_args = .value },
     .{ .variant = .clamp, .build = &buildClamp, .rows = false, .max_args = .value },
@@ -470,7 +465,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow, .pair = .rows, .eval_only = true },
     .{ .variant = .leaf, .build = &buildLeaf, .eval_only = true },
     .{ .variant = .pair, .build = &buildPlain, .rows = false, .pair = .tape },
-    .{ .variant = .tailhead, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch, .dump_io = .read },
+    .{ .variant = .tailhead, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .teacher, .dump_io = .read },
     .{ .variant = .par, .build = &buildPlain },
     .{ .variant = .lam, .build = &buildSweepReplay, .max_args = .value, .reads_replay_k = true },
     .{ .variant = .rlam, .build = &buildSweepReplay, .load_weights = true, .max_args = .value, .reads_replay_k = true },
@@ -668,11 +663,6 @@ fn buildDumpP2(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .dump_record = true, .dump = ctx.dump, .selfplay = .deep2 };
 }
 
-/// `ft2`: one deep update per `deep_every` self-play moves (that count at index 12).
-fn buildFt2(ctx: *const BuildCtx) anyerror!nn.Options {
-    return .{ .deep_mix = true, .dump = ctx.dump, .deep_every = try parseDeepEvery(ctx.args) };
-}
-
 /// `restart`: every self-play game starts on a deep afterstate of `dump` plus one spawn.
 fn buildRestart(ctx: *const BuildCtx) anyerror!nn.Options {
     return .{ .restart = true, .dump = ctx.dump };
@@ -792,7 +782,7 @@ fn maxArgs(spec: VariantSpec, row_spec: ?[]const u8, use_par: bool) usize {
         .clip => 15,
         .value => 14,
         .rows => if (row_spec != null) 14 else if (use_par) 13 else 11,
-        .ft2_tch => if (row_spec != null) 14 else 13,
+        .teacher => if (row_spec != null) 14 else 13,
         .dump => if (row_spec != null) 14 else 12,
         .pairw_pairleaf => if (use_par) 13 else 12,
         .pairrow => 13,
@@ -847,9 +837,7 @@ fn parseTeacherMode(args: []const []const u8) !nn.Mode {
     return error.InvalidTeacherMode;
 }
 
-/// `ft2` takes the deep-half thinning after the dump path: arg 12 is `deep_every`, one deep
-/// update per that many self-play moves. `1` is the 50% mix, which diverges to NaN; 4..8 is the
-/// mix the stable offline twin (`dist`) uses.
+/// `riskmix` takes the deep share after the dump path: arg 12 is the percentage (0..100, default 25).
 fn parseRestartPercent(args: []const []const u8) !u8 {
     const par = args.len > 10 and std.mem.eql(u8, args[10], "par");
     const index: usize = if (par) 13 else 12;
@@ -857,14 +845,6 @@ fn parseRestartPercent(args: []const []const u8) !u8 {
     const percent = std.fmt.parseInt(u8, args[index], 10) catch return error.InvalidRestartPercent;
     if (percent > 100) return error.InvalidRestartPercent;
     return percent;
-}
-
-fn parseDeepEvery(args: []const []const u8) !u32 {
-    if (args.len <= 12) return 1;
-    if (std.mem.eql(u8, args[12], "-")) return 1;
-    const every = std.fmt.parseInt(u32, args[12], 10) catch return error.InvalidDeepEvery;
-    if (every == 0) return error.InvalidDeepEvery;
-    return every;
 }
 
 /// `dist` / `dson` take the teacher mix after the dump path: arg 12 is `distill_every`
@@ -1726,7 +1706,7 @@ pub fn main(init: std.process.Init) !void {
     // `use_resume` only decides whether `weights_path` is loaded; the variant's options come from its own
     // builder, never from this flag.
     const use_resume = spec.load_weights;
-    // Variants that take dump_path at index 11: `dump` writes it, `ft2` and `restart` read it.
+    // Variants that take dump_path at index 11: `dump` writes it, `restart` reads it.
     const uses_dump = spec.dump;
     const replay_k: usize = try cli.argOr(usize, args, 7, default_replay_k);
     const weights_path: []const u8 = try cli.argOr([]const u8, args, 8, default_weights_path);
@@ -2766,17 +2746,6 @@ test "usage text lists the aligned 2-ply variants (#158)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "tp2     (#158") != null);
 }
 
-test "ft2 deep_every parses, defaults to 1 and rejects 0 (#207)" {
-    const none = [_][]const u8{ "nn", "2000", "0", "9000", "0.0003", "1", "ft2", "30", "/tmp/w.bin", "1", "-", "/tmp/d.bin" };
-    try std.testing.expectEqual(@as(u32, 1), try parseDeepEvery(&none));
-    const dash = [_][]const u8{ "nn", "2000", "0", "9000", "0.0003", "1", "ft2", "30", "/tmp/w.bin", "1", "-", "/tmp/d.bin", "-" };
-    try std.testing.expectEqual(@as(u32, 1), try parseDeepEvery(&dash));
-    const eight = [_][]const u8{ "nn", "2000", "0", "9000", "0.0003", "1", "ft2", "30", "/tmp/w.bin", "1", "-", "/tmp/d.bin", "8" };
-    try std.testing.expectEqual(@as(u32, 8), try parseDeepEvery(&eight));
-    const zero = [_][]const u8{ "nn", "2000", "0", "9000", "0.0003", "1", "ft2", "30", "/tmp/w.bin", "1", "-", "/tmp/d.bin", "0" };
-    try std.testing.expectError(error.InvalidDeepEvery, parseDeepEvery(&zero));
-}
-
 test "usage text lists the distillation variants (#167)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "d2      (#167") != null);
     try std.testing.expect(std.mem.indexOf(u8, usage, "d3      (#167") != null);
@@ -2923,14 +2892,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",     "backward",     "replay",    "tnet",      "priority",  "midgame",   "midmix",    "sym",
-        "symlam",   "symbatch",     "rsym",      "rtgt",      "td1t",      "explore",   "explore20", "open8",
-        "nstep",    "death",        "t2",        "p2",        "tp2",       "d2",        "d3",        "dumpp2",
-        "tch",      "tchadd",       "dist",      "dson",      "oi",        "oi16",      "resume",    "mstd",
-        "dump",     "riskdump",     "riskdump2", "ft2",       "restart",   "mix10",     "mix25",     "riskmix25",
-        "riskmix",  "adam",         "tailw",     "clamp",     "shape",     "clip",      "pairw",     "pairesn",
-        "pairleaf", "pairrow",      "leaf",      "pair",      "par",       "lam",       "rlam",      "popart",
-        "tailhead", "popartresume", "expspawn",  "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
+        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
+        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
+        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
+        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
+        "dump",         "riskdump", "riskdump2", "restart",   "mix10",     "mix25",    "riskmix25", "riskmix",
+        "adam",         "tailw",    "clamp",     "shape",     "clip",      "pairw",    "pairesn",   "pairleaf",
+        "pairrow",      "leaf",     "pair",      "par",       "lam",       "rlam",     "popart",    "tailhead",
+        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2945,11 +2914,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tailhead", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "riskdump2", "dumpp2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tailhead", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tailhead", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "riskdump2", "dumpp2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tailhead", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -3018,7 +2987,7 @@ test "variant table carries the run facts every variant name used to be compared
     const optimistic = [_][]const u8{ "oi", "oi16" };
     const popart = [_][]const u8{ "popart", "popartresume" };
     const popart_resume = [_][]const u8{"popartresume"};
-    const reads_dump = [_][]const u8{ "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "tailhead" };
+    const reads_dump = [_][]const u8{ "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "tailhead" };
     const writes_dump = [_][]const u8{ "dump", "dumpp2", "riskdump", "riskdump2" };
     const distills = [_][]const u8{ "dist", "dson" };
     const distill_only = [_][]const u8{"dson"};
@@ -3120,7 +3089,6 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "dump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskdump", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "riskdump2", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
-        .{ .name = "ft2", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "restart", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "mix10", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
         .{ .name = "mix25", .no_rows = 12, .no_rows_par = 12, .rows = 14 },
@@ -3309,7 +3277,6 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "dump", .opts = .{ .dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "riskdump", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .greedy1 } },
         .{ .name = "riskdump2", .opts = .{ .dump_record = true, .risk_dump_record = true, .dump = &fixture.dump, .selfplay = .deep2 } },
-        .{ .name = "ft2", .opts = .{ .deep_mix = true, .dump = &fixture.dump, .deep_every = 1 } },
         .{ .name = "restart", .opts = .{ .restart = true, .dump = &fixture.dump } },
         .{ .name = "mix10", .opts = .{ .restart_percent = 10, .dump = &fixture.dump } },
         .{ .name = "mix25", .opts = .{ .restart_percent = 25, .dump = &fixture.dump } },
@@ -3379,7 +3346,6 @@ test "builders take the slots' values and the borrowed buffers from the context 
     try std.testing.expect((try buildAdam(&ctx)).adam.? == &fixture.adam);
     try std.testing.expect((try buildPriority(&ctx)).priority.? == &fixture.priority);
     try std.testing.expect((try buildDump(&ctx)).dump.? == &fixture.dump);
-    try std.testing.expect((try buildFt2(&ctx)).dump.? == &fixture.dump);
     try std.testing.expect((try buildDist(&ctx)).distill.? == fixture.teachers);
     const dist = try buildDist(&ctx);
     try std.testing.expectEqual(@as(u32, 4), dist.distill_every);
