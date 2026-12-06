@@ -4295,3 +4295,17 @@ budget は 1,000 / 2,000 / 5,000 games、各点を 160 games（8 ranges × 20、
 `node scripts/wasm-smoke.mjs` → `OK: 3 policies (nn2, nn3, nn3e), 10 applied moves, slowest solve 4 ms`、
 `node scripts/wasm-root.test.mjs` / `scripts/search-workers.test.mjs` 通過、`bash scripts/gate.sh fast` 通過。
 ブラウザの強さの表（README の `nn2` / `nn3` 行）は新しい同梱 net で取り直した。
+
+## 2026-12-06: 二度目の anneal は効かない（#492）— レシピは不動点にいる
+
+| arm | tail_score_320（2 tape） | 学習 | stint |
+| --- | ---: | ---: | ---: |
+| 1 stint x 5,000 局（kept） | **125,816.5** | 15.3 s / 7.48M moves | 1 |
+| 2 stint x 5,000 局（`PIPELINE=restart`） | 124,975.1 | 34.5 s / 15.1M moves | 2 |
+
+- 5,000 局の最適点が anneal の形の産物なら、schedule を張り直す二度目の焼きで伸びるはずだったが、
+  2 倍の計算量で −0.7%。7,000 局連続（#457、147,125.1）、6 seed soup（#478）、soup start（#464）、
+  pool の再録（#463）と同じ結論で、このレシピは自分の出力に対して不動点。
+- 計測の修正: 2 stint の run はコスト指標が最後の stint しか数えておらず、`PIPELINE=restart` が
+  実際の半分（17.4 s vs 34.5 s）に見えていた。`training_stints_<arm>` を追加し、
+  `training_seconds` / `training_moves` は全 stint の合計にした。

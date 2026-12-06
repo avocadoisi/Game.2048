@@ -527,3 +527,15 @@ Clean 320-board tape seeds 29960..30279, both artifacts measured once, 2-ply, 40
 - shipped `ai/solver/nn_weights.bin`: 136,455.7 +- 1594.9, reach4096 318, reach8192 266, reach16384 0, 5,735 moves
 +12,775 score and +24 reach8192 = 8.5 stderr. Four disjoint tapes now agree that the recipe is worth +12.8k to +13.2k,
 so the ship case does not depend on the tuning tapes.
+
+## #492 二度目の anneal（PIPELINE=restart）は効かない — レシピは自分の出力で不動点
+
+- 仮説: 5,000 局の最適点は anneal の形の産物なので、もう一度 3e-4→10% を張り直せば 7,000 局連続
+  （#457 で悪化）より効くはず。
+- 結果: 2 stint x 5,000 局（seed 2 3 4）で `tail_score_320` 124,975.1 vs 125,816.5（−0.7%）。
+  10,000 局ぶん払って何も得ていない。
+- 学び: 同じ pool・同じレシピで自分の出力をもう一度焼いても動かない。7,000 局（#457）、
+  6 seed（#478）、soup start（#464）、pool の再録（#463）と同じ「不動点」の証拠が 5 つそろった。
+  ここから先はレシピの調整ではなく仕組みの変更（より大きい net / 別の target / 蒸留）が要る。
+- 副産物: `PIPELINE` 系は stint が 2 つになるのに、コスト指標が最後の stint しか数えていなかった
+  （#492 の candidate が 17.4 s と出ていたが実際は 34.5 s）。`training_stints_<arm>` を足して合計に直した。
