@@ -107,11 +107,14 @@ printf 'target    2048 %s / 4096 %s / 8192 %s\n' "$min_rung" "$min_rung" "$n_tar
 echo
 printf '%-8s %-6s %6s %8s %9s %9s %8s %8s\n' plan rung games P8192 P16384 se8192 se16384 seconds
 
-want() { [[ " $plans " == *" $1 "* ]]; }
+# a plan is "wanted" when its name appears in PLANS; compared inline rather than through a helper,
+# because shellcheck's SC2310 forbids calling a function in an if-condition (`set -e` is off there).
+want_full=0
+[[ " $plans " == *" full "* ]] && want_full=1
 
 # full plan: one sample set, straight rates
 # shellcheck disable=SC2310 # `want` is one `[[ ]]` membership test, so nothing in it can fail
-if want full; then
+if ((want_full)); then
   row=$(run_games 0 "$n_full")
   fn=$(total_of "$row")
   fh8192=$(count 8192 "$row")
@@ -130,7 +133,7 @@ fi
 
 # equal plan: three rungs, chain the rates
 # shellcheck disable=SC2310 # `want` is one `[[ ]]` membership test, so nothing in it can fail
-if want equal; then
+if [[ " $plans " == *" equal "* ]]; then
   eq2048=$(run_games 2048 "$n_equal")
   eq4096=$(run_games 4096 "$n_equal")
   eq8192=$(run_games 8192 "$n_equal")
@@ -157,7 +160,7 @@ fi
 
 # target plan: minimal shallow rungs, the rest at rung 8192
 # shellcheck disable=SC2310 # `want` is one `[[ ]]` membership test, so nothing in it can fail
-if want target; then
+if [[ " $plans " == *" target "* ]]; then
   tg2048=$(run_games 2048 "$min_rung")
   tg4096=$(run_games 4096 "$min_rung")
   tg8192=$(run_games 8192 "$n_target")
@@ -180,11 +183,11 @@ if want target; then
   printf '%-8s %-6s %6s %8s %9s %9s %8s %8s\n' target chain "$tg_n" "$tg_p2" "$tg_p3" "$tg_se2" "$tg_se3" "$tg_sec"
 
 fi
-if want full; then
+if ((want_full)); then
   printf '\nresolution against the full plan (same budget, higher is better)\n'
 fi
 for plan in equal target; do
-  want "$plan" || continue
+  [[ " $plans " == *" $plan "* ]] || continue
   case $plan in
     equal) p2=$eq_p2 p3=$eq_p3 se2=$eq_se2 se3=$eq_se3 ;;
     target) p2=$tg_p2 p3=$tg_p3 se2=$tg_se2 se3=$tg_se3 ;;
@@ -195,7 +198,7 @@ for plan in equal target; do
   esac
   [[ $plan == equal && -z ${eq_p2:-} ]] && continue
   [[ $plan == target && -z ${tg_p2:-} ]] && continue
-  want full || continue
+  ((want_full)) || continue
   printf '%-8s P8192 %5s%% (se %4s) x%s   P16384 %4s%% (se %4s) x%s\n' "$plan" \
     "$(awk -v x="$p2" 'BEGIN { printf "%.1f", 100 * x }')" "$se2" \
     "$(awk -v a="$full_se2" -v b="$se2" 'BEGIN { printf "%.2f", (b > 0 ? a / b : 0) }')" \
