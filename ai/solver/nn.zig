@@ -3952,9 +3952,9 @@ pub const Dump = struct {
     fn pushRung(self: *const Dump, rung: core.Tile, board: Board, out: []Board, n: usize) usize {
         _ = self;
         if (n == out.len) return n;
-        const max = core.maxTile(board);
-        const hit = if (rung >= 8192) max >= rung else max == rung;
-        if (!hit) return n;
+        // Exact tile only: a pool board that already holds `rung` or more would otherwise start the
+        // rung game one tile up and score the reach without a move (#412).
+        if (core.maxTile(board) != rung) return n;
         out[n] = board;
         return n + 1;
     }
@@ -10044,8 +10044,12 @@ test "rungBoards picks one rung out of every pool class (#494)" {
     deep[2][3] = 0;
     var deeper: Board = deep;
     deeper[0][0] = 8192;
+    // A board that already holds 16384 must not be admitted as a rung-8192 start (#412).
+    var over: Board = deep;
+    over[0][0] = 16384;
     buffer.offerRisk(deep);
     buffer.offerRisk(deeper);
+    buffer.offerRisk(over);
 
     var out: [8]Board = undefined;
     try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(1024, &out));
@@ -10053,8 +10057,10 @@ test "rungBoards picks one rung out of every pool class (#494)" {
     try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(4096, &out));
     try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(8192, &out));
     try std.testing.expectEqual(@as(usize, 0), buffer.rungBoards(512, &out));
-    // 8192 means "8192 or deeper", so the 4096 board must not be picked for it.
+    // Exact tile only: the 4096 board is not a rung-8192 start, the 16384 board is a rung-16384 one.
     try std.testing.expectEqual(@as(core.Tile, 8192), core.maxTile(out[0]));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(16384, &out));
+    try std.testing.expectEqual(@as(core.Tile, 16384), core.maxTile(out[0]));
 }
 
 test "start_board plays from that board instead of the opening (#494)" {
