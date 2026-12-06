@@ -16,12 +16,17 @@
 #   SPLIT_ENV                             extra env for both arms, e.g. GAME2048_SPLIT=mixture
 #   CONTROL_ENV, CANDIDATE_ENV            extra env for one arm, e.g. GAME2048_ADAM_LR=3e-4
 #   ARM                                   all | control | candidate
+#   CACHE                                 0 = train and evaluate the control arm fresh (default 1 = reuse
+#                                         the entry whose key covers everything the arm depends on)
+#   CONTROL_CACHE_DIR                     where those entries live (default .auto/cache/control)
 set -euo pipefail
 # Optional per-run overrides (gitignored): the experiment runner always invokes this exact path, so a
 # screen is selected by writing `.auto/screen.env` rather than by prefixing the command with variables.
 # shellcheck disable=SC1091 # the override file is optional and untracked
 [[ -f .auto/screen.env ]] && . .auto/screen.env
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+# shellcheck disable=SC1091 # the helper sits next to this script
+. .auto/control-cache.sh
 d=${DUMP:-/tmp/game2048-risk-v2.dmp}
 s=${SHALLOW_DUMP:-/tmp/game2048-shallow-both-v1.dmp}
 share=${SHARE:-30}
@@ -30,6 +35,31 @@ eseed=${EVAL_SEED:-29000}
 eranges=${EVAL_RANGES:-8}
 arc_pool=${ARC_POOL:-${DUMP:-/tmp/game2048-risk-v2.dmp}}
 
+arm_train_metrics() { # arm games
+  local arm=$1 arm_games=$2 stints
+  # Every stint counts: a two-pass pipeline trains `arm_games` twice per seed, so taking the last line
+  # would report half the cost (that is how `PIPELINE=restart` looked 2x cheaper than it was, #492).
+  stints=$(grep -c "trained $arm_games games," "/tmp/game2048-mix-$arm.log" || true)
+  printf 'METRIC training_stints_%s=%s\n' "$arm" "$stints"
+  printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | sed -E 's/.* in ([0-9.]+) s .*/\1/' | awk '{s+=$1; n+=1} END {printf "%.1f", s}')"
+  printf 'METRIC training_moves_%s=%s\n' "$arm" "$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/' | awk '{s+=$1; n+=1} END {printf "%.0f", s}')"
+}
+
+# Both metric functions read the arm's own logs, so a cache hit prints what a fresh run prints.
+arm_eval_metrics() { # arm
+  local arm=$1 score reach tapes=${EVAL_SEEDS:-$eseed} tape scores=() i=0
+  for tape in $tapes; do
+    i=$((i + 1))
+    scores+=("$(grep -o 'avg score=[0-9.]*' "/tmp/game2048-mix-eval-$arm-$i.log" | tail -1 | cut -d= -f2)")
+  done
+  score=$(printf '%s\n' "${scores[@]}" | awk '{s+=$1; n+=1} END {printf "%.1f", s/n}')
+  reach=$(grep -o 'reach4096=[0-9]*/[0-9]* reach8192=[0-9]*/[0-9]*' "/tmp/game2048-mix-eval-$arm.log" | tail -1)
+  printf 'METRIC score_%s=%s\n' "$arm" "$score"
+  eval "score_$arm=\$score"
+  printf 'METRIC reach_%s=%s\n' "$arm" "$(printf '%s' "$reach" | sed -E 's#reach4096=([0-9]+)/([0-9]+) reach8192=([0-9]+)/([0-9]+)#\1, \3#')"
+}
+
+# shellcheck disable=SC2206 # the env and build-flag blocks expand to words (NAME=value, -Dword)
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
   local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_ramp arm_lr
@@ -67,89 +97,152 @@ arm_run() { # arm variant
   local arm_seeds
   if [[ "$arm" == control ]]; then arm_seeds=${CONTROL_SEEDS:-}; else arm_seeds=${CANDIDATE_SEEDS:-}; fi
   [[ -f "$dump" && -f "$shallow" ]]
-  : > "/tmp/game2048-mix-$arm.log"
-  # A seed list trains several fine-tunes and scores their weight average (#424): one realization of the
-  # recipe is a ±5k lottery at 80 games, so the average is the stable object to compare.
-  local seed_files=() seed
-  for seed in ${arm_seeds:-1}; do
-    local target=$out
-    if [[ -n "$arm_seeds" ]]; then target=/tmp/game2048-mix-$arm-seed$seed.bin; fi
-    # `arm_start` is the file the run warm-starts from: the shipped weights by default, or a random-init
-    # net (made by the `base` variant, the one family that random-inits) for a build whose weight shapes
-    # differ from the shipped file (#440).
-    cp "$arm_start" "$target"
-    local arm_dump=$dump
-    local passes=1
-    # `PIPELINE=twopass` is one round of expert iteration (#442): fine-tune for `games` on the shipped
-    # pools, re-record *both* start classes from that model, then fine-tune a second `games` from it on
-    # the refreshed starts. It costs two passes of games and one extra recording pass, so the secondary
-    # time metric is what decides whether it pays.
-    # `PIPELINE=restart` (#479) runs a second stint of the same length from the stint-1 model with the
-    # lr schedule restarted, so the decayed tail of pass 1 is followed by a fresh 3e-4 -> 10% anneal
-    # instead of the near-zero steps that make a longer single stint worse (#457). No recording pass:
-    # the pools stay as they are, which is the only difference from `twopass`.
-    if [[ "${arm_pipeline:-}" == twopass || "${arm_pipeline:-}" == restart ]]; then passes=2; fi
-    local pass pass_dump=$dump
-    local pass_shallow=$shallow
-    for ((pass = 1; pass <= passes; pass++)); do
-      # shellcheck disable=SC2086 # the env blocks expand to NAME=value words
-      env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_RESTART_RAMP="$arm_ramp" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share" \
-        zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
-      if [[ "${arm_pipeline:-}" == twopass && "$pass" -eq 1 ]]; then
-        cp "$target" "$target.pass1"
-        # Only the shallow class is re-recorded, and only the `dump` family saves the buffers: the save
-        # block lives inside `if (is_dump)`, so a `riskmix` run writes neither file, and the family is
-        # serial (`par` is rejected). The deep file this pass writes is scratch; pass 2 keeps the
-        # shipped deep pool. The shallow file is written from scratch, which is what a refresh needs.
-        arm_dump=$dump
-        pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
-        rm -f "$pass_shallow" "/tmp/game2048-twopass-$arm-deep.dmp"
-        # shellcheck disable=SC2086 # ${arm_build:-} expands to build flags
-        env ${SPLIT_ENV:-} ${arm_env:-} GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT="$arm_share" \
-          zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 0 1 dump "$arm_replay" "$target.pass1" "$seed" - "/tmp/game2048-twopass-$arm-deep.dmp" 2>&1 | tee -a "/tmp/game2048-mix-$arm.log"
-        pass_dump=$arm_dump
-      fi
-    done
-    seed_files+=("$target")
-  done
-  # `SOUP_START=1` averages the run's start file into the seed average (#464): the shipped net is a
-  # different basin from any single fine-tune, and mixing it in costs one more file in the average.
-  if [[ -n "$arm_seeds" ]]; then python3 scripts/nn_avg.py "$out" "${seed_files[@]}"; fi
-  if [[ "${arm_soup_start:-0}" == 1 ]]; then python3 scripts/nn_avg.py "$out" "$arm_start" "$out"; fi
-  # Every stint counts: a two-pass pipeline trains `arm_games` twice per seed, so taking the last line
-  # would report half the cost (that is how `PIPELINE=restart` looked 2x cheaper than it was, #492).
-  local stints
-  stints=$(grep -c "trained $arm_games games," "/tmp/game2048-mix-$arm.log" || true)
-  printf 'METRIC training_stints_%s=%s\n' "$arm" "$stints"
-  printf 'METRIC training_seconds_%s=%s\n' "$arm" "$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | sed -E 's/.* in ([0-9.]+) s .*/\1/' | awk '{s+=$1; n+=1} END {printf "%.1f", s}')"
-  printf 'METRIC training_moves_%s=%s\n' "$arm" "$(grep "trained $arm_games games," "/tmp/game2048-mix-$arm.log" | sed -E 's/.*trained [0-9]+ games, ([0-9]+) moves.*/\1/' | awk '{s+=$1; n+=1} END {printf "%.0f", s}')"
-  # Holdout score of the produced model, on the same spawn tape for both arms. `EVAL_SEEDS` (#482)
-  # plays the same 320-game block on several tapes and averages them: a single 320-game tape carries
-  # 1.4-2.1k of sampling error, and two artifacts of the same recipe can differ by 6k on one tape while
-  # agreeing on another, so the primary metric is the mean over the tapes (each tape is disjoint, so the
-  # mean is one measurement of the artifact, not of the tape).
-  local score reach tapes=${EVAL_SEEDS:-$eseed} tape scores=() i=0
-  # Mid-start evaluation (#496): `EVAL_RUNG` starts every eval game at that rung instead of the opening
-  # (rung 2048 reproduces the full game's reach exactly at 0.68x the time). The number it reports is then
-  # the *tail* score, so the metric is emitted as `tail_score_320`; `EVAL_RUNG=0` restores whole games and
-  # `score_320g`.
-  local eval_rung=${EVAL_RUNG:-2048}
-  local rung_env=()
-  if [[ "$eval_rung" != 0 ]]; then
-    rung_env=(GAME2048_EVAL_RUNG="$eval_rung" GAME2048_EVAL_POOL="$dump")
-  fi
+  local tapes=${EVAL_SEEDS:-$eseed} eval_rung=${EVAL_RUNG:-2048}
+  local train_log=/tmp/game2048-mix-$arm.log
+  local -a artifacts=("weights=$out" "train_log=$train_log" "eval_log=/tmp/game2048-mix-eval-$arm.log")
+  local -a cmd_env=() cmd_argv=()
+  local tape i=0
   for tape in $tapes; do
     i=$((i + 1))
-    # shellcheck disable=SC2086 # a build flag may be empty or a single -Dword
-    env "${rung_env[@]}" zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2 2>&1 | tee "/tmp/game2048-mix-eval-$arm-$i.log"
-    scores+=("$(grep -o 'avg score=[0-9.]*' "/tmp/game2048-mix-eval-$arm-$i.log" | tail -1 | cut -d= -f2)")
+    artifacts+=("eval_$i=/tmp/game2048-mix-eval-$arm-$i.log")
   done
-  score=$(printf '%s\n' "${scores[@]}" | awk '{s+=$1; n+=1} END {printf "%.1f", s/n}')
-  cp "/tmp/game2048-mix-eval-$arm-1.log" "/tmp/game2048-mix-eval-$arm.log"
-  reach=$(grep -o 'reach4096=[0-9]*/[0-9]* reach8192=[0-9]*/[0-9]*' "/tmp/game2048-mix-eval-$arm.log" | tail -1)
-  printf 'METRIC score_%s=%s\n' "$arm" "$score"
-  eval "score_$arm=\$score"
-  printf 'METRIC reach_%s=%s\n' "$arm" "$(printf '%s' "$reach" | sed -E 's#reach4096=([0-9]+)/([0-9]+) reach8192=([0-9]+)/([0-9]+)#\1, \3#')"
+
+  # The control arm is deterministic, so a screen that changes only the candidate reuses it by content
+  # key (#440). The `record` phase keys exactly the commands the `run` phase executes; a hit skips both
+  # the training and the evaluation. `CACHE=0` runs fresh and stores nothing.
+  local cache=${CACHE:-1} root=${CONTROL_CACHE_DIR:-.auto/cache/control} phase verdict
+  cc_material_reset
+  if [[ "$arm" == control && "$cache" == 0 ]]; then printf 'control cache: off (CACHE=0, fresh run)\n'; fi
+
+  for phase in record run; do
+    if [[ $phase == record ]]; then
+      [[ "$arm" == control && "$cache" != 0 ]] || continue
+      cc_material_add nn_executable "zig $(zig version)" "$(cc_build_inputs build.zig build.zig.zon src ai)"
+      cc_material_add ambient_env "$(cc_ambient_env)"
+      cc_material_add arm_start_sha256 "$(cc_sha256 "$arm_start")"
+      cc_material_add dump_sha256 "$(cc_sha256 "$dump")"
+      cc_material_add shallow_sha256 "$(cc_sha256 "$shallow")"
+      # The seed average is produced outside `zig build nn`, so its interpreter and script are inputs too.
+      if [[ -n "$arm_seeds" || "${arm_soup_start:-0}" == 1 ]]; then
+        cc_material_add train_tools "$(python3 --version 2>&1)" "$(cc_sha256 scripts/nn_avg.py)"
+      fi
+    else
+      : > "$train_log"
+    fi
+    # A seed list trains several fine-tunes and scores their weight average (#424): one realization of the
+    # recipe is a ±5k lottery at 80 games, so the average is the stable object to compare.
+    local seed_files=() seed
+    for seed in ${arm_seeds:-1}; do
+      local target=$out
+      if [[ -n "$arm_seeds" ]]; then target=/tmp/game2048-mix-$arm-seed$seed.bin; fi
+      # `arm_start` is the file the run warm-starts from: the shipped weights by default, or a random-init
+      # net (made by the `base` variant, the one family that random-inits) for a build whose weight shapes
+      # differ from the shipped file (#440).
+      if [[ $phase == run ]]; then cp "$arm_start" "$target"; fi
+      local arm_dump=$dump
+      local passes=1
+      # `PIPELINE=twopass` is one round of expert iteration (#442): fine-tune for `games` on the shipped
+      # pools, re-record *both* start classes from that model, then fine-tune a second `games` from it on
+      # the refreshed starts. It costs two passes of games and one extra recording pass, so the secondary
+      # time metric is what decides whether it pays.
+      # `PIPELINE=restart` (#479) runs a second stint of the same length from the stint-1 model with the
+      # lr schedule restarted, so the decayed tail of pass 1 is followed by a fresh 3e-4 -> 10% anneal
+      # instead of the near-zero steps that make a longer single stint worse (#457). No recording pass:
+      # the pools stay as they are, which is the only difference from `twopass`.
+      if [[ "${arm_pipeline:-}" == twopass || "${arm_pipeline:-}" == restart ]]; then passes=2; fi
+      local pass pass_dump=$dump
+      local pass_shallow=$shallow
+      for ((pass = 1; pass <= passes; pass++)); do
+        cmd_env=(${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_RESTART_RAMP="$arm_ramp" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share")
+        cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart")
+        if [[ $phase == record ]]; then
+          cc_material_add train_env "${cmd_env[@]}"
+          cc_material_add train_argv "${cmd_argv[@]}"
+        else
+          env "${cmd_env[@]}" "${cmd_argv[@]}" 2>&1 | tee -a "$train_log"
+        fi
+        if [[ "${arm_pipeline:-}" == twopass && "$pass" -eq 1 ]]; then
+          if [[ $phase == run ]]; then cp "$target" "$target.pass1"; fi
+          # Only the shallow class is re-recorded, and only the `dump` family saves the buffers: the save
+          # block lives inside `if (is_dump)`, so a `riskmix` run writes neither file, and the family is
+          # serial (`par` is rejected). The deep file this pass writes is scratch; pass 2 keeps the
+          # shipped deep pool. The shallow file is written from scratch, which is what a refresh needs.
+          arm_dump=$dump
+          pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
+          if [[ $phase == run ]]; then rm -f "$pass_shallow" "/tmp/game2048-twopass-$arm-deep.dmp"; fi
+          cmd_env=(${SPLIT_ENV:-} ${arm_env:-} GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT="$arm_share")
+          cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 0 1 dump "$arm_replay" "$target.pass1" "$seed" - "/tmp/game2048-twopass-$arm-deep.dmp")
+          if [[ $phase == record ]]; then
+            cc_material_add train_env "${cmd_env[@]}"
+            cc_material_add train_argv "${cmd_argv[@]}"
+          else
+            env "${cmd_env[@]}" "${cmd_argv[@]}" 2>&1 | tee -a "$train_log"
+          fi
+          pass_dump=$arm_dump
+        fi
+      done
+      seed_files+=("$target")
+    done
+    # `SOUP_START=1` averages the run's start file into the seed average (#464): the shipped net is a
+    # different basin from any single fine-tune, and mixing it in costs one more file in the average.
+    if [[ -n "$arm_seeds" ]]; then
+      cmd_argv=(python3 scripts/nn_avg.py "$out" "${seed_files[@]}")
+      if [[ $phase == record ]]; then
+        cc_material_add train_argv "${cmd_argv[@]}"
+      else
+        "${cmd_argv[@]}"
+      fi
+    fi
+    if [[ "${arm_soup_start:-0}" == 1 ]]; then
+      cmd_argv=(python3 scripts/nn_avg.py "$out" "$arm_start" "$out")
+      if [[ $phase == record ]]; then
+        cc_material_add train_argv "${cmd_argv[@]}"
+      else
+        "${cmd_argv[@]}"
+      fi
+    fi
+    if [[ $phase == run ]]; then arm_train_metrics "$arm" "$arm_games"; fi
+    # Holdout score of the produced model, on the same spawn tape for both arms. `EVAL_SEEDS` (#482)
+    # plays the same 320-game block on several tapes and averages them: a single 320-game tape carries
+    # 1.4-2.1k of sampling error, and two artifacts of the same recipe can differ by 6k on one tape while
+    # agreeing on another, so the primary metric is the mean over the tapes (each tape is disjoint, so the
+    # mean is one measurement of the artifact, not of the tape).
+    # Mid-start evaluation (#496): `EVAL_RUNG` starts every eval game at that rung instead of the opening
+    # (rung 2048 reproduces the full game's reach exactly at 0.68x the time). The number it reports is then
+    # the *tail* score, so the metric is emitted as `tail_score_320`; `EVAL_RUNG=0` restores whole games and
+    # `score_320g`.
+    local rung_env=()
+    if [[ "$eval_rung" != 0 ]]; then
+      rung_env=(GAME2048_EVAL_RUNG="$eval_rung" GAME2048_EVAL_POOL="$dump")
+    fi
+    i=0
+    for tape in $tapes; do
+      i=$((i + 1))
+      cmd_env=("${rung_env[@]}")
+      cmd_argv=(zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2)
+      if [[ $phase == record ]]; then
+        cc_material_add eval_env "${cmd_env[@]}"
+        cc_material_add eval_argv "${cmd_argv[@]}"
+      else
+        env "${cmd_env[@]}" "${cmd_argv[@]}" 2>&1 | tee "/tmp/game2048-mix-eval-$arm-$i.log"
+      fi
+    done
+    if [[ $phase == record ]]; then
+      verdict=$(cc_lookup "$root" "${artifacts[@]}")
+      if [[ $verdict == hit ]]; then
+        cc_restore "$root" "${artifacts[@]}"
+        printf 'control cache: hit %s (training and evaluation skipped)\n' "$(cc_key)"
+        arm_train_metrics "$arm" "$arm_games"
+        arm_eval_metrics "$arm"
+        return 0
+      fi
+      printf 'control cache: miss %s (%s)\n' "$(cc_key)" "${verdict#miss }"
+    else
+      cp "/tmp/game2048-mix-eval-$arm-1.log" "/tmp/game2048-mix-eval-$arm.log"
+      arm_eval_metrics "$arm"
+      if [[ "$arm" == control && "$cache" != 0 ]]; then cc_store "$root" "${artifacts[@]}"; fi
+    fi
+  done
 }
 
 mode=${ARM:-all}
