@@ -15,7 +15,7 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 
 | issue | 種別 | 回すもの | 前提 |
 | --- | --- | --- | --- |
-| #454 | 検証 | `scripts/rung-chain.sh ai/solver/nn_weights.bin /tmp/game2048-risk-v2.dmp`（80 局 paired、連鎖予測 vs フル実測、reach8192 ±2pp） | #412 の merge 後が望ましい（rung 8192 の開始盤面に 16384+ が混じると到達が自動成功になる） |
+| ~~#454~~ | 検証 | 済（2026-12-07）: `FULL=1 GAMES=80 RANGES=1 SEED=29000` で `P(8192)` 予測 93.5% / 実測 92.5%（比 1.01）、`P(16384)` 1.2% / 1.2%（0.94）、score 149,822 / 153,939（0.973）、3 rung で 95.7 s / フル 80 局 61 s。数値は `docs/measurement.md` の「Chained rungs」節 | 済 |
 | #448 | 計測 | (1) `ai/solver/nn_slow_test.zig` の 58 本を 1 本ずつ `zig build test-slow "-Dtest-filter=<正確な test 名>" --summary all` で計時し（filter は compile-time なので 1 本ごとにビルド。名前は `grep -n '^test "' ai/solver/nn_slow_test.zig`）、`run test` 行の wall を `docs/measurement.md` のスループット表に足す。(2) `time zig build test` / `time zig build test-slow` / `time scripts/gate.sh all` を計り、CI（`.github/workflows/gate.yml`）の `timeout-minutes: 90` に収まるか確認 | merge 済み（`6d4d59d`）。`test-slow -Dslow-tests=false` で 58 本全部がコンパイルを通ることを確認、`node --test` 16 本（nn_avg 2 / stage-stats 9 / gate 5）緑。`gate.sh all` は wasm ビルド + node テストを足したので前より重い |
 | #443 | 検証 | `zig build wasm -Doptimize=ReleaseFast` + `scripts/wasm-smoke.mjs`（`.reach` の形式検査、nn3e の 5 秒応答） | merge 済み（`a3f992c`）。ladder と smoke 検査は既存、description の出所と docs の記述を直した |
 

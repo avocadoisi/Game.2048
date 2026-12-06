@@ -36,6 +36,18 @@ independent nets on the same boards, with verdicts `pass` / `fail` / `flat` (`--
 `score = 20,199 + rung-2048 avg`. At 80 games per rung it reproduced a full-game row within 1% on all
 three probabilities (ratios 1.00 / 1.01 / 0.94, score 0.973) for 85 s against 61 s.
 
+Measured on the shipped net at 80 games per rung (seed 29000, `FULL=1`, 2026-12-07):
+
+| rung | score | moves | s | reach4096 | reach8192 | reach16384 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 129,623.0 | 5,266.2 | 37.0 | 80/80 | 71/80 | 1/80 |
+| 4096 | 106,194.6 | 4,348.4 | 35.6 | 80/80 | 75/80 | 0/80 |
+| 8192 | 61,157.0 | 2,775.5 | 23.1 | 80/80 | 80/80 | 1/80 |
+
+with `c(2048->4096) = 1.0000`, `c(4096->8192) = 0.9375`, `c(8192->16384) = 0.0125`, so
+`P(8192) = 93.5%` predicted against 92.5% measured and `P(16384) = 1.2%` against 1.2% (ratios 1.01 /
+0.94); `c(2048->4096)` saturates at 80 games, so the informative coefficients are the two above it.
+
 ## 2026-12-07: 同じ秒数をどう配分するか（#455）— 均等配分はフルに負ける、深い弧に寄せると 3.4 倍
 
 #454 の連鎖は「各 rung に同じ局数」で較正していた。同じ局数なら連鎖の総コストはフルを上回るので、
