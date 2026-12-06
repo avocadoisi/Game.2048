@@ -337,6 +337,24 @@ pub fn build(b: *std.Build) void {
     const nn_tests = b.addTest(.{ .filters = test_filters, .root_module = nn_mod });
     const run_nn_tests = b.addRunArtifact(nn_tests);
 
+    // The slow full-game / training regression tests are a separate root: `zig build test` then
+    // compiles and runs only the cheap ones, and `test-slow` runs these.
+    const nn_slow_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/nn_slow_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "parallel", .module = parallel_mod },
+                .{ .name = "nn", .module = nn_mod },
+            },
+        }),
+    });
+    const run_nn_slow_tests = b.addRunArtifact(nn_slow_tests);
+    b.step("test-slow", "Run the slow full-game / training regression tests only").dependOn(&run_nn_slow_tests.step);
+
     const stats_tests = b.addTest(.{ .filters = test_filters, .root_module = stats_mod });
     const run_stats_tests = b.addRunArtifact(stats_tests);
 
@@ -664,38 +682,35 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/search-workers.mjs"), .{ .custom = "web" }, "search-workers.mjs").step);
     wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/solver-worker.mjs"), .{ .custom = "web" }, "solver-worker.mjs").step);
 
-    // Per-target test steps: `zig build test` compiles all 16 targets in Debug (5-10 min), which is
+    // Per-target test steps: `zig build test` compiles all 19 targets in Debug (5-10 min), which is
     // too slow to verify one module and makes an agent look hung. These build one target only.
-    b.step("test-nn", "Run the nn unit tests only").dependOn(&run_nn_tests.step);
-    b.step("test-conv", "Run the conv net unit tests only").dependOn(&run_conv_tests.step);
-    b.step("test-stats", "Run the eval aggregation unit tests only").dependOn(&run_stats_tests.step);
-    b.step("test-nn-main", "Run the nn CLI unit tests only").dependOn(&run_nn_main_tests.step);
-    b.step("test-core", "Run the core unit tests only").dependOn(&run_core_tests.step);
-    b.step("test-solver", "Run the solver unit tests only").dependOn(&run_solver_tests.step);
-    b.step("test-bench", "Run the bench unit tests only").dependOn(&run_bench_tests.step);
-    b.step("test-ranking", "Run the ranking unit tests only").dependOn(&run_ranking_tests.step);
     const bb_tests = b.addTest(.{ .filters = test_filters, .root_module = bitboard_mod });
     const run_bb_tests = b.addRunArtifact(bb_tests);
-    b.step("test-bb", "Run the packed-bitboard unit tests only").dependOn(&run_bb_tests.step);
 
-    const test_step = b.step("test", "Run all unit tests");
-    test_step.dependOn(&run_core_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_solver_tests.step);
-    test_step.dependOn(&run_bench_tests.step);
-    test_step.dependOn(&run_nn_tests.step);
-    test_step.dependOn(&run_conv_tests.step);
-    test_step.dependOn(&run_stats_tests.step);
-    test_step.dependOn(&run_blob_tests.step);
-    test_step.dependOn(&run_nn_main_tests.step);
-    test_step.dependOn(&run_ntuple_tests.step);
-    test_step.dependOn(&run_ntuple_main_tests.step);
-    test_step.dependOn(&run_parallel_tests.step);
-    test_step.dependOn(&run_ga_tests.step);
-    test_step.dependOn(&run_tune_tests.step);
-    test_step.dependOn(&run_cmaes_tests.step);
-    test_step.dependOn(&run_ranking_tests.step);
-    test_step.dependOn(&run_evalab_tests.step);
-    test_step.dependOn(&run_probe_tests.step);
-    test_step.dependOn(&run_bb_tests.step);
+    const test_step = b.step("test", "Run every fast unit test");
+    const targets = [_]struct { name: []const u8, run: *std.Build.Step.Run }{
+        .{ .name = "core", .run = run_core_tests },
+        .{ .name = "exe", .run = run_exe_tests },
+        .{ .name = "solver", .run = run_solver_tests },
+        .{ .name = "bench", .run = run_bench_tests },
+        .{ .name = "nn", .run = run_nn_tests },
+        .{ .name = "conv", .run = run_conv_tests },
+        .{ .name = "stats", .run = run_stats_tests },
+        .{ .name = "blob", .run = run_blob_tests },
+        .{ .name = "nn-main", .run = run_nn_main_tests },
+        .{ .name = "ntuple", .run = run_ntuple_tests },
+        .{ .name = "ntuple-main", .run = run_ntuple_main_tests },
+        .{ .name = "parallel", .run = run_parallel_tests },
+        .{ .name = "ga", .run = run_ga_tests },
+        .{ .name = "tune", .run = run_tune_tests },
+        .{ .name = "cmaes", .run = run_cmaes_tests },
+        .{ .name = "ranking", .run = run_ranking_tests },
+        .{ .name = "evalab", .run = run_evalab_tests },
+        .{ .name = "probe", .run = run_probe_tests },
+        .{ .name = "bb", .run = run_bb_tests },
+    };
+    for (targets) |t| {
+        b.step(b.fmt("test-{s}", .{t.name}), b.fmt("Run the {s} unit tests only", .{t.name})).dependOn(&t.run.step);
+        test_step.dependOn(&t.run.step);
+    }
 }

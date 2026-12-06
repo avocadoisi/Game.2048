@@ -181,7 +181,8 @@ on-policy（greedy 自己対戦の軌道）でしか学習できない（#224）
 |---|---|
 | `pairw` 20 局（`.deep`、128/32 同士） | 680 s |
 | 非ペア `.deep` 20 局 1 本 | 90〜110 s（128/32）+ `zig build` の再チェック約 150 s |
-| `zig build test` 全ターゲット（Debug） | 約 50 分（nn のテストバイナリが支配的）、2 回目はキャッシュで 1 秒 |
+| `zig build test` 全ターゲット（Debug、速いテストのみ） | 要実測（#448 で nn の slow 58 本を `test-slow` に分離した。分離前の全ターゲットは約 50 分、nn のテストバイナリが支配的） |
+| `zig build test-slow`（nn の slow 58 本、Debug） | 要実測（1 本ずつは `.auto/run-queue.md` の #448 の行） |
 | `base` 20k ゲーム（par sqrt） | 約 340 s |
 | `dump` 1 本（65,536 深い局面, `dumpp2` 200 局） | 約 37 分 |
 | `tch` 1 本（65,536 局面の deep3 ラベル） | 約 100 s |

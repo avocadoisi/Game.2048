@@ -5,7 +5,7 @@
 Zig で書いた 2048。ゲームロジックを `2048.core` として切り出し、CLI / HTTP サーバー / WASM / solver AI が同じコアを使う。
 
 - Zig **0.17.1**（`std.Io` / `std.process.Init` 系 API）
-- `zig build test` で全ユニットテストが通ること
+- `zig build test`（速いユニットテスト）と `zig build test-slow`（遅い回帰テスト）が通ること
 - 乱数は注入式で、seed 固定なら同じゲーム・同じ solver の手順が再現する
 
 ## 開発方針
@@ -223,7 +223,7 @@ forward の局所計測は `zig build bench-forward -Doptimize=ReleaseFast -Dnn-
 ## 開発方針
 
 - Core first: ロジックを先に固め、上位層は薄く保つ
-- TDD: Red → Green → Refactor。`zig build test` が常に緑
+- TDD: Red → Green → Refactor。`zig build test` と `zig build test-slow` が常に緑
 - Deterministic: seed 固定で再現可能にする（時間予算を使う `expectimax_id` だけは例外）
 - 変更は issue → worktree → PR。1 行の docs 修正は main へ直接 commit。手順は global の `dev-workflow` skill（`/skill:dev-workflow`）
 - issue は `area:`（系統）と `kind:`（種別）のラベルで分類する。定義と絞り込み方は [docs/issues.md](docs/issues.md)
@@ -238,19 +238,22 @@ forward の局所計測は `zig build bench-forward -Doptimize=ReleaseFast -Dnn-
 ```bash
 nix develop
 scripts/gate.sh fast             # commit 前: format + lint
-scripts/gate.sh all              # push / PR 前: format + lint + zig build test
+scripts/gate.sh push             # push 前: format + lint + 速いテスト
+scripts/gate.sh all              # PR / CI: format + lint + test + test-slow + wasm + test-node
 scripts/gate.sh format --write   # 直す（zig fmt / shfmt / ruff format）
 scripts/gate.sh install          # nix を使わない場合だけ .githooks を有効化
 ```
 
-`nix develop` に入ると `core.hooksPath=.githooks` も設定される（pre-commit = `fast`、pre-push = `all`）。
+`nix develop` に入ると `core.hooksPath=.githooks` も設定される（pre-commit = `fast`、pre-push = `push`）。
 WIP の push は `git push --no-verify` で飛ばせるが、PR では GitHub Actions が同じ `scripts/gate.sh all`
 を走らせる。
 
 - format: `zig fmt --check` / `shfmt -d` / `ruff format --check`
 - lint: `shellcheck`（`enable=all`。shfmt が担う SC2250・SC2292 と、意図的な fallback の SC2312 だけ
   理由付きで off）、`ruff check`（`select=["ALL"]`。例外は `ruff.toml` に理由付き）、`node --check`
-- test: `zig build test`
+- test: `zig build test`（速いユニットテスト全部、19 ターゲット）と `zig build test-slow`（`ai/solver/nn_slow_test.zig` の
+  遅い回帰テスト 58 本）。`all` はこれに `zig build wasm -Doptimize=ReleaseFast` と `node --test scripts/*.test.mjs` を足す
+  （node テストは wasm を読むので wasm ビルドの後。wasm が無ければ `test-node` は skip せず失敗する）
 - docs と HTML は lint しない。日本語の表を折り返す markdown linter は形を壊すだけで、`src/web/index.html`
   は `scripts/wasm-smoke.mjs` がビルド後の挙動（方針一覧・既定・応答時間）で検査している
 
