@@ -142,6 +142,9 @@ const usage =
     \\                tnet's sync interval in merged batches (default 100) and clip's cap (default 1, the
     \\                sym_batch_clip scale). Arg 14 then picks clip's mode, `norm` (default) or `step`.
     \\
+    \\A slot the run does not read is refused with any value but its default: replay_k outside
+    \\replay|tnet|lam|rlam|dson, and train_seed at train_games 0 (tch|tchadd excepted).
+    \\
     \\  variant+xtime (#336) one explicit extension after a promising first timeout: training 60 -> 300
     \\                seconds per game, NN evaluation 30 -> 120 minutes per game. Otherwise no extension.
     \\                A timed-out game is never aggregated or saved; a second timeout closes inconclusive.
@@ -323,14 +326,18 @@ const VariantSpec = struct {
     dump: bool = false,
     rows: bool = true,
     max_args: MaxArgs = .rows,
+    /// Arg 7 (`replay_k`) reaches `nn.Options` only through the builders that set it, and `dson`
+    /// reads it to refuse a non-zero value. Every other variant drops it, so a value other than the
+    /// default there is refused instead of silently ignored.
+    reads_replay_k: bool = false,
 };
 
 /// One entry per accepted variant. The order is only for readers; lookup uses the tag name.
 const variant_specs = [_]VariantSpec{
     .{ .variant = .base, .build = &buildPlain },
     .{ .variant = .backward, .build = &buildBackward },
-    .{ .variant = .replay, .build = &buildReplay },
-    .{ .variant = .tnet, .build = &buildTnet, .rows = false, .max_args = .value },
+    .{ .variant = .replay, .build = &buildReplay, .reads_replay_k = true },
+    .{ .variant = .tnet, .build = &buildTnet, .rows = false, .max_args = .value, .reads_replay_k = true },
     .{ .variant = .priority, .build = &buildPriority },
     .{ .variant = .midgame, .build = &buildMidgame },
     .{ .variant = .midmix, .build = &buildMidmix },
@@ -358,7 +365,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .tch, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .tchadd, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch },
     .{ .variant = .dist, .build = &buildDist, .load_weights = true, .dump = true, .rows = false, .max_args = .value },
-    .{ .variant = .dson, .build = &buildDson, .load_weights = true, .dump = true, .rows = false, .max_args = .value },
+    .{ .variant = .dson, .build = &buildDson, .load_weights = true, .dump = true, .rows = false, .max_args = .value, .reads_replay_k = true },
     .{ .variant = .oi, .build = &buildPlain },
     .{ .variant = .oi16, .build = &buildPlain },
     .{ .variant = .@"resume", .build = &buildPlain, .load_weights = true },
@@ -384,8 +391,8 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .leaf, .build = &buildLeaf },
     .{ .variant = .pair, .build = &buildPlain, .rows = false },
     .{ .variant = .par, .build = &buildPlain },
-    .{ .variant = .lam, .build = &buildSweepReplay, .max_args = .value },
-    .{ .variant = .rlam, .build = &buildSweepReplay, .load_weights = true, .max_args = .value },
+    .{ .variant = .lam, .build = &buildSweepReplay, .max_args = .value, .reads_replay_k = true },
+    .{ .variant = .rlam, .build = &buildSweepReplay, .load_weights = true, .max_args = .value, .reads_replay_k = true },
     .{ .variant = .popart, .build = &buildPopart },
     .{ .variant = .popartresume, .build = &buildPopartResume, .load_weights = true },
     .{ .variant = .expspawn, .build = &buildExpectedSpawn },
@@ -669,6 +676,25 @@ fn findVariant(name: []const u8) ?VariantSpec {
 }
 
 const ParsedVariant = struct { spec: VariantSpec, extended_time: bool };
+
+/// A guarded argv slot the chosen run does not read, with the value it arrived with.
+const UnreadSlot = struct { name: []const u8, index: usize, given: u64, default: u64 };
+
+/// The first guarded slot the run does not read while carrying a value other than its default.
+/// `replay_k` (arg 7) is a variant fact; `train_seed` (arg 9) is read by every run that plays
+/// training games and by the teacher pass, which prices the dump with it even at train_games 0.
+/// A slot the run does not read is a dead knob - moving it compares two identical runs - so `main`
+/// refuses the value instead of dropping it.
+fn unreadSlot(spec: VariantSpec, train_games: u32, replay_k: usize, train_seed: u64) ?UnreadSlot {
+    if (!spec.reads_replay_k and replay_k != default_replay_k) {
+        return .{ .name = "replay_k", .index = 7, .given = replay_k, .default = default_replay_k };
+    }
+    const reads_seed = train_games > 0 or spec.variant == .tch or spec.variant == .tchadd;
+    if (!reads_seed and train_seed != default_train_seed) {
+        return .{ .name = "train_seed", .index = 9, .given = train_seed, .default = default_train_seed };
+    }
+    return null;
+}
 
 fn parseVariantName(name: []const u8) ?ParsedVariant {
     const suffix = "+xtime";
@@ -1497,6 +1523,12 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     };
+    if (unreadSlot(spec, train_games, replay_k, train_seed)) |slot| {
+        std.debug.print("error: variant `{s}` does not read {s} (arg {d}): got {d}, and the default {d} runs the same\n{s}", .{
+            variant, slot.name, slot.index, slot.given, slot.default, usage,
+        });
+        std.process.exit(1);
+    }
     var opts: nn.Options = try build(&.{
         .args = args,
         .replay_k = replay_k,
@@ -2818,6 +2850,43 @@ test "variant table rows flag matches the old row_spec exclusion (#314)" {
         if (!spec.rows) no_rows_count += 1;
     }
     try std.testing.expectEqual(no_rows.len, no_rows_count);
+}
+
+test "only the replay families read the replay_k slot (#450)" {
+    const readers = [_][]const u8{ "replay", "tnet", "lam", "rlam", "dson" };
+    var reader_count: usize = 0;
+    for (variant_specs) |spec| {
+        var reads = false;
+        for (readers) |name| {
+            if (std.mem.eql(u8, name, @tagName(spec.variant))) reads = true;
+        }
+        try std.testing.expectEqual(reads, spec.reads_replay_k);
+        if (spec.reads_replay_k) reader_count += 1;
+    }
+    try std.testing.expectEqual(readers.len, reader_count);
+}
+
+test "a slot the run does not read is reported with a value other than its default (#450)" {
+    const riskmix = findVariant("riskmix").?;
+    const replay = unreadSlot(riskmix, 5000, 50, default_train_seed).?;
+    try std.testing.expectEqualStrings("replay_k", replay.name);
+    try std.testing.expectEqual(@as(usize, 7), replay.index);
+    try std.testing.expectEqual(@as(u64, 50), replay.given);
+    try std.testing.expectEqual(@as(u64, default_replay_k), replay.default);
+    try std.testing.expect(unreadSlot(riskmix, 5000, default_replay_k, default_train_seed) == null);
+    for ([_][]const u8{ "replay", "tnet", "lam", "rlam" }) |name| {
+        try std.testing.expect(unreadSlot(findVariant(name).?, 5000, 50, default_train_seed) == null);
+    }
+    // `dson` reads arg 7 to refuse a non-zero value, so 0 has to reach that check
+    try std.testing.expect(unreadSlot(findVariant("dson").?, 5000, 0, default_train_seed) == null);
+    const seed = unreadSlot(findVariant("base").?, 0, default_replay_k, 2).?;
+    try std.testing.expectEqualStrings("train_seed", seed.name);
+    try std.testing.expectEqual(@as(usize, 9), seed.index);
+    try std.testing.expectEqual(@as(u64, 2), seed.given);
+    try std.testing.expectEqual(@as(u64, default_train_seed), seed.default);
+    try std.testing.expect(unreadSlot(findVariant("base").?, 2000, default_replay_k, 2) == null);
+    try std.testing.expect(unreadSlot(findVariant("tch").?, 0, default_replay_k, 2) == null);
+    try std.testing.expect(unreadSlot(findVariant("base").?, 0, default_replay_k, default_train_seed) == null);
 }
 
 test "variant table max_args matches the old if-chain (#314)" {

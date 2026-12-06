@@ -3305,6 +3305,8 @@ seed 5003                      seed 5014
 zig build nn -- 0 20 9000 0.003 - pairrow 0 ai/solver/nn_weights.bin 1 - 2 54
 ```
 
+（#450 以降は `pairrow` が `replay_k` を読まないので、このコマンドは拒否される。当時の実行も `replay_k` は無視されていた）
+
 | 行 | avg | reach 8192 | leaves/move | ms/move |
 | --- | ---: | ---: | ---: | ---: |
 | A: 2-ply | 149,405.6 | 18/20 | 867.2 | 6.08 |
