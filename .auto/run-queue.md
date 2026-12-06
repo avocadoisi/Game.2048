@@ -11,6 +11,21 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 - 回したら採否と数値を issue に残し、`train:wait` を外す（close するなら先に外す）。
 - 前提のコードが merge するまで回さない。前提が崩れたらこの表を直す。
 
+## 2026-12-07 に閉じた（run 済み）
+
+| issue | 結果 | commit |
+| --- | --- | --- |
+| #454 | 連鎖評価の較正: `P(8192)` 予測 93.5% / 実測 92.5%（比 1.01）、`P(16384)` 1.2% / 1.2%（0.94）、score 0.973 | `cb25d1c` |
+| #443 | wasm 2m00s + smoke OK（3 方針 nn2/nn3/nn3e、reach ladder の形式検査込み） | — |
+| #448 | `zig build test` 9m28s（478 本）/ `test-slow` 2m51s（57 本）/ `gate.sh all` 9m29s。CI 90 分に余裕 75 分 | `55bc6dd` |
+| #456 | golden は `gate.sh all` の `zig build test` で緑 | — |
+| #453 | `record-bench.sh` 削除済み、`gate.sh all` 緑 | — |
+| #452 | `nn 200` が exit 1 で拒否、明示パスは通る、同梱 net 無変更 | — |
+| #450 | `base` + `train_seed=2` と `riskmix` + `replay_k=50` がどちらも exit 1 で拒否 | — |
+| #451 | `/tmp/nn_avg.py` 退避で 3 seed screen 完走（17m02s、`training_stints_control=3`） | — |
+| #446 | capacity は定数、`isWasm` 0 件、wasm ビルド緑 | — |
+| #458（新） | `test-slow` の root がコンパイルできなかったのを修正（58 → 57 本） | `55bc6dd` |
+
 ## 1. すぐ回せる（コードは main に入済み）
 
 | issue | 種別 | 回すもの | 前提 |
