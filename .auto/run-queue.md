@@ -28,7 +28,8 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 | #449 | 検証 | 既定レシピ（5,000 局 × seed 2/3/4）の重みが bit-identical か（`ARM=control ./.auto/measure.sh` の成果物 SHA-256）、holdout 150,274.1 / 150,319.2 | 4 ノブ削除の merge |
 | #445 | 検証 | 同上（`ft2` と `deep_*` 削除後） | 削除の merge |
 | #432 | 検証 | `zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 nn,nn2`（直列と全 run 一致、wall を README / `docs/measurement.md` に反映） | root pool 修正の merge |
-| #451 | 検証 | `/tmp/nn_avg.py` が無い状態で 3 seed screen（`ARM=control ./.auto/measure.sh` / `.auto/soup.sh`）が通る | `scripts/nn_avg.py` の merge |
+| #451 | 検証 | `/tmp/nn_avg.py` を退避した状態で 3 seed screen: `ARM=control bash .auto/measure.sh`（`.auto/screen.env` が `CONTROL_SEEDS='2 3 4'` / `EVAL_SEEDS='29000 29320'` を供給）。記録する METRIC: `score_control` / `training_stints_control`（3 のはず）/ `reach_control`、`/tmp/game2048-mix-control.log` に `nn_avg.py` のエラーが無いこと | merge 済み（`9105e47`）。`node scripts/nn_avg.test.mjs` 2/2 は確認済み。`/tmp/game2048-risk-v2.dmp` と `/tmp/game2048-shallow-both-v1.dmp` が要る |
+| #447 | 検証 | `zig build test`（全ターゲット）と `zig build ranking -Doptimize=ReleaseFast -- 1 1 1000 expectimax,expectimax_tt` の JSON（avg score・各局の score / max tile・局数）を base commit の同じ run と比較。`games/s` と `ms/move` は実行ごとに動くので比較しない | merge 済み（`e7e1cad`）。`test-core` 37/37。solver の golden 2 本は base から赤（下の「既知の赤」）。slide は 1 手の約 2.5% なので、ms/move の ≥10% 検出器では slide 単体の退行は測れない |
 | #414 | 計測 | 3,250 局 1 run の実現分布（`METRIC start_<band>_<tile>_<empties>=n`） | 実装の merge |
 | #413 | 学習 | reservoir 版 pool と現行 pool の A/B（3,250 局 × seed 2/3/4、320 局 holdout） | 実装の merge |
 | #418 | 検証 | 同一 pool・seed・重みで 40 局の通常実行 / early stop が一致、`4096 -> 8192` 160 局の wall 削減 | 実装の merge |
@@ -76,6 +77,16 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 
 ## 6. コード側（run 不要）
 
-- 実行中（wave 1）: #447 `src/core.zig` / #452 `nn_main.zig` / #446 `nn.zig` / #432 `bench.zig`・`parallel.zig`・`nn.zig` / #451 `scripts/nn_avg.py`・`.auto`
-- 次波（同じファイルを触るので wave 1 の merge 後に 1 本ずつ）: #411・#412（`nn_main.zig` の trace + `scripts/stage-stats.py`）、#450・#444（`nn_main.zig`）、#445・#449・#448（`nn.zig` / `nn_main.zig` / `build.zig` / `gate.sh`）、#416（`nn.zig` の pool ヘッダ）
+- main に入った: #447 `src/core.zig`（`e7e1cad`）/ #452 `nn_main.zig`（`9f88a80`）/ #446 `nn.zig`（`5201d8e`）/ #443 `solver.zig` + docs（`a3f992c`）/ #451 `scripts/nn_avg.py` + `.auto/measure.sh`（`9105e47`）
+- 実行中: #432（`bench.zig`・`parallel.zig`・`nn.zig`）、#450（`nn_main.zig`）
+- 次波（同じファイルを触るので 1 本ずつ）: #411・#412（`nn_main.zig` の trace + `scripts/stage-stats.py`。テストは `scripts/*.test.mjs` の `node:test` に合わせる）、#444（`nn_main.zig`）、#445・#449・#448（`nn.zig` / `nn_main.zig` / `build.zig` / `gate.sh`）、#416（`nn.zig` の pool ヘッダ）
 - 判定待ち: #453（`scripts/record-bench.sh` を消すか残すか。外部参照 0、`docs/solver-history.md` に `## Bench run` 節 0）
+
+## 既知の赤（run とは別）
+
+- `ai/solver/solver.zig` の `nn policy reproduces the same move sequence…`（:2095）と `nn2 policy …`（:2113）は
+  **base commit から赤**（`nn.slow_tests` ガード付きなので `gate.sh fast` / `push` は緑、`zig build test` と
+  `gate.sh all` が赤）。2026-12-05 の同梱 net 差し替え後に golden を録り直していないのが原因。
+  `zig build test` を回す run は、この 2 本が赤であることを前提に読む。
+- `scripts/rung-budget.sh`（未追跡の作業中ファイル）が shfmt 未整形なので main の `gate.sh fast` が赤。
+  他の worktree には無いので、その worktree の gate には影響しない。
