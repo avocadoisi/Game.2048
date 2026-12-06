@@ -16,7 +16,7 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 | issue | 種別 | 回すもの | 前提 |
 | --- | --- | --- | --- |
 | #454 | 検証 | `scripts/rung-chain.sh ai/solver/nn_weights.bin /tmp/game2048-risk-v2.dmp`（80 局 paired、連鎖予測 vs フル実測、reach8192 ±2pp） | #412 の merge 後が望ましい（rung 8192 の開始盤面に 16384+ が混じると到達が自動成功になる） |
-| #448 | 計測 | `nn.zig` の slow 60 本を `zig build test -Dtest-filter <name>` で 1 本ずつ計時し、`docs/measurement.md` に表を足す | なし（`nn_slow_test.zig` への分割は実装フェーズ） |
+| #448 | 計測 | (1) `ai/solver/nn_slow_test.zig` の 58 本を 1 本ずつ `zig build test-slow "-Dtest-filter=<正確な test 名>" --summary all` で計時し（filter は compile-time なので 1 本ごとにビルド。名前は `grep -n '^test "' ai/solver/nn_slow_test.zig`）、`run test` 行の wall を `docs/measurement.md` のスループット表に足す。(2) `time zig build test` / `time zig build test-slow` / `time scripts/gate.sh all` を計り、CI（`.github/workflows/gate.yml`）の `timeout-minutes: 90` に収まるか確認 | merge 済み（`6d4d59d`）。`test-slow -Dslow-tests=false` で 58 本全部がコンパイルを通ることを確認、`node --test` 16 本（nn_avg 2 / stage-stats 9 / gate 5）緑。`gate.sh all` は wasm ビルド + node テストを足したので前より重い |
 | #443 | 検証 | `zig build wasm -Doptimize=ReleaseFast` + `scripts/wasm-smoke.mjs`（`.reach` の形式検査、nn3e の 5 秒応答） | merge 済み（`a3f992c`）。ladder と smoke 検査は既存、description の出所と docs の記述を直した |
 
 ## 2. コード merge 後に回す検証
@@ -24,16 +24,16 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 | issue | 種別 | 回すもの | 前提 |
 | --- | --- | --- | --- |
 | #452 | 検証 | `docs/measurement.md` の生コマンド 3 本がそのまま通ること: `pairw 30 ai/solver/nn_weights.bin 1 - /tmp/cand.bin`（20 局）、`resume 30 /tmp/cand.bin 1 - - - 0,2`、`base 30 /tmp/cand.bin 1 par`（20k ゲーム） | merge 済み（`9f88a80`）。`test-nn-main` 70/70 と `nn 200` の拒否は確認済み |
-| #446 | 検証 | `zig build test`（全ターゲット）、`zig build wasm -Doptimize=ReleaseFast`、`zig build test-nn "-Dtest-filter=node cache slot" -Dtarget=wasm32-freestanding`（コンパイルと slot テスト） | merge 済み（`5201d8e`）。native の 8 本は緑 |
+| #446 | 検証 | `zig build test`（速いテスト全ターゲット）+ `zig build test-slow`、`zig build wasm -Doptimize=ReleaseFast`、`zig build test-nn "-Dtest-filter=node cache slot" -Dtarget=wasm32-freestanding`（コンパイルと slot テスト） | merge 済み（`5201d8e`）。native の 8 本は緑 |
 | #449 | 検証 | 既定レシピ（5,000 局 × seed 2/3/4）の重みが bit-identical か（`ARM=control ./.auto/measure.sh` の成果物 SHA-256）、holdout 150,274.1 / 150,319.2 | 4 ノブ削除の merge |
 | #445 | 検証 | 同上（`ft2` と `deep_*` 削除後） | 削除の merge |
 | #432 | 検証 | (1) `zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 nn2` を pool ON（修正後）と pool OFF（`nn.zig` の `root_pool_enabled` を一時的に `= false` に変えてビルドし直す）で同じ seed で回し、wall と各 run の score / moves / best_tile が完全一致すること。(2) `zig build ranking -Doptimize=ReleaseFast -- 8 5 1000 nn,nn2` の wall を記録し、README と `docs/measurement.md` の「直列で回している / 8 スレッド x root pool の競合」を実測に置き換える | merge 済み（`ea1ce16`）。`test-nn` の並行 batch テスト 1/1 は確認済み。`ranking` には pool を切る env が無いので OFF 側は 1 行の一時編集が要る |
 | #411 | 検証 | (1) `scripts/stage-eval.sh <candidate> [control] [pool]` を実データで回し、各 stage の `n` / `diff` / `p` / `verdict` が変更前と同じ RANGES の数字と一致すること。(2) 片腕だけ `RANGES=4`、もう片腕 `RANGES=8`（同じ pool / seed）で trace を保存し、`python3 scripts/stage-stats.py --target <t> cand.trace ctrl.trace` が非 0 で落ち、`--by index` は数字を返すことを記録 | merge 済み（`fbeec0b`）。`node scripts/stage-stats.test.mjs` 7/7、`test-nn-main` 75/75 は確認済み。**前提**: 各 stage の pool バケットが games 以上の異なる盤面を持つこと（`eval rung: ... distinct_starts=` を確認）。少ないと `starts[i % found]` で同じ盤面が回り、`h` の重複エラーになる |
 | #412 | 検証 | `scripts/stage-eval.sh <candidate> ai/solver/nn_weights.bin /tmp/game2048-risk-v2.dmp` の `8192->16384` 行（cand / ctrl / diff / verdict）と、run の stderr に出る `warning: … started at or above target 16384`。pool に 16384 盤面が無ければ deeper pool を録るか合成 pool で 1 回確認 | merge 済み（`45aeb6a`）。`node scripts/stage-stats.test.mjs` 9/9、`test-nn-main` 76/76。`stage-eval.sh` は統計行を `$(...)` で取るので警告は表に出ない。**注意**: target 以上の開始盤面は両腕とも非到達扱いになるため cand / ctrl の率が下がり、`flat` が消えることがある |
-| #456 | 検証 | `zig build test`（全ターゲット）と `scripts/gate.sh all` が緑であること | merge 済み（`0a672e2`）。`test-solver` の golden 2 本は 2/2 で緑を確認済み |
+| #456 | 検証 | `zig build test`（速いテスト全ターゲット）+ `zig build test-slow` と `scripts/gate.sh all` が緑であること | merge 済み（`0a672e2`）。`test-solver` の golden 2 本は 2/2 で緑を確認済み |
 | #451 | 検証 | `/tmp/nn_avg.py` を退避した状態で 3 seed screen: `ARM=control bash .auto/measure.sh`（`.auto/screen.env` が `CONTROL_SEEDS='2 3 4'` / `EVAL_SEEDS='29000 29320'` を供給）。記録する METRIC: `score_control` / `training_stints_control`（3 のはず）/ `reach_control`、`/tmp/game2048-mix-control.log` に `nn_avg.py` のエラーが無いこと | merge 済み（`9105e47`）。`node scripts/nn_avg.test.mjs` 2/2 は確認済み。`/tmp/game2048-risk-v2.dmp` と `/tmp/game2048-shallow-both-v1.dmp` が要る |
-| #450 | 検証 | `zig build test`（全ターゲット、`nn_main` が 72 本）+ `zig build nn -- 0 0 1000 0.003 1 base 30 ai/solver/nn_weights.bin 2` が exit 1 で `does not read train_seed (arg 9)` を出すこと | merge 済み（`96fa3ff`）。`test-nn-main` 72/72、riskmix + `replay_k=50` の拒否は確認済み。`scripts/gate.sh all` は #456 の merge 後に緑になる |
-| #447 | 検証 | `zig build test`（全ターゲット）と `zig build ranking -Doptimize=ReleaseFast -- 1 1 1000 expectimax,expectimax_tt` の JSON（avg score・各局の score / max tile・局数）を base commit の同じ run と比較。`games/s` と `ms/move` は実行ごとに動くので比較しない | merge 済み（`e7e1cad`）。`test-core` 37/37。solver の golden 2 本は base から赤（#456）。slide は 1 手の約 2.5% なので、ms/move の ≥10% 検出器では slide 単体の退行は測れない |
+| #450 | 検証 | `zig build test`（速いテスト全ターゲット、`nn_main` が 76 本）+ `zig build test-slow` + `zig build nn -- 0 0 1000 0.003 1 base 30 ai/solver/nn_weights.bin 2` が exit 1 で `does not read train_seed (arg 9)` を出すこと | merge 済み（`96fa3ff`）。`test-nn-main` 72/72、riskmix + `replay_k=50` の拒否は確認済み。`scripts/gate.sh all` は #456 の merge 後に緑になる |
+| #447 | 検証 | `zig build test`（速いテスト全ターゲット）+ `zig build test-slow` と `zig build ranking -Doptimize=ReleaseFast -- 1 1 1000 expectimax,expectimax_tt` の JSON（avg score・各局の score / max tile・局数）を base commit の同じ run と比較。`games/s` と `ms/move` は実行ごとに動くので比較しない | merge 済み（`e7e1cad`）。`test-core` 37/37。solver の golden 2 本は base から赤（#456）。slide は 1 手の約 2.5% なので、ms/move の ≥10% 検出器では slide 単体の退行は測れない |
 | #414 | 計測 | 3,250 局 1 run の実現分布（`METRIC start_<band>_<tile>_<empties>=n`） | 実装の merge |
 | #413 | 学習 | reservoir 版 pool と現行 pool の A/B（3,250 局 × seed 2/3/4、320 局 holdout） | 実装の merge |
 | #418 | 検証 | 同一 pool・seed・重みで 40 局の通常実行 / early stop が一致、`4096 -> 8192` 160 局の wall 削減 | 実装の merge |
@@ -81,9 +81,9 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 
 ## 6. コード側（run 不要）
 
-- main に入った: #447 `src/core.zig`（`e7e1cad`）/ #452 `nn_main.zig`（`9f88a80`）/ #446 `nn.zig`（`5201d8e`）/ #443 `solver.zig` + docs（`a3f992c`）/ #451 `scripts/nn_avg.py` + `.auto/measure.sh`（`9105e47`）/ #450 `nn_main.zig`（`96fa3ff`）/ #411 `nn_main.zig` + `scripts/stage-stats.py`（`fbeec0b`）/ #456 `solver.zig` の golden（`0a672e2`）/ #432 `nn.zig` の root pool（`ea1ce16`）/ #412 `nn_main.zig` の trace + `scripts/stage-stats.py`（`45aeb6a`）
-- 実行中: #448（`nn.zig` の slow テスト分離 + `build.zig` + `scripts/gate.sh`）
-- 次波（同じファイルを触るので 1 本ずつ）: #444（`nn_main.zig`）、#445 → #449（`nn.zig` + `nn_main.zig` + `.auto/measure.sh`）、#416・#414（`nn.zig`）
+- main に入った: #447 `src/core.zig`（`e7e1cad`）/ #452 `nn_main.zig`（`9f88a80`）/ #446 `nn.zig`（`5201d8e`）/ #443 `solver.zig` + docs（`a3f992c`）/ #451 `scripts/nn_avg.py` + `.auto/measure.sh`（`9105e47`）/ #450 `nn_main.zig`（`96fa3ff`）/ #411 `nn_main.zig` + `scripts/stage-stats.py`（`fbeec0b`）/ #456 `solver.zig` の golden（`0a672e2`）/ #432 `nn.zig` の root pool（`ea1ce16`）/ #412 `nn_main.zig` の trace + `scripts/stage-stats.py`（`45aeb6a`）/ #448 `nn.zig` の slow 分離 + `build.zig` + `scripts/gate.sh` + `scripts/gate.test.mjs`（`6d4d59d`）
+- 実行中: #444（`nn_main.zig` の `main` 分割）
+- 次波（同じファイルを触るので 1 本ずつ）: #445 → #449（`nn.zig` + `nn_main.zig` + `.auto/measure.sh`）、#416・#414（`nn.zig`）
 - 判定待ち: #453（`scripts/record-bench.sh` を消すか残すか。外部参照 0、`docs/solver-history.md` に `## Bench run` 節 0）
 
 ## 既知の赤（run とは別）
