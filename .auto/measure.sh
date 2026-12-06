@@ -66,7 +66,7 @@ arm_run() { # arm variant
   local arm_seeds
   if [[ "$arm" == control ]]; then arm_seeds=${CONTROL_SEEDS:-}; else arm_seeds=${CANDIDATE_SEEDS:-}; fi
   [[ -f "$dump" && -f "$shallow" ]]
-  : >"/tmp/game2048-mix-$arm.log"
+  : > "/tmp/game2048-mix-$arm.log"
   # A seed list trains several fine-tunes and scores their weight average (#424): one realization of the
   # recipe is a ±5k lottery at 80 games, so the average is the stable object to compare.
   local seed_files=() seed
@@ -148,4 +148,19 @@ if [[ -n "${score_candidate:-}" ]]; then
   printf 'METRIC holdout_score=%s\n' "$score_candidate"
 fi
 if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$score_control"; fi
+# Staged arc check (#495): opt-in (`ARC=1`). The cheap rungs answer "did the mid game survive?" and
+# "did the 4096->8192 arc move?" for about a third of the full-game cost, and they fail before spending
+# the expensive eval. The headline metric stays `score_320g`: a rung game starts at 0, so it has no score.
+if [[ "${ARC:-0}" == 1 && -f /tmp/game2048-mix-score-candidate.bin && -f /tmp/game2048-mix-score-control.bin ]]; then
+  arc_log=/tmp/game2048-arc.log
+  arc_stages=${ARC_STAGES:-2048:40 4096:160}
+  arc_pool=${ARC_POOL:-$d}
+  if METRICS=1 STAGES="$arc_stages" RANGES="$eranges" POOL="$arc_pool" \
+    ./scripts/stage-eval.sh /tmp/game2048-mix-score-candidate.bin /tmp/game2048-mix-score-control.bin "$arc_pool" > "$arc_log" 2>&1; then
+    printf 'METRIC arc_verdict=1\n'
+  else
+    printf 'METRIC arc_verdict=0\n'
+  fi
+  grep -E '^METRIC ' "$arc_log" | sed 's/^METRIC stage_eval_seconds=/METRIC arc_seconds=/' || true
+fi
 exit 0

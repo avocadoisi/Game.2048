@@ -1918,6 +1918,11 @@ pub fn main(init: std.process.Init) !void {
         rung_starts = starts;
         std.debug.print("eval rung: tile={d} distinct_starts={d} pool={s}\n", .{ rung, found, pool_path });
     }
+    // Staged evaluation (#495): one line per game so the runner can pair two nets on the same board
+    // and test the difference exactly, not just compare two aggregate reach counts.
+    if (init.environ_map.get("GAME2048_EVAL_TRACE")) |trace_text| {
+        nn.trace_eval = !std.mem.eql(u8, trace_text, "0");
+    }
     // One search per core already: splitting each move over four threads as well only oversubscribes
     // the box (#92), so the root pool is for the single-game path. An explicit
     // `GAME2048_ROOT_THREADS=1` still wins, so a measurement can turn the pool off for one game.
@@ -2110,6 +2115,9 @@ pub fn main(init: std.process.Init) !void {
             allow_extension = allow_extension and promisingTimeout(result.score, result.max_tile, extended_time);
         }
         if (has_timeout) return evalTimeLimitResults(r.name, res_all, opts.game_time_limit_ns.?, allow_extension, extended_time);
+        if (nn.trace_eval) {
+            for (res_all, 0..) |result, i| std.debug.print("trace i={d} best={d} score={d} moves={d}\n", .{ i, result.max_tile, result.score, result.moves });
+        }
         stats.rangeTotals(nn.PlayResult, Eval, r, res_all, eval_games);
         r.elapsed_ns = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
     }

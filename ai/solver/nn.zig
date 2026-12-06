@@ -1891,6 +1891,12 @@ pub const root_threads: usize = if (@import("builtin").single_threaded or @impor
 /// deterministic single-threaded timing.
 pub var root_pool_enabled: bool = !@import("builtin").is_test;
 
+/// Per-game trace for the staged evaluation (#495): with this on, every eval game prints its own
+/// `best`, `score` and `moves`, so two runs over the same rung pool line up as paired samples and the
+/// comparison can be an exact McNemar test instead of a difference of two aggregate reach counts.
+/// Off by default, so nothing but the staged runner changes output.
+pub var trace_eval: bool = false;
+
 /// Whether `deepMove` may split a move over the pool.
 fn rootPoolWanted() bool {
     if (comptime root_threads == 1) return false;
