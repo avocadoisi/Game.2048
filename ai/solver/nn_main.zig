@@ -109,6 +109,10 @@ const usage =
     \\                       the cap; `step` caps every |dw| of a step at the cap; `par` compatible)
     \\  pairw         (#210) paired comparison of two weight files: A = weights_path with `deep`,
     \\                B = the path after the `-` par slot with `deep`, same spawn tape per game
+    \\                middle and terminal board phases; eval-only, no default-policy effect
+    \\  tailhead      (#403) frozen 128/32 trunk plus one output head trained only on 8192+ states;
+    \\                loads a plain base from GAME2048_TAIL_BASE (default ai/solver/nn_weights.bin)
+    \\                and writes a distinct 2048-TH file to weights_path
     \\  pairleaf      (#260) A = current, B = omit the last reward before a leaf; same spawn tape,
     \\  pairesn       (#361) A = one net, B = the mean of A's net and the extra path; same spawn tape,
     \\                optional search mode `deep` (default) or `deep3` at arg 12
@@ -168,6 +172,40 @@ fn popartModeAllowed(is_popart: bool, is_resume: bool, train_games: u32) bool {
 /// A training run that resolves `weights_path` to the shipped net is refused unless the caller opts
 /// in. The basename is compared as well, so an absolute path into another checkout cannot slip past.
 fn shippedWeightsWriteAllowed(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    train_games: u32,
+    weights_path: []const u8,
+    allow_shipped_write: bool,
+) !bool {
+    if (train_games == 0 or allow_shipped_write) return true;
+    const output_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, weights_path });
+    defer allocator.free(output_path);
+    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(output_path), std.fs.path.basename(default_weights_path))) return false;
+    const shipped_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, default_weights_path });
+    defer allocator.free(shipped_path);
+    return !std.mem.eql(u8, output_path, shipped_path);
+}
+
+/// A terminal-head run reads the shipped net as its frozen base and writes its own file, so the two
+/// paths must differ.
+fn tailHeadTrainingPathAllowed(
+    allocator: std.mem.Allocator,
+    cwd: []const u8,
+    train_games: u32,
+    weights_path: []const u8,
+    base_path: []const u8,
+) !bool {
+    if (train_games == 0) return true;
+    const output_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, weights_path });
+    defer allocator.free(output_path);
+    if (std.ascii.eqlIgnoreCase(std.fs.path.basename(output_path), std.fs.path.basename(default_weights_path))) return false;
+    const source_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, base_path });
+    defer allocator.free(source_path);
+    return !std.mem.eql(u8, output_path, source_path);
+}
+
+fn popartTrainingPathAllowed(
     allocator: std.mem.Allocator,
     cwd: []const u8,
     train_games: u32,
@@ -262,6 +300,7 @@ const Variant = enum {
     shape,
     clip,
     pairw,
+    tailhead,
     pairleaf,
     pairesn,
     pairrow,
@@ -431,6 +470,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow, .pair = .rows, .eval_only = true },
     .{ .variant = .leaf, .build = &buildLeaf, .eval_only = true },
     .{ .variant = .pair, .build = &buildPlain, .rows = false, .pair = .tape },
+    .{ .variant = .tailhead, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch, .dump_io = .read },
     .{ .variant = .par, .build = &buildPlain },
     .{ .variant = .lam, .build = &buildSweepReplay, .max_args = .value, .reads_replay_k = true },
     .{ .variant = .rlam, .build = &buildSweepReplay, .load_weights = true, .max_args = .value, .reads_replay_k = true },
@@ -1002,6 +1042,18 @@ var widen_from: ?[]const u8 = null;
 var widen_h1: u32 = nn.widen_h1_default;
 var widen_h2: u32 = nn.widen_h2_default;
 
+/// Starting terminal-head file: eval loads `weights_path`; training clones the plain source Net into
+/// the frozen base and cloned terminal output head, then writes only a distinct TailHead file.
+fn startTailHead(tail: *nn.TailHead, base: *nn.Net, io: std.Io, gpa: std.mem.Allocator, train_games: u32, weights_path: []const u8, base_path: []const u8) !bool {
+    if (train_games == 0) {
+        try tail.loadFile(io, gpa, weights_path);
+        return true;
+    }
+    try nn.load(base, io, gpa, base_path);
+    tail.initFrom(base);
+    return false;
+}
+
 /// Starting staged value for `mstd`: `weights_path` when resuming (train_games 0) or otherwise 7 random
 /// inits from `train_seed`. Returns whether the file was loaded.
 fn startStaged(staged: *nn.Staged, io: std.Io, gpa: std.mem.Allocator, train_games: u32, train_seed: u64, weights_path: []const u8) !bool {
@@ -1137,6 +1189,7 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 3-ply + transpose leaf (#359)", .spec = .{ .nn = .{ .mode = .deep3, .opts = .{ .node_tt = false, .transpose_leaf = true }, .leaf_override = true } } },
     // : `deep3` with the 5% mass cut at every chance node, on top of the 1e-2 spawn cut (#373).
     .{ .name = "nn 3-ply + mass cutoff 0.05 (#373)", .spec = .{ .nn = .{ .mode = .deep3_mass } } },
+    .{ .name = "nn phase h4 + post-8192 snake rerank 0.2 (#391)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.2, .min_max_tile = 8192, .score = &snakeScore } } } } },
 };
 
 const Eval = struct {
@@ -1698,6 +1751,8 @@ pub fn main(init: std.process.Init) !void {
     const extended_time = if (parsed_variant) |parsed| parsed.extended_time else false;
     const variant = @tagName(spec.variant);
     const use_par = spec.variant == .par or par_tail;
+    const is_tailhead = spec.variant == .tailhead;
+    const is_tail_model = is_tailhead;
     const leaf_mode: nn.Mode = if (spec.pair == .leaf) parsePairLeafMode(if (args.len > 11) args[11] else null) orelse {
         std.debug.print("pairleaf mode must be deep or deep3\\n{s}", .{usage});
         return;
@@ -1716,6 +1771,7 @@ pub fn main(init: std.process.Init) !void {
     const uses_dump = spec.dump;
     const replay_k: usize = try cli.argOr(usize, args, 7, default_replay_k);
     const weights_path: []const u8 = try cli.argOr([]const u8, args, 8, default_weights_path);
+    const tail_base_path: []const u8 = if (init.environ_map.get("GAME2048_TAIL_BASE")) |path| path else default_weights_path;
     const popart_path: ?[]const u8 = if (spec.popart != .none) try std.fmt.allocPrint(init.arena.allocator(), "{s}.popart", .{weights_path}) else null;
     const train_seed: u64 = try cli.argOr(u64, args, 9, default_train_seed);
     // Deep-position buffer. Index 10 must say "par" or "-" (see `parseParFlag`); index 11 is the
@@ -1803,6 +1859,14 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
+    if (is_tailhead) {
+        const cwd = try std.process.currentPathAlloc(init.io, init.gpa);
+        defer init.gpa.free(cwd);
+        if (!try tailHeadTrainingPathAllowed(init.gpa, cwd, train_games, weights_path, tail_base_path)) {
+            std.debug.print("tailhead training requires a distinct candidate weights_path and keeps ai/solver/nn_weights.bin unchanged\n{s}", .{usage});
+            return;
+        }
+    }
     // `dump` is the shared layout plus one slot: index 11 carries the dump path.
     // `par` runs may carry the batch_scale at index 12, after the `-` dump slot.
     // index 13 narrows the eval table to the rows a measurement needs (`0,2`). The variants that
@@ -1811,14 +1875,14 @@ pub fn main(init: std.process.Init) !void {
     const riskmix_par = spec.variant == .riskmix and use_par;
     const row_spec: ?[]const u8 = if (spec.rows and args.len > 13 and !riskmix_par) args[13] else null;
     const max_args = maxArgs(spec, row_spec, use_par);
-    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or (spec.eval_only and train_games != 0)) {
+    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null and !(is_tailhead and train_games == 0)) or (spec.eval_only and train_games != 0)) {
         std.debug.print("{s}", .{usage});
         return;
     }
     // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
     const unsafe_nonrisk_restart = opts.restart or (opts.restart_percent > 0 and !opts.risk_restart);
-    if (use_par and (!parSupported(opts, spec.staged) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
+    if (use_par and (!parSupported(opts, spec.staged or is_tailhead) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
@@ -1843,18 +1907,22 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     }
-    if (spec.dump_io == .read) loadDump(&dump, init.io, init.gpa, dump_path.?);
+    if (spec.dump_io == .read and !(is_tailhead and train_games == 0)) loadDump(&dump, init.io, init.gpa, dump_path.?);
     if (spec.distill != .none) loadTeachers(teachers, init.io, init.gpa, dump_path.?);
 
     var net: nn.Net = undefined;
-    // `nn.Staged` is 7 nets (~2 MB at the 128/32 default), too much for the stack.
+    // `nn.Staged` and `TailHead` carry full nets and stay off the test/training stack.
     const staged = try init.gpa.create(nn.Staged);
     defer init.gpa.destroy(staged);
+    const tail_head = try init.gpa.create(nn.TailHead);
+    defer init.gpa.destroy(tail_head);
     const loaded = if (spec.staged)
         try startStaged(staged, init.io, init.gpa, train_games, train_seed, weights_path)
+    else if (is_tail_model)
+        try startTailHead(tail_head, &net, init.io, init.gpa, train_games, weights_path, tail_base_path)
     else
         try startNet(&net, init.io, init.gpa, train_games, use_resume, train_seed, weights_path);
-    if (loaded) std.debug.print("loaded {s}\n", .{weights_path});
+    if (loaded) std.debug.print("loaded {s}\n", .{weights_path}) else if (is_tailhead) std.debug.print("cloned tailhead base {s}\n", .{tail_base_path});
     if (spec.popart == .@"resume") {
         try popart_state.load(init.io, init.gpa, popart_path.?);
         std.debug.print("loaded PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
@@ -1925,6 +1993,20 @@ pub fn main(init: std.process.Init) !void {
                 if ((g + 1) % 5000 == 0) {
                     std.debug.print("train {d}/{d} last game score {d}\n", .{ g + 1, train_games, last_score });
                     try staged.saveFile(init.io, init.gpa, weights_path); // checkpoint
+                }
+            }
+        } else if (is_tailhead) {
+            for (0..train_games) |g| {
+                const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
+                const game = try nn.trainGameTailHeadOpts(tail_head, rng.random(), learning_rate * (1 - 0.9 * frac), if (want_diag) &diag else null, opts);
+                last_score = game.score;
+                total_moves += game.moves;
+                if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
+                if (game.capped) return moveCap(g + 1, train_games, game.moves, opts.move_cap, weights_path);
+                if (!tailHeadFinite(tail_head)) return diverged(g + 1, train_games, weights_path);
+                if ((g + 1) % 5000 == 0) {
+                    std.debug.print("train {d}/{d} last game score {d}\n", .{ g + 1, train_games, last_score });
+                    try tail_head.saveFile(init.io, init.gpa, weights_path);
                 }
             }
         } else if (use_par) {
@@ -2031,6 +2113,8 @@ pub fn main(init: std.process.Init) !void {
         }
         if (spec.staged) {
             try staged.saveFile(init.io, init.gpa, weights_path);
+        } else if (is_tailhead) {
+            try tail_head.saveFile(init.io, init.gpa, weights_path);
         } else {
             try nn.save(&net, init.io, weights_path);
             if (spec.popart != .none) try popart_state.save(init.io, popart_path.?);
@@ -2072,9 +2156,16 @@ pub fn main(init: std.process.Init) !void {
     // the build asks for f32 weights, in which case the eval runs exactly what `solver.nnValue`
     // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
     var net32: nn.Net32 = undefined;
+    var tail_head32: nn.TailHead32 = undefined;
     const eval_value: nn.Value = if (spec.staged)
         .{ .staged = staged }
-    else if (comptime nn.f32_weights) blk: {
+    else if (is_tail_model) blk: {
+        if (comptime nn.f32_weights) {
+            tail_head32.initFrom(tail_head);
+            break :blk .{ .tail_head32 = &tail_head32 };
+        }
+        break :blk .{ .tail_head = tail_head };
+    } else if (comptime nn.f32_weights) blk: {
         net32 = nn.toF32(&net);
         break :blk .{ .f32 = &net32 };
     } else .{ .single = &net };
@@ -2090,7 +2181,7 @@ pub fn main(init: std.process.Init) !void {
     const pair_b_value: nn.Value = if (spec.pair == .weights or spec.pair == .ens) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
-            std.debug.print("pairw needs the second weights path after the `-` par slot\n{s}", .{usage});
+            std.debug.print("{s} needs the second weights path after the `-` par slot\n{s}", .{ variant, usage });
             return;
         }
         try nn.load(&net_b, init.io, init.gpa, args[11]);
@@ -2153,6 +2244,16 @@ pub fn main(init: std.process.Init) !void {
         const diffs = try init.gpa.alloc(f64, pair_games);
         defer init.gpa.free(diffs);
         var pair_rng = std.Random.DefaultPrng.init(eval_seed);
+        var a_reach_16384: usize = 0;
+        var b_reach_16384: usize = 0;
+        var a_post_score: u64 = 0;
+        var b_post_score: u64 = 0;
+        var a_post_moves: u64 = 0;
+        var b_post_moves: u64 = 0;
+        var a_rerank_checks: u64 = 0;
+        var b_rerank_checks: u64 = 0;
+        var a_rerank_changes: u64 = 0;
+        var b_rerank_changes: u64 = 0;
         const start_pair = std.Io.Clock.awake.now(init.io);
         var a_ns: u64 = 0;
         var b_ns: u64 = 0;
@@ -2193,6 +2294,16 @@ pub fn main(init: std.process.Init) !void {
             b_leaves += b.play.leaves;
             if (a.play.max_tile >= 8192) a_reach_8192 += 1;
             if (b.play.max_tile >= 8192) b_reach_8192 += 1;
+            if (a.play.max_tile >= 16384) a_reach_16384 += 1;
+            if (b.play.max_tile >= 16384) b_reach_16384 += 1;
+            a_post_score += a.play.post_8192_score;
+            b_post_score += b.play.post_8192_score;
+            a_post_moves += a.play.post_8192_moves;
+            b_post_moves += b.play.post_8192_moves;
+            a_rerank_checks += a.play.rerank_checks;
+            b_rerank_checks += b.play.rerank_checks;
+            a_rerank_changes += a.play.rerank_changes;
+            b_rerank_changes += b.play.rerank_changes;
             if (pair_kind == .rows) {
                 const a_ms = @as(f64, @floatFromInt(a.ns)) / 1e6 / @as(f64, @floatFromInt(a.play.moves));
                 const b_ms = @as(f64, @floatFromInt(b.ns)) / 1e6 / @as(f64, @floatFromInt(b.play.moves));
@@ -2210,8 +2321,14 @@ pub fn main(init: std.process.Init) !void {
             const b_ms = @as(f64, @floatFromInt(b_ns)) / 1e6 / @as(f64, @floatFromInt(b_moves));
             const a_lpm = @as(f64, @floatFromInt(a_leaves)) / @as(f64, @floatFromInt(a_moves));
             const b_lpm = @as(f64, @floatFromInt(b_leaves)) / @as(f64, @floatFromInt(b_moves));
-            std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, pair_games, a_lpm, a_ms });
-            std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, pair_games, b_lpm, b_ms });
+            const a_reachers: f64 = @floatFromInt(a_reach_8192);
+            const b_reachers: f64 = @floatFromInt(b_reach_8192);
+            const a_post_score_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_score)) / a_reachers;
+            const b_post_score_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_score)) / b_reachers;
+            const a_post_moves_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_moves)) / a_reachers;
+            const b_post_moves_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_moves)) / b_reachers;
+            std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, pair_games, a_reach_16384, pair_games, a_post_score_avg, a_post_moves_avg, a_rerank_changes, a_rerank_checks, a_lpm, a_ms });
+            std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, pair_games, b_reach_16384, pair_games, b_post_score_avg, b_post_moves_avg, b_rerank_changes, b_rerank_checks, b_lpm, b_ms });
         }
         return;
     }
@@ -2313,7 +2430,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 57), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 58), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -2337,6 +2454,8 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn phase h4 + ladder 0.05 (#152)", all_rows[45].name);
     try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.2 (#152)", all_rows[46].name);
     try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.5 (#152)", all_rows[47].name);
+    try std.testing.expectEqualStrings("nn phase h4 + post-8192 snake rerank 0.2 (#391)", all_rows[57].name);
+    try std.testing.expectEqual(@as(core.Tile, 8192), all_rows[57].spec.nn.opts.rerank.?.min_max_tile);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
@@ -2392,6 +2511,12 @@ fn stagedFinite(staged: *const nn.Staged) bool {
     for (0..nn.stage_count) |k| {
         if (!nn.weightsFinite(&staged.nets[k])) return false;
     }
+    return true;
+}
+
+fn tailHeadFinite(tail: *const nn.TailHead) bool {
+    if (!nn.weightsFinite(&tail.base) or !std.math.isFinite(tail.terminal_b3) or @abs(tail.terminal_b3) > 1e6) return false;
+    for (tail.terminal_w3) |w| if (!std.math.isFinite(w) or @abs(w) > 1e6) return false;
     return true;
 }
 
@@ -2751,6 +2876,14 @@ test "par is refused for the priority buffer, the staged net and the teacher var
     try std.testing.expect(parSupported(.{ .expected_spawn = true }, false));
 }
 
+test "tailhead training requires distinct candidate and base paths" {
+    const cwd = "/tmp/game2048-test";
+    try std.testing.expect(!try tailHeadTrainingPathAllowed(std.testing.allocator, cwd, 1, default_weights_path, default_weights_path));
+    try std.testing.expect(!try tailHeadTrainingPathAllowed(std.testing.allocator, cwd, 1, "/tmp/nn_weights.bin", default_weights_path));
+    try std.testing.expect(try tailHeadTrainingPathAllowed(std.testing.allocator, cwd, 1, "/tmp/tail-head.bin", default_weights_path));
+    try std.testing.expect(try tailHeadTrainingPathAllowed(std.testing.allocator, cwd, 0, default_weights_path, default_weights_path));
+}
+
 test "mstd starts from the staged weights file on eval and from 7 random nets otherwise" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -2857,14 +2990,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
-        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
-        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
-        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
-        "dump",         "riskdump", "riskdump2", "ft2",       "restart",   "mix10",    "mix25",     "riskmix25",
-        "riskmix",      "adam",     "tailw",     "clamp",     "shape",     "clip",     "pairw",     "pairesn",
-        "pairleaf",     "pairrow",  "leaf",      "pair",      "par",       "lam",      "rlam",      "popart",
-        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",     "backward",     "replay",    "tnet",      "priority",  "midgame",   "midmix",    "sym",
+        "symlam",   "symbatch",     "rsym",      "rtgt",      "td1t",      "explore",   "explore20", "open8",
+        "nstep",    "death",        "t2",        "p2",        "tp2",       "d2",        "d3",        "dumpp2",
+        "tch",      "tchadd",       "dist",      "dson",      "oi",        "oi16",      "resume",    "mstd",
+        "dump",     "riskdump",     "riskdump2", "ft2",       "restart",   "mix10",     "mix25",     "riskmix25",
+        "riskmix",  "adam",         "tailw",     "clamp",     "shape",     "clip",      "pairw",     "pairesn",
+        "pairleaf", "pairrow",      "leaf",      "pair",      "par",       "lam",       "rlam",      "popart",
+        "tailhead", "popartresume", "expspawn",  "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -2879,11 +3012,11 @@ test "variant table lists every accepted variant name once (#314)" {
 
 test "variant table resume and dump sets match the old hand lists (#314)" {
     const resumes = [_][]const u8{
-        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
+        "resume",       "resumexp1", "resumep2", "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tailhead", "dist", "dson", "tch", "tchadd", "t2", "p2", "tp2", "rlam",
         "popartresume",
     };
     const dumps = [_][]const u8{
-        "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "dist", "dson",
+        "dump", "riskdump", "riskdump2", "dumpp2", "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tailhead", "tch", "tchadd", "dist", "dson",
     };
     var resume_count: usize = 0;
     var dump_count: usize = 0;
@@ -2952,7 +3085,7 @@ test "variant table carries the run facts every variant name used to be compared
     const optimistic = [_][]const u8{ "oi", "oi16" };
     const popart = [_][]const u8{ "popart", "popartresume" };
     const popart_resume = [_][]const u8{"popartresume"};
-    const reads_dump = [_][]const u8{ "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd" };
+    const reads_dump = [_][]const u8{ "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd", "tailhead" };
     const writes_dump = [_][]const u8{ "dump", "dumpp2", "riskdump", "riskdump2" };
     const distills = [_][]const u8{ "dist", "dson" };
     const distill_only = [_][]const u8{"dson"};
@@ -3066,6 +3199,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "shape", .no_rows = 14, .no_rows_par = 14, .rows = null },
         .{ .name = "clip", .no_rows = 15, .no_rows_par = 15, .rows = null },
         .{ .name = "pairw", .no_rows = 12, .no_rows_par = 13, .rows = null },
+        .{ .name = "tailhead", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "pairleaf", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairesn", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairrow", .no_rows = 13, .no_rows_par = 13, .rows = null },
@@ -3254,6 +3388,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "shape", .opts = .{ .shape_c = 1 } },
         .{ .name = "clip", .opts = .{ .grad_clip = default_clip_cap } },
         .{ .name = "pairw", .opts = .{} },
+        .{ .name = "tailhead", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "pairleaf", .opts = .{} },
         .{ .name = "pairesn", .opts = .{} },
         .{ .name = "pairrow", .opts = .{} },

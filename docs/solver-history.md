@@ -4082,6 +4082,7 @@ score も改善しない。効率を判定するときは学習量だけでな�
 score と 2048 / 4096 / 8192 transition を同じ評価に含める。後で stage 分離を再試行する場合も、
 同一 value scale を保つ bootstrap 設計を先に作る必要がある。
 
+<<<<<<< HEAD
 ## 2026-12-03: batch 8 の step 数補正と序盤 50% starts の no-go
 
 fused SIMD kernel 後の 3,250 games / riskmix40 で、wall をさらに縮める 2 案を screen した。
@@ -4336,3 +4337,278 @@ ReLU は正の同次性があるので `0.5*(w·h) + 0.5*(w·h) == w·h`、つ�
   2 stint で −0.7%）と同じ「データとレシピが律速」という結論。
 - 展開コードは残した（既定は無効、`GAME2048_WIDEN_FROM` 未設定なら従来どおり厳密一致のロード）。
   容量の軸はここで閉じる: 幅を上げても点数は 123.3-123.4k で頭打ち。
+=======
+## 2026-12-04: 8192 / 空き 1 terminal checkpoint だけの学習効率（#399）
+
+#397 の balanced 2048/4096/8192+ を 100% start にすると 5,000 games は
+12,799,987→5,327,695 moves / 309.4→104.2 s となったが、wall の削減は 66.3% に止まり、
+依頼された「score −10% 以内で wall −80%」には届かなかった。次に architecture や update は
+変えず、実対局で採れた 8192 / 8192+ checkpoint のうち、空き 1 の terminal subset だけを
+start 分布として使う route を測った。`riskmix 100` に渡す dump は通常の `2048-DMP` なので、
+load / draw / spawn / TD の経路は balanced riskmix と同じである。
+
+source pool は #397 と同じ 1,000-game `riskdump`（2048/4096/8192+ を各 21,845、空き 1–6）。
+`max >= 8192` かつ空き 1 だけを選ぶと 65,535 件から **1,393** 件である。開始前の
+lr=0 horizon screen では 100 games が 53,843 moves（538.4 moves/game）。空き 1–3 の 10,695 件は
+69,614 moves（696.1/game）だったため、90% terminal + 10% opening では 80% 削減に届かない。
+効率目標を優先する候補を **100% terminal / 空き 1** に確定した。
+
+lr 0.0003 / seed 1 の 100-game screen は 44,313 moves / 0.8 s で、同じ historical serial
+screen の 191,881 moves / 3.2 s から moves **−76.9%**、wall **−75%**。生成 model を
+shipped base と 20 games paired した score は candidate 139,931.4、base 136,135.8 で
+candidate +3,795.6 だった（`pairw` 表示 B−A = −3,795.6±6,816.1、9 better / 11 worse だが
+screen に崩壊はない）。
+
+5,000-game full は次の通り。control は 2026-12-02 の同じ出荷 net / lr 0.0003 / seed 1 /
+通常開始 5,000-game result、candidate は 1,393 件の terminal pool から 100% start した。
+
+| arm | learning moves | wall | delta |
+| --- | ---: | ---: | ---: |
+| ordinary-start control | 12,799,987 | 309.4 s | — |
+| 8192 / empty1 100% | **2,816,682** | **52.2 s** | moves **−78.0%** / wall **−83.1%** |
+
+通常開始 9000..9039 の 2-ply same-spawn paired 40 games では candidate score 137,103.9、
+shipped base 127,222.0、candidate advantage **+9,881.9±6,520.0**（20 better / 20 worse）。
+同じ seed の non-paired 40 games では次の通りで、score は target の 90% floor を超えた。
+
+| policy | avg score | reach4096 | reach8192 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shipped base | 145,775.8 | 40/40 | 37/40 | 829.6 | 0.08 |
+| terminal-only trained | **143,146.0** | **39/40** | **33/40** | 829.3 | 0.08 |
+
+non-paired score ratio は **0.981960**（−1.8%）、inference cost は同じ net layout なので変わらず、
+paired quality と score floor は通った。ただし reach4096 が 1、reach8192 が 4 退化しており、
+moves 削減も user の 80% wall target とは別指標で 78.0% に留まる。`docs/measurement.md` の
+reach 非退化 gate を外すため、default / shipped policy には採用しない。
+
+**判定**: 実対局の terminal checkpoint だけへの start 分布変更でも、wall を 83% 減らしながら
+score をほぼ維持できることは確認した。序盤崩壊は起きず、探索速度も変わらない。一方で
+8192 到達を 37/40→33/40 失ったため、これは「強さを保った採用 recipe」ではなく、
+**10% score budget の中で wall 80% を狙う opt-in fast-training 証拠**として残す。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue399-risk-source.bin
+zig build nn -Doptimize=ReleaseFast -- 1000 0 9000 0 1 riskdump 30 /tmp/issue399-risk-source.bin 1 - /tmp/issue399-risk.dmp
+python3 scripts/filter_nn_dump.py /tmp/issue399-risk.dmp /tmp/issue399-terminal.dmp \
+  --min-tile 8192 --min-empties 1 --max-empties 1
+cp ai/solver/nn_weights.bin /tmp/issue399-terminal5000.bin
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue399-terminal5000.bin 1 - /tmp/issue399-terminal.dmp 100
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- 0 20 9000 0 2 pairw 30 /tmp/issue399-terminal5000.bin 1 - ai/solver/nn_weights.bin
+```
+
+抽出 script は `scripts/filter_nn_dump.py`、binary size / magic / class filter は
+`scripts/filter_nn_dump_test.py` で固定する。
+
+生成 model は `ai/solver/models/nn_terminal8192_e1_g5000_s1.bin` として `#399` から分離保存した
+（296,472 B、SHA-256 `6a3271df87407703a900a8e6add67200ff03dda2d6d0c878a48529007e337c55`）。
+metadata は同名 `.json`。これは experimental artifact で、同梱既定の `nn_weights.bin` には
+上書きしない。`scripts/deploy-pages.sh` は両ファイルを `models/` に配布するので、browser の既定
+solver と実験 net を名前で区別して download できる。
+
+## 2026-12-04: phase 別の same-state policy guard（#404）
+
+`max tile` だけで opening（1024 未満）、middle（1024–4096）、terminal（8192+）に分け、通常の
+pair score とは別に「A が訪れた exact board で B が同じ move を選ぶか」を記録する opt-in
+`phasepair` を追加した。score は分類へ使わない。これは #399/#402 のように start 分布だけを
+変えた run で hidden layer まで局所更新から保護されているかを判定する guard である。
+
+同じ shipped net を A/B にした smoke では、opening 487 compared / 0 disagree、middle 3,244 / 0、
+terminal 1,693 / 0 で、同一 policy として 0.000% になった。これにより classifier と probe が
+同じ state から同じ decision を見ていることを固定した。
+
+#402 の terminal98 candidate を A、shipped base を B にした 1-game smoke は次の通り。
+
+| phase | compared | disagree |
+| --- | ---: | ---: |
+| opening | 521 | 248（47.601%） |
+| middle | 3,214 | 875（27.225%） |
+| terminal | 2,994 | 753（25.150%） |
+
+terminal start から学習しても **opening の 47.6% で policy が変化している**。したがって #399 /
+#402 は「terminal だけを見せた 1-net fine-tune」であり、parameter isolation ではない。次の
+#403 では shared trunk と terminal output head を分離し、この table の opening disagreement が
+0 になることを別の success condition にする。
+
+再現:
+
+```sh
+GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 1 9000 0.003 1 phasepair 30 /tmp/issue402-terminal98.bin 1 - \
+  ai/solver/nn_weights.bin
+```
+
+## 2026-12-04: terminal 98% + opening 2% の reach 回復（#402）
+
+#399 は `8192+ / empties=1` へ 100% start すると wall を 83.1% 削減し score は 98.2% 保ったが、
+reach8192 を 37/40→33/40 に下げた。共有 hidden parameter の opening calibration を完全に失わない
+よう、同じ terminal pool を 98%、通常 start を 2% の game-level mixture へ下げるだけを試した。
+architecture / reward / spawn / search / lr / seed は変えない。
+
+100-game screen は 42,229 learning moves / 0.8 s で有限かつ score cliff の兆候はなかった。full
+5,000 games は次の通り。
+
+| arm | learning moves | wall | delta |
+| --- | ---: | ---: | ---: |
+| ordinary-start control | 12,799,987 | 309.4 s | — |
+| terminal98 + opening2 | **2,861,979** | **53.6 s** | moves **−77.641%** / wall **−82.677%** |
+
+candidate は 296,472 B、SHA-256 `f622e69ccfc990ce1db14a44edbcf433bcc51fed0f8605fcdcce8089ea5c365b`。
+通常開始の same-spawn paired 40 games で A=terminal98、B=shipped base とすると B−A は
+**−1,881.5 ± 7,532.7**（B better 17 / worse 22 / tie 1）。candidate と base の差は parity で、
+terminal100 に見られた paired advantage を再現するほどの大きさではない。
+
+同じ通常開始 seed 9000..9039 の 2-ply non-paired 結果は次の通り。
+
+| policy | avg score | reach4096 | reach8192 | leaves/move | ms/move | dead<2048 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| shipped base | 145,775.8 | 40/40 | 37/40 | 829.6 | 0.08 | 0/40 |
+| terminal98 | **148,402.1** | **39/40** | **36/40** | 826.5 | 0.08 | 0/40 |
+
+score ratio は **1.018016（+1.80%）**で、user の -10% floor と wall -80% target は両方通過した。
+terminal100 の reach8192=33/40 に対しては 3 game 回復したが、shipped base の 37/40 には 1 game
+届かない。`docs/measurement.md` の標準 no-reach-regression gate を外すため default には採用しない。
+また moves 削減は 77.641% で、user の 80% 指標は wall についてのみ達成である。
+
+**判定**: 2% opening を残すだけで score は base を上回り reach を terminal100 より改善できた。
+wall -80% と score -10% の user tradeoff には合うが、reach を完全回復する architecture-level
+isolation ではない。#404 phase probe はこの candidate でも opening 47.601%、middle 27.225%、terminal
+25.150% で policy が変わることを示しており、全層を共有する start-distribution tune である。
+endgame-only retraining の性質は #403 の frozen-trunk output head で別に検証する。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue402-terminal98.bin
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 riskmix 30 \
+  /tmp/issue402-terminal98.bin 1 - /tmp/issue402-terminal-e1.dmp 98
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0 2 pairw 30 /tmp/issue402-terminal98.bin 1 - \
+  ai/solver/nn_weights.bin
+```
+
+## 2026-12-04: frozen trunk + terminal output head only（#403）
+
+#399/#402 は terminal checkpoint の start 分布を偏らせただけで、`w1/b1/w2/b2/w3/b3` を
+全て更新する 1-net fine-tune だった。#404 の #402 probe でも opening phase の 47.601% で move
+が変わった。endgame のみを後から再学習したいという #403 の要件に対しては、次の構成を試した。
+
+- `w1/b1/w2/b2` と通常 `w3/b3` は base `Net` に byte-for-byte freeze
+- 8192+ board だけ、clone 初期化した 32-wide `terminal_w3` と `terminal_b3` を使う
+- terminal TD update はその 33 f64 parameter だけを更新
+- opening / middle は base output をそのまま使う（terminal を見越す search boundary を除く）
+- file は distinct magic `2048-TH\x00`。plain `2048-NN\x00` との誤読みを拒否
+- eval は同じ selector を使う f32 twin。search loop は増やさず `Value.tail_head32` で route
+
+同じ base / lr 0.0003 / train seed 1 / `8192+ / empties=1` 100% start で 100-game smoke は
+48,036 moves / 0.9 s。2-game `tailpair` の policy 差分は opening 0/974、middle 1/6,509、
+terminal 292/6,144 だった。middle の 1 件は 4096 から 8192 への move を terminal head で
+評価した boundary case である。
+
+full 5,000-game run は **2,404,992 learning moves / 44.1 s**。通常開始 control の
+12,799,987 / 309.4 s に対し moves **-81.2%**、wall **-85.7%**。candidate は 296,736 B、
+SHA-256 `939649172f8f88794803f0795870ea92793784356b8caf97b84f53749f905c28`。
+file header 後の `base: Net` payload は source `ai/solver/nn_weights.bin` と byte-for-byte 一致し、
+差分は 33 parameter の terminal head だけだった。#403 の user targetである
+80% wall削減を、opening parameter を固定したまま通過した。
+
+40-game 2-ply same-spawn `tailpair`（A=tailhead, B=shipped base）の B−A は
+**+5,583.8 ± 4,435.3**（base better 23 / tail better 12 / tie 5）。paired avg は tailhead
+140,601.6、base 146,185.4。phase report は次の通り。
+
+| phase | compared | disagree |
+| --- | ---: | ---: |
+| opening | 19,678 | **0（0.000%）** |
+| middle | 127,661 | 243（0.190%） |
+| terminal | 87,623 | 8,413（9.601%） |
+
+middle の差は 4096→8192 boundary への lookahead で terminal head を使った状態を含む。
+opening board での value / selected move は base と完全一致した。これは #399 の start 分布変更と
+異なり、**後から terminal だけを再学習して opening を壊さない parameter isolation** を実証する。
+
+通常開始 2×20 games の 2-ply non-paired eval は次の通り。
+
+| model | avg score | reach4096 | reach8192 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tail-head candidate | 136,283.7 ± 3,572.9 | 39/40 | 34/40 | 862.6 | 0.09 |
+| shipped base | 145,775.8 | 40/40 | 37/40 | 829.6 | 0.08 |
+
+score ratio は **0.93489（-6.51%）**なので、user の約 -10% budget と 80% time 削減は通過した。
+一方、paired quality、reach4096、reach8192 の標準 adoption gate は外すため default へは採用しない。
+terminal only の 33-parameter head は isolation を達成したが、今回の terminal quality を base 以上へ
+押し上げる capacity ではなかった。次の候補は output head の拡張、terminal boundary の別 head、または
+head-only の lr / start mixture であるが、本 issue では同時に変えない。
+
+再現:
+
+```sh
+GAME2048_TAIL_BASE=ai/solver/nn_weights.bin \
+zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 1 tailhead 30 \
+  /tmp/issue403-tailhead5000.bin 1 - /tmp/issue402-terminal-e1.dmp 100
+
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0 2 tailpair 30 /tmp/issue403-tailhead5000.bin 1 - \
+  ai/solver/nn_weights.bin
+
+zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0 2 tailhead 30 /tmp/issue403-tailhead5000.bin 1 - \
+  - 25 2
+```
+
+## 2026-12-02: 8192 後だけ snake rerank しても再現性のある改善は出ない（#391）
+
+#386–#389 の負結果は全局面プールの相関だったため、狭めた仮説を独立に検証した。`Rerank` に
+`min_max_tile` を加え、最大タイルが 8192 未満なら rerank を渡さない。8192 以上の局面だけ
+best/second の NN gap が 0.05 以内なら `solver.evaluate(board) / reward_scale` を weight 0.2 で
+加えて上位 2 手を並べ替える。開始盤面から 8192 到達まで、A/B は完全に同じ方策・spawn tape。
+これにより「形を全体で効かせる」のではなく「8192 以降の救済だけ」を比較した。
+
+実装・観測:
+
+- row 8: `nn phase h4 (#171)` = A
+- row 57: `nn phase h4 + post-8192 snake rerank 0.2 (#391)` = B
+- 8192 到達直後の score/moves を記録し、最終値との差を post-8192 score/moves とした
+- `rerank_checks` / `rerank_changes` を root の直列・並列・iterative deepening の全経路で集計
+- pre-8192 では `activeRerank` が null を返すため通常 `phase_h4` と bit-identical
+
+clean seed 2 範囲、各 20 ペア（9000–9019, 9100–9119）。9000 の run は 18 局でツールの
+30 分 timeout に達したため、9018–9019 の 2 局を同じ seed の別 run で補完した。各 seed の
+候補/対照は同じ tape を使うため、20 枚の seed 集合は連続している。
+
+| seed | A/B paired mean diff | better / worse / equal |
+| --- | ---: | ---: |
+| 9000–9019 | **+6,828.0 ± 3,573.0** | 11 / 7 / 2 |
+| 9100–9119 | **+1,157.8 ± 7,349.6** | 9 / 10 / 1 |
+| pooled 40 | **+3,992.9 ± 4,058.8** | 20 / 17 / 3 |
+
+`diff = B.score - A.score`。pooled では 1.0σ 未満で、採用条件の `+1,500 かつ t >= 2` を満たさない。
+9000 の +6.8k も t=1.91 で閾値未満、holdout の +1.2k は符号だけ同じだが分散内で消える。
+16384 到達は A=0/40、B=1/40。1 局の巨大差（+107,776）は 1 本であり、40 ペア全体でも有意にならない。
+
+| seed | side | reach8192 | post-8192 score | post-8192 moves |
+| --- | --- | ---: | ---: | ---: |
+| 9000–9019 | A | 19/20 | 63,859.2 | 2,939.5 |
+| 9000–9019 | B | 19/20 | 71,046.5 | 3,225.8 |
+| 9100–9119 | A | 19/20 | 66,032.8 | 3,016.1 |
+| 9100–9119 | B | 19/20 | 67,251.6 | 3,030.6 |
+
+8192 に到達した 38 局ずつの平均で、candidate は post-8192 score **+4,203.1**、moves **+150.2**。
+ただしこれは最終 score と同じ ±4.1k のノイズで、再現範囲では十分な効果量を示さない。
+
+rerank は 36,014 回の近接チェックで 6,237 回手を変えた（**17.32%**）。8192 後の総 118,873 moves
+に対する変更は約 **5.25%**。手は実際に 5% 変わっており、「評価が届いていない」のではない。
+コストは seed 9100 で A 5.85 / B 5.80 ms/move、9018–9019 で A 5.80 / B 5.86、すなわち
+探索コストに比べて foreign evaluator の追加は測定限界。speed ではなく value の改善量が不足。
+
+**判定: no-go。** 8192 以降に限定して snake 評価を効かせても、手は変えるが、score の改善は
+clean range で再現する大きさにならない。#386–#389 の「形は結果ではなく空きの従属変数」という
+解釈に、「max>=8192 の因果介入でも再現性のある救済はない」を加える。既定 policy は変えない。
+
+再現:
+
+```sh
+zig build nn -Doptimize=ReleaseFast -- 0 20 9000 0 1 pairrow 30 ai/solver/nn_weights.bin 1 - 8 57
+zig build nn -Doptimize=ReleaseFast -- 0 20 9100 0 1 pairrow 30 ai/solver/nn_weights.bin 1 - 8 57
+```
+>>>>>>> origin/main

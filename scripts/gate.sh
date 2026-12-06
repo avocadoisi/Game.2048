@@ -75,8 +75,14 @@ lint() {
   find scripts -name '*.mjs' -exec node --check {} \;
 }
 
+test_python() {
+  need python3
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts python3 -m unittest discover -s scripts -p '*_test.py'
+}
+
 test_gate() {
   check_zig
+  test_python
   zig build test
 }
 
@@ -90,6 +96,7 @@ test_slow_gate() {
 # The slow regression tests that live in the per-target roots are skipped here; CI runs them via `all`.
 test_fast_gate() {
   check_zig
+  test_python
   zig build test -Dslow-tests=false
 }
 

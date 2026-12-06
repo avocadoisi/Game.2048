@@ -736,7 +736,16 @@ pub const Pair = struct { a: *const Net, b: *const Net };
 /// force a load into f64.
 pub const Pair32 = struct { a: *const Net32, b: *const Net32 };
 
-pub const Value = union(enum) { single: *const Net, staged: *const Staged, quantized: *const Quantized, f32: *const Net32, pair: *const Pair, pair32: *const Pair32 };
+pub const Value = union(enum) {
+    single: *const Net,
+    staged: *const Staged,
+    tail_head: *const TailHead,
+    quantized: *const Quantized,
+    f32: *const Net32,
+    tail_head32: *const TailHead32,
+    pair: *const Pair,
+    pair32: *const Pair32,
+};
 
 threadlocal var pair_cache_a: Cache = undefined;
 threadlocal var pair_cache_b: Cache = undefined;
@@ -747,8 +756,10 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
     return switch (value) {
         .single => |net| forward(net, board, cache),
         .staged => |staged| staged.forward(board),
+        .tail_head => |tail| tail.forward(board),
         .quantized => |q| forwardQuantized(q, board),
         .f32 => |net| forwardF32(net, board),
+        .tail_head32 => |tail| tail.forward(board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardF32(p.a, board) + forwardF32(p.b, board)),
     };
@@ -756,7 +767,89 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
 
 // Container-level aliases: the `Staged` methods below shadow `forward` / `train` by name.
 const netForward = forward;
+const netForwardLeaf = forwardLeaf;
 const netTrain = train;
+
+/// Boards at or above 8192 route through the terminal output head. Lower boards continue to use the
+/// shipped base output exactly; neither accumulated score nor empties participate in the selector.
+pub fn usesTerminalHead(board: Board) bool {
+    return core.maxTile(board) >= 8192;
+}
+
+/// Frozen 128/32 representation plus one trainable output head for terminal boards. The terminal head
+/// starts as a byte-identical clone of the base `w3/b3`, so only observed terminal examples can move it.
+pub const TailHead = struct {
+    base: Net,
+    terminal_w3: [h2_size]f64,
+    terminal_b3: f64,
+
+    pub fn initFrom(self: *TailHead, base: *const Net) void {
+        self.base = base.*;
+        self.terminal_w3 = base.w3;
+        self.terminal_b3 = base.b3;
+    }
+
+    fn forwardWith(self: *const TailHead, board: Board, cache: *Cache, comptime leaf: bool) f64 {
+        const base_value = if (leaf)
+            netForwardLeaf(&self.base, board, cache)
+        else
+            netForward(&self.base, board, cache);
+        if (!usesTerminalHead(board)) return base_value;
+        var out = self.terminal_b3;
+        for (0..h2_size) |j| out += self.terminal_w3[j] * cache.a2[j];
+        cache.out = out;
+        return out;
+    }
+
+    pub fn forward(self: *const TailHead, board: Board) f64 {
+        var cache: Cache = .{};
+        return self.forwardWith(board, &cache, false);
+    }
+
+    pub fn forwardLeaf(self: *const TailHead, board: Board, cache: *Cache) f64 {
+        return self.forwardWith(board, cache, true);
+    }
+
+    /// One TD(0) update. Opening/middle states deliberately return their TD error without mutating any
+    /// parameter; terminal afterstates update exactly `terminal_w3` and `terminal_b3`.
+    pub fn train(self: *TailHead, after: Board, next: ?Board, reward: f64, lr: f64) f64 {
+        var cache: Cache = .{};
+        const v = self.forwardWith(after, &cache, false);
+        const target = reward + if (next) |n| self.forward(n) else 0;
+        const err = target - v;
+        if (usesTerminalHead(after)) {
+            self.terminal_b3 -= lr * (v - target);
+            for (0..h2_size) |j| self.terminal_w3[j] -= lr * (v - target) * cache.a2[j];
+        }
+        return err;
+    }
+
+    pub fn saveFile(self: *const TailHead, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try gpa.alloc(u8, tail_head_file_len);
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        blob.writeHeader(&w, tail_head_file_magic, file_version);
+        writeWeights(&w, &self.base);
+        for (self.terminal_w3) |weight| w.writeF64(weight);
+        w.writeF64(self.terminal_b3);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+
+    pub fn loadFile(self: *TailHead, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(tail_head_file_len + 1));
+        defer gpa.free(bytes);
+        if (bytes.len != tail_head_file_len) return error.WrongWeightFileSize;
+        var r = blob.Reader.init(bytes);
+        try blob.readHeader(&r, tail_head_file_magic, file_version, .{
+            .magic = error.BadWeightMagic,
+            .version = error.UnsupportedWeightVersion,
+            .endian = error.WrongWeightEndianness,
+        });
+        self.base = try readWeights(&r);
+        for (&self.terminal_w3) |*weight| weight.* = try r.readF64();
+        self.terminal_b3 = try r.readF64();
+    }
+};
 
 /// Multi-stage TD value function: `stage_count` nets of the `Net` architecture, chosen by the afterstate's
 /// empty-cell count. Search and training reach it through `Value`.
@@ -932,7 +1025,17 @@ fn chanceMove(vfn: Value, state: GameState) ?Direction {
 
 /// Search statistics for one move: afterstate evaluations and value-cache hits, plus the interior-node
 /// lookups of the transposition table (both counters stay 0 when it is off).
-pub const Stats = struct { leaves: u64 = 0, hits: u64 = 0, node_probes: u64 = 0, node_hits: u64 = 0, chance_nodes: u64 = 0, branches: u64 = 0, value_nodes: u64 = 0 };
+pub const Stats = struct {
+    leaves: u64 = 0,
+    hits: u64 = 0,
+    node_probes: u64 = 0,
+    node_hits: u64 = 0,
+    chance_nodes: u64 = 0,
+    branches: u64 = 0,
+    value_nodes: u64 = 0,
+    rerank_checks: u64 = 0,
+    rerank_changes: u64 = 0,
+};
 
 /// Default seed of the per-chance-node spawn sampler. Any fixed value does; it only has to make a sampled
 /// run reproducible, so an A/B on the same spawn tape sees only the policy difference.
@@ -1201,7 +1304,9 @@ fn maxTileHoldsCorner(board: Board) bool {
 fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
     return switch (vfn) {
         .single => |net| forwardLeaf(net, board, cache),
+        .tail_head => |tail| tail.forwardLeaf(board, cache),
         .f32 => |net| forwardLeafF32(net, board, cache),
+        .tail_head32 => |tail| tail.forwardLeaf(board, cache),
         .pair => |p| 0.5 * (forwardLeaf(p.a, board, &pair_cache_a) + forwardLeaf(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardLeafF32(p.a, board, &pair_cache_a) + forwardLeafF32(p.b, board, &pair_cache_b)),
         else => valueAt(vfn, board, cache),
@@ -1882,9 +1987,13 @@ fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rer
     // : only a near tie is worth a second opinion, and only a nonzero weight can change the pick.
     if (rerank) |r| {
         if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
+            search.stats.rerank_checks += 1;
             const best_other = rerankScore(r, state, best.dir.?);
             const second_other = rerankScore(r, state, second.dir.?);
-            if (second.value + r.weight * second_other > best.value + r.weight * best_other) return second;
+            if (second.value + r.weight * second_other > best.value + r.weight * best_other) {
+                search.stats.rerank_changes += 1;
+                return second;
+            }
         }
     }
     return best;
@@ -1895,6 +2004,8 @@ fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rer
 /// those two are re-scored with a cheap foreign evaluator and the move with the larger
 /// `nn + weight * other` wins. `null` (the default) or `weight = 0` keeps the plain argmax.
 pub const Rerank = struct {
+    /// Earliest board phase on which the rerank may run. 0 keeps the historical global behaviour.
+    min_max_tile: core.Tile = 0,
     /// Largest NN-value gap (best - second) that still triggers the rerank. NN values are score
     /// deltas over `reward_scale`, so 0.05 is 50 points of one-move score.
     margin: f64,
@@ -1904,7 +2015,16 @@ pub const Rerank = struct {
     /// Foreign evaluator of an afterstate board, already on the NN value scale (a
     /// `solver.evaluate` score divided by `reward_scale`).
     score: *const fn (Board) f64,
+
+    pub fn active(self: Rerank, board: Board) bool {
+        return self.min_max_tile == 0 or core.maxTile(board) >= self.min_max_tile;
+    }
 };
+
+fn activeRerank(rerank: ?Rerank, board: Board) ?Rerank {
+    const r = rerank orelse return null;
+    return if (r.active(board)) r else null;
+}
 
 /// `Rerank.score` of a move: the foreign evaluator on the afterstate the move leads to.
 fn rerankScore(r: Rerank, state: GameState, d: Direction) f64 {
@@ -2085,9 +2205,13 @@ fn rootMoveParallel(state: GameState, vfn: Value, nodes: ?*NodeCache, depth: Dep
     best.second_value = second.value;
     if (rerank) |r| {
         if (best.dir != null and second.dir != null and r.weight != 0 and best.value - second.value <= r.margin) {
+            stats.rerank_checks += 1;
             const best_other = rerankScore(r, state, best.dir.?);
             const second_other = rerankScore(r, state, second.dir.?);
-            if (second.value + r.weight * second_other > best.value + r.weight * best_other) return second;
+            if (second.value + r.weight * second_other > best.value + r.weight * best_other) {
+                stats.rerank_changes += 1;
+                return second;
+            }
         }
     }
     return best;
@@ -2172,6 +2296,8 @@ pub fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCach
     var hits: u64 = 0;
     var node_probes: u64 = 0;
     var node_hits: u64 = 0;
+    var rerank_checks: u64 = 0;
+    var rerank_changes: u64 = 0;
     var best: ?Direction = null;
     var best_ply: u8 = 0;
     var ply: u8 = @max(start.ply, 2);
@@ -2184,6 +2310,8 @@ pub fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCach
         hits += search.stats.hits;
         node_probes += search.stats.node_probes;
         node_hits += search.stats.node_hits;
+        rerank_checks += search.stats.rerank_checks;
+        rerank_changes += search.stats.rerank_changes;
         // a partial iteration (or a dead board) keeps the previous iteration's move
         if (search.out_of_budget or root.dir == null) break;
         // : with a tie margin, only the first iteration's near tie justifies a deeper tree. A root
@@ -2213,6 +2341,8 @@ pub fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCach
     stats.hits += hits;
     stats.node_probes += node_probes;
     stats.node_hits += node_hits;
+    stats.rerank_checks += rerank_checks;
+    stats.rerank_changes += rerank_changes;
     return .{ .dir = best, .ply = best_ply, .leaves = spent };
 }
 
@@ -2570,6 +2700,7 @@ pub fn bestMoveWithCacheValue(vfn: Value, state: GameState, mode: Mode, stats: *
 /// `id_budget` swaps the fixed-depth search for a node-budgeted iterative deepening.
 /// `rerank` re-scores the top two moves of a near tie with a foreign evaluator.
 pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stats: *Stats, cache: *ValueCache, opts: Options) ?Direction {
+    const rerank = activeRerank(opts.rerank, state.board);
     // `.greedy` / `.chance` have no phase schedule (and no search), so only search modes resolve a depth.
     var depth: Depth = undefined;
     var searching = false;
@@ -2602,7 +2733,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, opts.rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2611,7 +2742,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, opts.rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -2619,6 +2750,12 @@ pub const PlayResult = struct {
     score: u32,
     max_tile: core.Tile,
     moves: u32,
+    /// Score and moves after the move that first brought 8192 onto the board (0 if not reached).
+    post_8192_score: u32 = 0,
+    post_8192_moves: u32 = 0,
+    /// Near-tie reranks checked by the active foreign evaluator, and how many changed the move.
+    rerank_checks: u64 = 0,
+    rerank_changes: u64 = 0,
     /// `forward` leaf evaluations summed over the game (0 for modes that do not search).
     leaves: u64 = 0,
     /// Interior-node lookups and hits summed over the game (#263; both 0 for a 2-ply search or with
@@ -2667,12 +2804,20 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
     var state = if (opts.start_board) |board| GameState{ .board = board, .score = 0 } else GameState.gameStart(rng);
     var moves: u32 = 0;
     var timed_out = false;
+    var reached_8192 = false;
+    var score_at_8192: u32 = 0;
+    var moves_at_8192: u32 = 0;
     var move_stats: Stats = .{};
     var cache: ValueCache = .{}; // one workspace for the whole game (issue #88)
     while (true) {
         if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             timed_out = true;
             break;
+        }
+        if (!reached_8192 and core.maxTile(state.board) >= 8192) {
+            reached_8192 = true;
+            score_at_8192 = state.score;
+            moves_at_8192 = moves;
         }
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
@@ -2683,10 +2828,12 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
         stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
+        stats.rerank_checks += move_stats.rerank_checks;
+        stats.rerank_changes += move_stats.rerank_changes;
         _ = state.move(dir, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reached_8192) state.score - score_at_8192 else 0, .post_8192_moves = if (reached_8192) moves - moves_at_8192 else 0, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// One spawn of a game: a board-independent random pick and which of the two values the tile had.
@@ -2835,12 +2982,20 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
     _ = tape.spawn(&state, rng);
     var moves: u32 = 0;
     var timed_out = false;
+    var reached_8192 = false;
+    var score_at_8192: u32 = 0;
+    var moves_at_8192: u32 = 0;
     var move_stats: Stats = .{};
     var cache: ValueCache = .{};
     while (true) {
         if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             timed_out = true;
             break;
+        }
+        if (!reached_8192 and core.maxTile(state.board) >= 8192) {
+            reached_8192 = true;
+            score_at_8192 = state.score;
+            moves_at_8192 = moves;
         }
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
@@ -2851,7 +3006,61 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         stats.branches += move_stats.branches;
         stats.node_probes += move_stats.node_probes;
         stats.node_hits += move_stats.node_hits;
+        stats.rerank_checks += move_stats.rerank_checks;
+        stats.rerank_changes += move_stats.rerank_changes;
         const result = state.slideTrusted(dir);
+        if (result.changed) _ = tape.spawn(&state, rng);
+        moves += 1;
+    }
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reached_8192) state.score - score_at_8192 else 0, .post_8192_moves = if (reached_8192) moves - moves_at_8192 else 0, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+}
+
+/// Move agreement of two values on the exact board states visited by policy A. The same state is
+/// scored by B only as a probe; A alone still advances the taped game, so this is a policy diagnostic
+/// rather than a second play. Existing score pairing replays that tape with B below.
+pub const PhaseAgreement = struct {
+    compared: [learning_phase_count]u64 = @splat(0),
+    disagree: [learning_phase_count]u64 = @splat(0),
+
+    pub fn observe(self: *PhaseAgreement, board: Board, same_move: bool) void {
+        const phase: usize = @backingInt(learningPhaseOf(board));
+        self.compared[phase] += 1;
+        if (!same_move) self.disagree[phase] += 1;
+    }
+};
+
+/// `playTapedValueOpts` plus an opt-in same-state policy probe. Every probe is grouped by board phase;
+/// A's spawn tape and search counters are unchanged. B's search runs only to compare its selected move.
+pub fn playTapedPhaseProbeValueOpts(a: Value, b: Value, rng: std.Random, mode: Mode, tape: *Tape, opts: Options, phase: *PhaseAgreement) PlayResult {
+    const start = gameStartTime(opts.game_time_limit_ns);
+    var state = GameState.initEmpty();
+    _ = tape.spawn(&state, rng);
+    _ = tape.spawn(&state, rng);
+    var moves: u32 = 0;
+    var timed_out = false;
+    var stats: Stats = .{};
+    var move_stats: Stats = .{};
+    var probe_stats: Stats = .{};
+    var a_cache: ValueCache = .{};
+    var b_cache: ValueCache = .{};
+    while (true) {
+        if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+            timed_out = true;
+            break;
+        }
+        move_stats = .{};
+        probe_stats = .{};
+        const a_dir = bestMoveWithCacheValueOpts(a, state, mode, &move_stats, &a_cache, opts) orelse break;
+        const b_dir = bestMoveWithCacheValueOpts(b, state, mode, &probe_stats, &b_cache, opts);
+        phase.observe(state.board, b_dir == @as(?Direction, a_dir));
+        stats.leaves += move_stats.leaves;
+        stats.hits += move_stats.hits;
+        stats.value_nodes += move_stats.value_nodes;
+        stats.chance_nodes += move_stats.chance_nodes;
+        stats.branches += move_stats.branches;
+        stats.node_probes += move_stats.node_probes;
+        stats.node_hits += move_stats.node_hits;
+        const result = state.slideTrusted(a_dir);
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }
@@ -2897,6 +3106,18 @@ pub fn distBucket(moves_left: usize) usize {
 /// The tail beyond 4096 is where the value error is concentrated, so the table has to show
 /// how many training steps ever reach it.
 pub const tile_buckets = 6;
+
+pub const learning_phase_count: usize = 3;
+pub const LearningPhase = enum(usize) { opening = 0, middle = 1, terminal = 2 };
+
+/// Broad learning phase for diagnostics only. It uses board contents, never accumulated score:
+/// opening before 1024, middle through 4096, terminal at 8192+.
+pub fn learningPhaseOf(board: Board) LearningPhase {
+    const max_tile = core.maxTile(board);
+    if (max_tile < 1024) return .opening;
+    if (max_tile < 8192) return .middle;
+    return .terminal;
+}
 
 pub fn tileBucket(max_tile: core.Tile) usize {
     if (max_tile <= 256) return 0;
@@ -4752,6 +4973,42 @@ pub fn trainGameStagedOpts(staged: *Staged, rng: std.Random, lr: f64, opts: Opti
 pub var train_batch_size_limit: usize = 8;
 
 /// Games per parallel training batch: min(cpu count, configured cap, max_threads), at least 1.
+/// Terminal-head self-play. It has the same default 1-ply/TD(0) transitions and risk-start mixer as
+/// `trainGamePerMove`, but only the 33 terminal output parameters may move.
+pub fn trainGameTailHeadOpts(tail: *TailHead, rng: std.Random, lr: f64, diag: ?*Diag, opts: Options) OptionsError!GameResult {
+    try validateOptions(opts);
+    const start = gameStartTime(opts.game_time_limit_ns);
+    const value: Value = .{ .tail_head = tail };
+    var state = trainingStartState(rng, opts);
+    var pending: ?Pick = null;
+    var moves: u32 = 0;
+    while (true) {
+        if (opts.move_cap > 0 and moves >= opts.move_cap) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true };
+        }
+        if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
+            if (diag) |d| d.finish();
+            return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
+        }
+        const pick = pickMoveValue(value, state, false) orelse break;
+        moves += 1;
+        if (pending) |p| {
+            const err = tail.train(p.after, pick.after, p.reward, lr);
+            if (diag) |d| d.push(p.after, @abs(err), pick.value - p.value);
+        }
+        pending = pick;
+        _ = state.move(pick.dir, rng);
+    }
+    if (pending) |p| {
+        const err = tail.train(p.after, null, p.reward, lr);
+        if (diag) |d| d.push(p.after, @abs(err), -p.value);
+    }
+    if (diag) |d| d.finish();
+    return .{ .score = state.score, .moves = moves };
+}
+
+/// Games per parallel training batch: min(cpu count, max_threads), at least 1.
 pub fn trainBatchSize() usize {
     const cpus = std.Thread.getCpuCount() catch 1;
     return @max(1, @min(cpus, @min(train_batch_size_limit, parallel.max_threads)));
@@ -4975,6 +5232,10 @@ pub const file_len = header_len + @sizeOf(Net);
 /// Staged weight file: the same header with its own 8-byte magic and `stage_count` weight blocks.
 pub const staged_file_magic = "2048-MS\x00";
 pub const staged_file_len = header_len + @sizeOf(Net) * stage_count;
+
+/// One frozen base net plus one terminal-specific output head (`w3/b3` only).
+pub const tail_head_file_magic = "2048-TH\x00";
+pub const tail_head_file_len = header_len + @sizeOf(Net) + @sizeOf([h2_size]f64) + @sizeOf(f64);
 
 fn writeWeights(w: *blob.Writer, net: *const Net) void {
     for (std.mem.bytesAsSlice(f64, std.mem.asBytes(net))) |weight| w.writeF64(weight);
@@ -5373,6 +5634,29 @@ pub const Net32 = extern struct {
     wf: [feature_count][h1_size]f32,
 };
 
+/// f32 evaluation twin of `TailHead`; the base and terminal head are narrowed once when loaded.
+pub const TailHead32 = extern struct {
+    base: Net32,
+    terminal_w3: [h2_size]f32,
+    terminal_b3: f32,
+
+    pub fn initFrom(self: *TailHead32, tail: *const TailHead) void {
+        self.base = toF32(&tail.base);
+        for (0..h2_size) |j| self.terminal_w3[j] = @floatCast(tail.terminal_w3[j]);
+        self.terminal_b3 = @floatCast(tail.terminal_b3);
+    }
+
+    pub fn forward(self: *const TailHead32, board: Board) f64 {
+        if (!usesTerminalHead(board)) return forwardF32(&self.base, board);
+        return forwardF32Head(&self.base, board, &self.terminal_w3, self.terminal_b3);
+    }
+
+    pub fn forwardLeaf(self: *const TailHead32, board: Board, cache: *Cache) f64 {
+        if (!usesTerminalHead(board)) return forwardLeafF32(&self.base, board, cache);
+        return forwardLeafF32Head(&self.base, board, cache, &self.terminal_w3, self.terminal_b3);
+    }
+};
+
 /// Narrow the trained f64 weights once, at conversion time.
 pub fn toF32(net: *const Net) Net32 {
     var out: Net32 = std.mem.zeroes(Net32);
@@ -5423,10 +5707,18 @@ fn dotSimdF32(a: []const f32, b: []const f32) f32 {
 /// Afterstate value from the f32 net: the same arithmetic as `forward`, in f32. `-Dnn-simd` picks
 /// the f32x4 accumulate for the first layer and the f32x4 dot for the second.
 pub fn forwardF32(net: *const Net32, board: Board) f64 {
-    return forwardF32Impl(net, board, width.simd);
+    return forwardF32Head(net, board, &net.w3, net.b3);
+}
+
+fn forwardF32Head(net: *const Net32, board: Board, w3: []const f32, b3: f32) f64 {
+    return forwardF32HeadImpl(net, board, width.simd, w3, b3);
 }
 
 fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
+    return forwardF32HeadImpl(net, board, simd, &net.w3, net.b3);
+}
+
+fn forwardF32HeadImpl(net: *const Net32, board: Board, comptime simd: bool, w3: []const f32, b3: f32) f64 {
     var z1: [h1_size]f32 = net.b1;
     for (0..core.BoardCellCount) |cell| {
         const row = cell * levels + levelOf(board[cell / core.BoardSize][cell % core.BoardSize]);
@@ -5447,7 +5739,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
     var a1: [h1_size]f32 = undefined;
     for (0..h1_size) |i| a1[i] = act32(z1[i]);
 
-    var out: f32 = net.b3;
+    var out: f32 = b3;
     for (0..h2_size) |j| {
         var z: f32 = net.b2[j];
         if (comptime simd) {
@@ -5455,7 +5747,7 @@ fn forwardF32Impl(net: *const Net32, board: Board, comptime simd: bool) f64 {
         } else {
             for (0..h1_size) |i| z += net.w2[j][i] * a1[i];
         }
-        out += net.w3[j] * act32(z);
+        out += w3[j] * act32(z);
     }
     return out;
 }
@@ -5500,10 +5792,14 @@ fn dotLeafF32(a: []const f32, b: []const f32) f32 {
 /// products instead of one. Two accumulators per output keep every chain short; the measured
 /// win comes from halving the loads, the multiply count is unchanged.
 fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
+    return layer2LeafF32Head(net, a1, &net.w3, net.b3);
+}
+
+fn layer2LeafF32Head(net: *const Net32, a1: []const f32, w3: []const f32, b3: f32) f32 {
     @setFloatMode(.optimized);
     const V = @Vector(4, f32);
     comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 4 == 0);
-    var out: f32 = net.b3;
+    var out: f32 = b3;
     inline for (0..h2_size / 4) |group| {
         const j = group * 4;
         var acc_a: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
@@ -5524,7 +5820,7 @@ fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
             }
         }
         inline for (0..4) |k| {
-            out += net.w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
+            out += w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
         }
     }
     return out;
@@ -5560,17 +5856,21 @@ fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize,
 /// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
 /// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
 pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
-    return forwardLeafF32Impl(net, board, cache, true);
+    return forwardLeafF32Head(net, board, cache, &net.w3, net.b3);
+}
+
+fn forwardLeafF32Head(net: *const Net32, board: Board, cache: *Cache, w3: []const f32, b3: f32) f64 {
+    return forwardLeafF32HeadImpl(net, board, cache, true, w3, b3);
 }
 
 /// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
 /// one output per `dotLeafF32` call. Only the microbenchmark asks for the second shape: it times
 /// both in one process, so the two layouts are compared under the same clock.
 pub fn forwardLeafF32Rows(net: *const Net32, board: Board, cache: *Cache) f64 {
-    return forwardLeafF32Impl(net, board, cache, false);
+    return forwardLeafF32HeadImpl(net, board, cache, false, &net.w3, net.b3);
 }
 
-fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime batched: bool) f64 {
+fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, comptime batched: bool, w3: []const f32, b3: f32) f64 {
     for (0..core.BoardCellCount) |cell| {
         const value = board[cell / core.BoardSize][cell % core.BoardSize];
         cache.rows[cell] = cell * levels + levelOf(value);
@@ -5590,11 +5890,11 @@ fn forwardLeafF32Impl(net: *const Net32, board: Board, cache: *Cache, comptime b
         for (0..h1_size) |i| a1[i] = act32(z1[i]);
     }
 
-    if (comptime batched) return layer2LeafF32(net, &a1);
-    var out: f32 = net.b3;
+    if (comptime batched) return layer2LeafF32Head(net, &a1, w3, b3);
+    var out: f32 = b3;
     for (0..h2_size) |j| {
         const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
-        out += net.w3[j] * act32(z);
+        out += w3[j] * act32(z);
     }
     return out;
 }
@@ -7172,6 +7472,44 @@ test "Diag push and finish bucket each step by moves to game over" {
     try std.testing.expectApproxEqAbs(@as(f64, 35), diag.stats[0][0].abs_err + diag.stats[0][1].abs_err + diag.stats[0][2].abs_err, 1e-12);
 }
 
+test "learningPhaseOf separates opening middle and terminal by max tile only" {
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 2;
+    try std.testing.expectEqual(LearningPhase.opening, learningPhaseOf(board));
+    board[0][0] = 1024;
+    try std.testing.expectEqual(LearningPhase.middle, learningPhaseOf(board));
+    board[0][0] = 4096;
+    try std.testing.expectEqual(LearningPhase.middle, learningPhaseOf(board));
+    board[0][0] = 8192;
+    try std.testing.expectEqual(LearningPhase.terminal, learningPhaseOf(board));
+    board[0][0] = 65536;
+    try std.testing.expectEqual(LearningPhase.terminal, learningPhaseOf(board));
+}
+
+test "phase probe reports zero policy disagreement for identical values" {
+    const net = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(net);
+    net.* = std.mem.zeroes(Net);
+    const spawns = try std.testing.allocator.alloc(Spawn, 20_000);
+    defer std.testing.allocator.free(spawns);
+    var tape = Tape.initRecord(spawns);
+    var rng = std.Random.DefaultPrng.init(4);
+    var phase: PhaseAgreement = .{};
+    _ = playTapedPhaseProbeValueOpts(
+        .{ .single = net },
+        .{ .single = net },
+        rng.random(),
+        .greedy,
+        &tape,
+        .{},
+        &phase,
+    );
+    for (0..learning_phase_count) |i| {
+        try std.testing.expectEqual(@as(u64, 0), phase.disagree[i]);
+    }
+    try std.testing.expect(phase.compared[0] > 0);
+}
+
 test "tileBucket splits the max tile into <=256, 512, 1024, 2048, 4096 and 8192+" {
     try std.testing.expectEqual(@as(usize, 0), tileBucket(0));
     try std.testing.expectEqual(@as(usize, 0), tileBucket(256));
@@ -8517,6 +8855,148 @@ test "scaleInit multiplies the initial weights by the scale (#107)" {
     try std.testing.expect(optimistic.b1[0] == plain.b1[0]);
 }
 
+fn heapTailHead(allocator: std.mem.Allocator, base: *const Net) !*TailHead {
+    const self = try allocator.create(TailHead);
+    self.initFrom(base);
+    return self;
+}
+
+test "TailHead switches at 8192 and starts equal to the base output" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    base.b3 = 0.25;
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 4096;
+    try std.testing.expect(!usesTerminalHead(board));
+    var base_cache: Cache = .{};
+    try std.testing.expectEqual(forward(base, board, &base_cache), tail.forward(board));
+    board[0][0] = 8192;
+    try std.testing.expect(usesTerminalHead(board));
+    try std.testing.expectEqual(forward(base, board, &base_cache), tail.forward(board));
+}
+
+test "TailHead.train changes only the terminal output head" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    base.b2[0] = 1;
+    const pristine = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(pristine);
+    pristine.* = base.*;
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    const opening_before = tail.terminal_b3;
+
+    var opening: Board = @splat(@splat(0));
+    opening[0][0] = 512;
+    _ = tail.train(opening, null, 1, 0.1);
+    try std.testing.expectEqual(opening_before, tail.terminal_b3);
+
+    var terminal: Board = @splat(@splat(0));
+    terminal[0][0] = 8192;
+    const before = tail.forward(terminal);
+    const err = tail.train(terminal, null, 1, 0.1);
+    try std.testing.expectApproxEqAbs(@as(f64, 1) - before, err, 1e-12);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(pristine), std.mem.asBytes(&tail.base));
+    try std.testing.expect(tail.terminal_b3 != opening_before);
+    try std.testing.expect(tail.terminal_w3[0] != 0);
+    var cache: Cache = .{};
+    try std.testing.expectEqual(forward(base, opening, &cache), tail.forward(opening));
+}
+
+test "tail-head game training starts from risk dump but keeps the trunk frozen" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 8192;
+    board[3][3] = 0;
+    dump.offerRisk(board);
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    var rng = std.Random.DefaultPrng.init(41);
+    const result = try trainGameTailHeadOpts(tail, rng.random(), 0.003, null, .{
+        .restart_percent = 100,
+        .risk_restart = true,
+        .dump = &dump,
+    });
+    try std.testing.expect(result.moves > 0);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(base), std.mem.asBytes(&tail.base));
+    try std.testing.expect(tail.terminal_b3 != 0);
+    var cache: Cache = .{};
+    var opening: Board = @splat(@splat(0));
+    opening[0][0] = 1024;
+    try std.testing.expectEqual(forward(base, opening, &cache), tail.forward(opening));
+}
+
+test "tail-head weights round trip and stay separate from the single-net file" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/tail.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    tail.terminal_w3[3] = 0.5;
+    tail.terminal_b3 = -0.25;
+    try tail.saveFile(io, std.testing.allocator, path);
+    const loaded = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(loaded);
+    try loaded.loadFile(io, std.testing.allocator, path);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&tail.base), std.mem.asBytes(&loaded.base));
+    try std.testing.expectEqualSlices(f64, &tail.terminal_w3, &loaded.terminal_w3);
+    try std.testing.expectEqual(tail.terminal_b3, loaded.terminal_b3);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(tail_head_file_len + 1));
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, tail_head_file_len), bytes.len);
+    try std.testing.expectEqualStrings("2048-TH\x00", bytes[0..8]);
+    try std.testing.expectError(error.WrongWeightFileSize, parse(bytes));
+}
+
+test "TailHead32 evaluation follows the same terminal selector" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    base.b3 = 0.125;
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    tail.terminal_b3 = 0.5;
+    const narrow = try std.testing.allocator.create(TailHead32);
+    defer std.testing.allocator.destroy(narrow);
+    narrow.initFrom(tail);
+
+    var opening: Board = @splat(@splat(0));
+    opening[0][0] = 2048;
+    var terminal = opening;
+    terminal[0][1] = 8192;
+    var cache: Cache = .{};
+    try std.testing.expectApproxEqAbs(valueAt(.{ .tail_head = tail }, opening, &cache), valueAt(.{ .tail_head32 = narrow }, opening, &cache), 1e-5);
+    try std.testing.expectApproxEqAbs(valueAt(.{ .tail_head = tail }, terminal, &cache), valueAt(.{ .tail_head32 = narrow }, terminal, &cache), 1e-5);
+}
+
+test "bestMove accepts TailHead values" {
+    const base = try std.testing.allocator.create(Net);
+    defer std.testing.allocator.destroy(base);
+    base.* = std.mem.zeroes(Net);
+    const tail = try heapTailHead(std.testing.allocator, base);
+    defer std.testing.allocator.destroy(tail);
+    var state = GameState.initEmpty();
+    state.board[0][0] = 8192;
+    try std.testing.expect(bestMoveValue(.{ .tail_head = tail }, state, .greedy) != null);
+}
+
 test "stageOfEmpties maps empty-cell counts to the 7 stages" {
     const cases = [_]struct { empties: usize, stage: usize }{
         .{ .empties = 0, .stage = 0 },
@@ -9011,6 +9491,21 @@ test "rerank with margin 0 and weight 0 keeps the plain 2-ply argmax (#189)" {
     try std.testing.expectEqual(plain_stats.leaves, wide_stats.leaves);
 }
 
+test "rerank activation waits for max tile 8192 (#391)" {
+    var board_low = std.mem.zeroes(Board);
+    board_low[0][0] = 4096;
+    var board_high = board_low;
+    board_high[0][1] = 8192;
+    const rerank: Rerank = .{
+        .margin = 0.05,
+        .weight = 0.2,
+        .score = &rerankPrefersRight,
+        .min_max_tile = 8192,
+    };
+    try std.testing.expect(!rerank.active(board_low));
+    try std.testing.expect(rerank.active(board_high));
+}
+
 test "rerank flips a near tie when the foreign score prefers the second move (#189)" {
     // zero net: every afterstate is worth 0, so the 2-ply value of a move is its reward plus the
     // rewards of the tree below it. `post_spawn_board` is full and its `left` and `right` afterstates
@@ -9048,6 +9543,9 @@ test "rerank flips a near tie when the foreign score prefers the second move (#1
     });
     try std.testing.expectEqual(@as(?Direction, .left), flipped_left);
     try std.testing.expectEqual(@as(?Direction, .right), flipped_right);
+    try std.testing.expectEqual(@as(u64, 1), left_stats.rerank_checks);
+    try std.testing.expectEqual(@as(u64, 1), right_stats.rerank_checks);
+    try std.testing.expectEqual(@as(u64, 1), left_stats.rerank_changes + right_stats.rerank_changes);
     // a margin strictly below the gap never reranks: the plain pick survives both scorers
     const tight_margin = @abs(left_value - right_value) - 1;
     var tight_left_cache: ValueCache = .{};
