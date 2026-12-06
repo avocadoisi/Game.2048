@@ -218,7 +218,7 @@ forward の局所計測は `zig build bench-forward -Doptimize=ReleaseFast -Dnn-
 | `ai/solver/bench.zig` / `stats.zig` / `ranking.zig` / `parallel.zig` | ゲーム実行・集計・並列化 |
 | `ai/solver/nn.zig` / `ntuple.zig` | TD(0) の価値関数（MLP / パターン表） |
 | `ai/solver/evalab.zig` / `tune.zig` / `probe.zig` / `ga_rl.zig` | 評価関数の比較・調整・分析 |
-| `docs/` / `scripts/` | 実験記録、ベンチ追記、WASM スモークテスト |
+| `docs/` / `scripts/` | 実験記録、WASM スモークテスト |
 
 ## 開発方針
 
