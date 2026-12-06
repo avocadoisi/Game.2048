@@ -113,8 +113,8 @@ arm_run() { # arm variant
   done
   # `SOUP_START=1` averages the run's start file into the seed average (#464): the shipped net is a
   # different basin from any single fine-tune, and mixing it in costs one more file in the average.
-  if [[ -n "$arm_seeds" ]]; then python3 /tmp/nn_avg.py "$out" "${seed_files[@]}"; fi
-  if [[ "${arm_soup_start:-0}" == 1 ]]; then python3 /tmp/nn_avg.py "$out" "$arm_start" "$out"; fi
+  if [[ -n "$arm_seeds" ]]; then python3 scripts/nn_avg.py "$out" "${seed_files[@]}"; fi
+  if [[ "${arm_soup_start:-0}" == 1 ]]; then python3 scripts/nn_avg.py "$out" "$arm_start" "$out"; fi
   # Every stint counts: a two-pass pipeline trains `arm_games` twice per seed, so taking the last line
   # would report half the cost (that is how `PIPELINE=restart` looked 2x cheaper than it was, #492).
   local stints
