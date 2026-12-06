@@ -17,7 +17,7 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 | --- | --- | --- | --- |
 | #454 | 検証 | `scripts/rung-chain.sh ai/solver/nn_weights.bin /tmp/game2048-risk-v2.dmp`（80 局 paired、連鎖予測 vs フル実測、reach8192 ±2pp） | #412 の merge 後が望ましい（rung 8192 の開始盤面に 16384+ が混じると到達が自動成功になる） |
 | #448 | 計測 | `nn.zig` の slow 60 本を `zig build test -Dtest-filter <name>` で 1 本ずつ計時し、`docs/measurement.md` に表を足す | なし（`nn_slow_test.zig` への分割は実装フェーズ） |
-| #443 | 検証 | `zig build wasm -Doptimize=ReleaseFast` + `scripts/wasm-smoke.mjs`（`.reach` の形式検査） | `policy_info` と smoke は実装済みに見える。差分を確認して、残りが docs だけなら run 不要で close 候補 |
+| #443 | 検証 | `zig build wasm -Doptimize=ReleaseFast` + `scripts/wasm-smoke.mjs`（`.reach` の形式検査、nn3e の 5 秒応答） | merge 済み（`a3f992c`）。ladder と smoke 検査は既存、description の出所と docs の記述を直した |
 
 ## 2. コード merge 後に回す検証
 
@@ -78,4 +78,4 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 
 - 実行中（wave 1）: #447 `src/core.zig` / #452 `nn_main.zig` / #446 `nn.zig` / #432 `bench.zig`・`parallel.zig`・`nn.zig` / #451 `scripts/nn_avg.py`・`.auto`
 - 次波（同じファイルを触るので wave 1 の merge 後に 1 本ずつ）: #411・#412（`nn_main.zig` の trace + `scripts/stage-stats.py`）、#450・#444（`nn_main.zig`）、#445・#449・#448（`nn.zig` / `nn_main.zig` / `build.zig` / `gate.sh`）、#416（`nn.zig` の pool ヘッダ）
-- 判定待ち: #453（`scripts/record-bench.sh` を消すか残すか）、#443（実装済みの確認）
+- 判定待ち: #453（`scripts/record-bench.sh` を消すか残すか。外部参照 0、`docs/solver-history.md` に `## Bench run` 節 0）
