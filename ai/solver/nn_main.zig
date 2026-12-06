@@ -287,6 +287,25 @@ const Variant = enum {
 /// that read the eval-row slot; the others carry one variant-specific ceiling.
 const MaxArgs = enum { clip, value, rows, ft2_tch, dump, pairw_pairleaf, pairrow };
 
+/// The teacher pass over a dump: `tch` replaces `<dump_path>.tch`, `tchadd` appends to it.
+const TeacherKind = enum { none, write, append };
+
+/// Which two sides a paired run plays on one spawn tape. `tape` replays one net at `deep` then
+/// `deep3`, `weights` loads a second file from the dump slot, `ens` averages the two nets, `leaf`
+/// drops the leaf reward on B, and `rows` compares two eval rows of the table.
+const PairKind = enum { tape, weights, ens, leaf, rows };
+
+/// PopArt target normalization; `resume` reloads the `<weights_path>.popart` sidecar as well.
+const PopArtKind = enum { none, fresh, @"resume" };
+
+/// What a run does with `dump_path` once the slot is required: load it before training, or write
+/// it after.
+const DumpIo = enum { none, read, write };
+
+/// What a run does with the teacher file: load it for the regression, with or without the
+/// self-play TD half.
+const DistillKind = enum { none, with_td, only };
+
 /// Everything a variant's `nn.Options` builder reads. The buffers the options point at (`adam`,
 /// `popart`, `priority`, `dump`, `teachers`, the `tnet` snapshot) belong to `main`, so they are borrowed
 /// here; `args` is the raw command line, read only through the `parse*` helpers.
@@ -318,7 +337,7 @@ const BuildFn = *const fn (*const BuildCtx) anyerror!nn.Options;
 /// Facts that depend on the variant name. `build` is the entry's options builder (`null` only for the
 /// `.unknown` placeholder, which exists to print the usage), `load_weights` loads `weights_path`
 /// before training, `dump` requires the index-11 dump path, `rows` reads index 13 as eval rows, and
-/// `max_args` selects the cap.
+/// `max_args` selects the cap. The rest are what `main` does with the run once its options are built.
 const VariantSpec = struct {
     variant: Variant,
     build: ?BuildFn = null,
@@ -330,6 +349,28 @@ const VariantSpec = struct {
     /// reads it to refuse a non-zero value. Every other variant drops it, so a value other than the
     /// default there is refused instead of silently ignored.
     reads_replay_k: bool = false,
+    /// The teacher pass, which prices a dump and returns before training.
+    teacher: TeacherKind = .none,
+    /// The paired comparison, which returns before the eval table.
+    pair: ?PairKind = null,
+    /// The variant never trains, so `train_games` has to be 0.
+    eval_only: bool = false,
+    /// Seven staged nets instead of one.
+    staged: bool = false,
+    /// Optimistic initialization: the random init is multiplied by this.
+    init_scale: u8 = 1,
+    /// PopArt target normalization on the plain serial TD(0) path.
+    popart: PopArtKind = .none,
+    /// What the run does with `dump_path`.
+    dump_io: DumpIo = .none,
+    /// What the run does with the teacher file.
+    distill: DistillKind = .none,
+    /// The Adam step only exists on the merged `par` batch.
+    adam: bool = false,
+    /// The frozen bootstrap snapshot is refreshed between merged batches, so it needs `par`.
+    tnet: bool = false,
+    /// Arg 14 picks which ceiling applies, and `norm` bounds the merged `par` delta.
+    clip: bool = false,
 };
 
 /// One entry per accepted variant. The order is only for readers; lookup uses the tag name.
@@ -337,7 +378,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .base, .build = &buildPlain },
     .{ .variant = .backward, .build = &buildBackward },
     .{ .variant = .replay, .build = &buildReplay, .reads_replay_k = true },
-    .{ .variant = .tnet, .build = &buildTnet, .rows = false, .max_args = .value, .reads_replay_k = true },
+    .{ .variant = .tnet, .build = &buildTnet, .rows = false, .max_args = .value, .reads_replay_k = true, .tnet = true },
     .{ .variant = .priority, .build = &buildPriority },
     .{ .variant = .midgame, .build = &buildMidgame },
     .{ .variant = .midmix, .build = &buildMidmix },
@@ -360,41 +401,41 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .d3, .build = &buildD3 },
     // `riskdump2` records the same balanced deep pool as `riskdump`, but from 2-ply self-play, the
     // distribution the 2-ply evaluation actually visits (#419).
-    .{ .variant = .riskdump2, .build = &buildRiskDump2, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .dumpp2, .build = &buildDumpP2, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .tch, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch },
-    .{ .variant = .tchadd, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch },
-    .{ .variant = .dist, .build = &buildDist, .load_weights = true, .dump = true, .rows = false, .max_args = .value },
-    .{ .variant = .dson, .build = &buildDson, .load_weights = true, .dump = true, .rows = false, .max_args = .value, .reads_replay_k = true },
-    .{ .variant = .oi, .build = &buildPlain },
-    .{ .variant = .oi16, .build = &buildPlain },
+    .{ .variant = .riskdump2, .build = &buildRiskDump2, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
+    .{ .variant = .dumpp2, .build = &buildDumpP2, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
+    .{ .variant = .tch, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch, .teacher = .write, .dump_io = .read },
+    .{ .variant = .tchadd, .build = &buildPlain, .load_weights = true, .dump = true, .max_args = .ft2_tch, .teacher = .append, .dump_io = .read },
+    .{ .variant = .dist, .build = &buildDist, .load_weights = true, .dump = true, .rows = false, .max_args = .value, .distill = .with_td },
+    .{ .variant = .dson, .build = &buildDson, .load_weights = true, .dump = true, .rows = false, .max_args = .value, .reads_replay_k = true, .distill = .only },
+    .{ .variant = .oi, .build = &buildPlain, .init_scale = 4 },
+    .{ .variant = .oi16, .build = &buildPlain, .init_scale = 16 },
     .{ .variant = .@"resume", .build = &buildPlain, .load_weights = true },
     .{ .variant = .resumep2, .build = &buildP2, .load_weights = true },
-    .{ .variant = .mstd, .build = &buildPlain },
-    .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .riskdump, .build = &buildRiskDump, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch },
-    .{ .variant = .restart, .build = &buildRestart, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .mix10, .build = &buildMix10, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .mix25, .build = &buildMix25, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .riskmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump },
-    .{ .variant = .riskmix, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch },
-    .{ .variant = .adam, .build = &buildAdam, .rows = false, .max_args = .value },
+    .{ .variant = .mstd, .build = &buildPlain, .staged = true },
+    .{ .variant = .dump, .build = &buildDump, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
+    .{ .variant = .riskdump, .build = &buildRiskDump, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .write },
+    .{ .variant = .ft2, .build = &buildFt2, .load_weights = true, .dump = true, .max_args = .ft2_tch, .dump_io = .read },
+    .{ .variant = .restart, .build = &buildRestart, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
+    .{ .variant = .mix10, .build = &buildMix10, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
+    .{ .variant = .mix25, .build = &buildMix25, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
+    .{ .variant = .riskmix25, .build = &buildRiskMix25, .load_weights = true, .dump = true, .max_args = .dump, .dump_io = .read },
+    .{ .variant = .riskmix, .build = &buildRiskMix, .load_weights = true, .dump = true, .max_args = .ft2_tch, .dump_io = .read },
+    .{ .variant = .adam, .build = &buildAdam, .rows = false, .max_args = .value, .adam = true },
     .{ .variant = .tailw, .build = &buildTailw, .rows = false, .max_args = .value },
     .{ .variant = .clamp, .build = &buildClamp, .rows = false, .max_args = .value },
     .{ .variant = .shape, .build = &buildShape, .rows = false, .max_args = .value },
-    .{ .variant = .clip, .build = &buildClip, .rows = false, .max_args = .clip },
-    .{ .variant = .pairw, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
-    .{ .variant = .pairleaf, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
-    .{ .variant = .pairesn, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf },
-    .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow },
-    .{ .variant = .leaf, .build = &buildLeaf },
-    .{ .variant = .pair, .build = &buildPlain, .rows = false },
+    .{ .variant = .clip, .build = &buildClip, .rows = false, .max_args = .clip, .clip = true },
+    .{ .variant = .pairw, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .weights },
+    .{ .variant = .pairleaf, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .leaf, .eval_only = true },
+    .{ .variant = .pairesn, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .ens },
+    .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow, .pair = .rows, .eval_only = true },
+    .{ .variant = .leaf, .build = &buildLeaf, .eval_only = true },
+    .{ .variant = .pair, .build = &buildPlain, .rows = false, .pair = .tape },
     .{ .variant = .par, .build = &buildPlain },
     .{ .variant = .lam, .build = &buildSweepReplay, .max_args = .value, .reads_replay_k = true },
     .{ .variant = .rlam, .build = &buildSweepReplay, .load_weights = true, .max_args = .value, .reads_replay_k = true },
-    .{ .variant = .popart, .build = &buildPopart },
-    .{ .variant = .popartresume, .build = &buildPopartResume, .load_weights = true },
+    .{ .variant = .popart, .build = &buildPopart, .popart = .fresh },
+    .{ .variant = .popartresume, .build = &buildPopartResume, .load_weights = true, .popart = .@"resume" },
     .{ .variant = .expspawn, .build = &buildExpectedSpawn },
     .{ .variant = .expspawn1, .build = &buildExpectedSpawn1 },
     .{ .variant = .expspawn2, .build = &buildExpectedSpawn2 },
@@ -689,7 +730,7 @@ fn unreadSlot(spec: VariantSpec, train_games: u32, replay_k: usize, train_seed: 
     if (!spec.reads_replay_k and replay_k != default_replay_k) {
         return .{ .name = "replay_k", .index = 7, .given = replay_k, .default = default_replay_k };
     }
-    const reads_seed = train_games > 0 or spec.variant == .tch or spec.variant == .tchadd;
+    const reads_seed = train_games > 0 or spec.teacher != .none;
     if (!reads_seed and train_seed != default_train_seed) {
         return .{ .name = "train_seed", .index = 9, .given = train_seed, .default = default_train_seed };
     }
@@ -1284,6 +1325,348 @@ fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64, start_max: c
     return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d} sb={d}", .{ i, result.max_tile, result.score, result.moves, hash, start_max }) catch unreachable;
 }
 
+/// Every env knob's parsed value. The knobs are read in stages, at the points of the run that use
+/// them, so an invalid value stops the run where the run would have read it: a stage the run never
+/// reaches (an eval knob on a train-only run) is never read.
+const Env = struct {
+    /// `GAME2048_LR_END`: where the linear decay lands.
+    lr_end: f64 = 0.1,
+    /// `GAME2048_RESTART_RAMP`: the deep-start share at the last game.
+    restart_ramp: u8 = 0,
+    /// `GAME2048_EXPSPAWN`: the expected-spawn target on the start-mix recipe.
+    expected_spawn: bool = false,
+    /// `GAME2048_TAIL_ALPHA`: the late-game step weight added to whatever variant runs.
+    tail_alpha: f64 = 0,
+    /// `GAME2048_ALLOW_SHIPPED_WRITE`: replace the shipped net on purpose.
+    allow_shipped_write: bool = false,
+    /// `GAME2048_SHALLOW_DUMP`: the mid-depth pool, and the file it came from.
+    shallow: ?*nn.Dump = null,
+    shallow_path: ?[]const u8 = null,
+    /// `GAME2048_CKPT_EVERY`: games between `<weights>.<games>` snapshots.
+    ckpt_every: usize = 5000,
+    /// `GAME2048_ADAM_LR`: the Adam state `opts` points at.
+    adam: ?*nn.Adam = null,
+    /// `GAME2048_TARGET_EVERY`: a frozen bootstrap copy, refreshed between merged batches.
+    search_sync: bool = false,
+    /// `GAME2048_EVAL_RUNG`: the pool boards every eval game starts from.
+    rung_starts: ?[]const core.Board = null,
+};
+
+/// A knob (or the file it names) refused: its message is already printed, so `main` stops the run
+/// quietly on it instead of failing it. Every other error still fails the run.
+const EnvStop = error{EnvStop};
+
+fn envRefuse(comptime msg: []const u8, args: anytype) EnvStop {
+    std.debug.print(msg, args);
+    return error.EnvStop;
+}
+
+/// One knob's typed parse. `what` is the phrase its message names the value by, and `tail` is the
+/// text a knob appends after the message (the usage, or `""` for the knobs that print none).
+fn envInt(comptime T: type, comptime name: []const u8, comptime what: []const u8, text: []const u8, tail: []const u8) EnvStop!T {
+    return std.fmt.parseInt(T, text, 10) catch {
+        return envRefuse("{s} must be {s}, got `{s}`\n{s}", .{ name, what, text, tail });
+    };
+}
+
+fn envFloat(comptime name: []const u8, comptime what: []const u8, text: []const u8, tail: []const u8) EnvStop!f64 {
+    return std.fmt.parseFloat(f64, text) catch {
+        return envRefuse("{s} must be {s}, got `{s}`\n{s}", .{ name, what, text, tail });
+    };
+}
+
+/// A parsed knob that has to fall in a range: `ok` is the range check, `msg` the refusal it prints.
+fn envRange(comptime msg: []const u8, ok: bool, args: anytype) EnvStop!void {
+    if (ok) return;
+    return envRefuse(msg, args);
+}
+
+/// The knobs read before the command line. A knob that only writes a global applies it here; the
+/// values `main` reads later come back in `Env`.
+fn readBootEnv(init: std.process.Init, env: *Env) EnvStop!void {
+    const map = init.environ_map;
+    // `GAME2048_ROOT_THREADS=1` turns the per-move root pool off. Nothing read this before #159, so
+    // every game in a suite ran four threads while `.auto/suite.sh` ran eight games at once: the box
+    // spent its time in the scheduler and two 240-game suites finished no block in six hours.
+    if (map.get("GAME2048_ROOT_THREADS")) |threads| {
+        nn.root_pool_enabled = !std.mem.eql(u8, threads, "1");
+    }
+    // The eval itself maps its games over worker threads, so a suite running several seed blocks at
+    // once has to divide the cores: `GAME2048_THREADS=2` with four blocks is the shape that keeps the
+    // box at eight busy threads instead of thirty-two (#159).
+    if (map.get("GAME2048_THREADS")) |threads| {
+        parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
+    }
+    if (map.get("GAME2048_BATCH_SIZE")) |size| {
+        nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
+    }
+    // Where the linear lr decay lands (#426): 1.0 keeps the start rate, 0.0 anneals to zero. The recipe
+    // has always decayed to 10% (`1 - 0.9 * frac`); the final 10% is where the net wanders, so this is
+    // the one schedule knob that can be read directly.
+    if (map.get("GAME2048_LR_END")) |end| {
+        env.lr_end = try envFloat("GAME2048_LR_END", "a number in [0,1]", end, "");
+        try envRange("GAME2048_LR_END must be in [0,1], got {d}\n", env.lr_end >= 0 and env.lr_end <= 1, .{env.lr_end});
+    }
+    // Net2wider start (#498): instead of loading a file of exactly this build's width, expand a narrow
+    // file into it so a wider net begins where the shipped one left off. Function preserving, so a
+    // 192x48 run with `GAME2048_WIDEN_FROM=ai/solver/nn_weights.bin` starts on the 128x32 value surface.
+    if (map.get("GAME2048_WIDEN_FROM")) |widen_path| {
+        if (widen_path.len == 0) return envRefuse("GAME2048_WIDEN_FROM must be a weights path\n", .{});
+        if (map.get("GAME2048_WIDEN_H1")) |widen_h1_text| {
+            widen_h1 = try envInt(u32, "GAME2048_WIDEN_H1", "a width", widen_h1_text, "");
+        }
+        if (map.get("GAME2048_WIDEN_H2")) |widen_h2_text| {
+            widen_h2 = try envInt(u32, "GAME2048_WIDEN_H2", "a width", widen_h2_text, "");
+        }
+        widen_from = widen_path;
+    }
+    // Where the deep-start share lands at the last game (#466). The start mix is drawn per game from
+    // `restart_percent` and `shallow_percent`, so a ramp keeps their sum fixed and only shifts weight
+    // from the mid class into the deep one: 0 keeps the argv split for the whole run.
+    if (map.get("GAME2048_RESTART_RAMP")) |target| {
+        env.restart_ramp = try envInt(u8, "GAME2048_RESTART_RAMP", "a percentage in 0..100", target, "");
+        try envRange("GAME2048_RESTART_RAMP must be in 0..100, got {d}\n", env.restart_ramp <= 100, .{env.restart_ramp});
+    }
+    // Expected-spawn target on the start-mix recipe (#470). The drawn spawn is the largest source of
+    // variance in a TD target, and the mix trainer uses the same per-move update, so the average over
+    // every spawn outcome is allowed there too.
+    if (map.get("GAME2048_EXPSPAWN")) |on| {
+        env.expected_spawn = !std.mem.eql(u8, on, "0");
+    }
+    // Late-game step weight on the start-mix recipe (#471). `tailw` has always been its own variant,
+    // i.e. plain path only; the weight itself is generic, so it can be read from the env and added to
+    // whatever variant is running. 0 keeps every run bit-identical.
+    if (map.get("GAME2048_TAIL_ALPHA")) |alpha| {
+        env.tail_alpha = try envFloat("GAME2048_TAIL_ALPHA", "a number in [0,16]", alpha, "");
+        try envRange("GAME2048_TAIL_ALPHA must be in [0,16], got {d}\n", env.tail_alpha >= 0 and env.tail_alpha <= 16, .{env.tail_alpha});
+    }
+    // Deep bucket weights (#473): the mix draws 2048 / 4096 / 8192+ checkpoints uniformly, which
+    // decides how deep the average start is. `GAME2048_RISK_WEIGHTS="1,1,2"` leans on 8192+.
+    if (map.get("GAME2048_RISK_WEIGHTS")) |risk_spec| {
+        var it = std.mem.splitScalar(u8, risk_spec, ',');
+        var weights: [nn.risk_bucket_count]usize = @splat(1);
+        for (0..nn.risk_bucket_count) |i| {
+            const field = it.next() orelse
+                return envRefuse("GAME2048_RISK_WEIGHTS needs {d} comma-separated weights\n", .{nn.risk_bucket_count});
+            weights[i] = try envInt(usize, "GAME2048_RISK_WEIGHTS", "non-negative integers", field, "");
+            try envRange("GAME2048_RISK_WEIGHTS entries must be 0..1000, got {d}\n", weights[i] <= 1000, .{weights[i]});
+        }
+        var sum: usize = 0;
+        for (weights[0..nn.risk_bucket_count]) |w| sum += w;
+        if (sum == 0) return envRefuse("GAME2048_RISK_WEIGHTS needs at least one non-zero weight\n", .{});
+        nn.risk_bucket_weights = weights;
+    }
+    // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
+    // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
+    if (map.get("GAME2048_MID_TILE")) |tile| {
+        const t = try envInt(core.Tile, "GAME2048_MID_TILE", "a power of two tile", tile, "");
+        try envRange("GAME2048_MID_TILE must be in {d}..16384, got {d}\n", t >= nn.shallow_max_tile and t <= 16384, .{ nn.shallow_max_tile, t });
+        nn.mid_max_tile = t;
+    }
+    if (map.get("GAME2048_MID_EMPTIES")) |empties| {
+        const e = try envInt(usize, "GAME2048_MID_EMPTIES", "an integer", empties, "");
+        try envRange("GAME2048_MID_EMPTIES must be in 3..{d}, got {d}\n", e >= 3 and e <= nn.mid_max_empties, .{ nn.mid_max_empties, e });
+        nn.mid_min_empties = e;
+    }
+    // The self-play policy of the per-move trainer, including the start-mix one (#484): the served
+    // policy is the 2-ply search, but every mix arm so far trained on 1-ply greedy moves. `GAME2048_SELFPLAY=p2`
+    // sets `Options.selfplay = .deep2`, which only changes which boards a game visits, not the update.
+    if (map.get("GAME2048_SELFPLAY")) |sp| {
+        if (std.mem.eql(u8, sp, "p2")) {
+            nn.selfplay_override = .deep2;
+        } else if (std.mem.eql(u8, sp, "greedy") or std.mem.eql(u8, sp, "greedy1")) {
+            nn.selfplay_override = null;
+        } else {
+            return envRefuse("GAME2048_SELFPLAY must be greedy1 or p2, got `{s}`\n", .{sp});
+        }
+    }
+    // Which half of the mid-depth pool a run draws from (#483): `GAME2048_SHALLOW_HALF="1,0"` is the
+    // 512..1024 half only, `"0,1"` the 1024..2048 half only, `"1,1"` (default) the recorded mix.
+    if (map.get("GAME2048_SHALLOW_HALF")) |half| {
+        var parts = std.mem.splitScalar(u8, half, ',');
+        const first = try envInt(usize, "GAME2048_SHALLOW_HALF", "`shallow,mid`", parts.next() orelse "", "");
+        const second = try envInt(usize, "GAME2048_SHALLOW_HALF", "`shallow,mid`", parts.next() orelse "", "");
+        try envRange("GAME2048_SHALLOW_HALF weights are 0..8 and not both zero, got `{s}`\n", first <= 8 and second <= 8 and !(first == 0 and second == 0), .{half});
+        nn.shallow_half_weights = .{ first, second };
+    }
+    if (map.get("GAME2048_ALLOW_SHIPPED_WRITE")) |on| {
+        env.allow_shipped_write = !std.mem.eql(u8, on, "0");
+    }
+}
+
+/// The knobs read once the variant's options are built: two write a global, two write `opts`, and the
+/// shallow pool is loaded here because `nn.Dump` is ~1 MB, too much for the stack.
+fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
+    const map = init.environ_map;
+    // `GAME2048_DUMP_MIN_TILE` (#487): the shallowest max tile a recorded deep start may hold. The pool
+    // saturates at the 4096 tier upwards, so lowering this to 2048 widens the deep class downwards into
+    // boards that are crowded but still young; `4096` is the default and keeps every older pool identical.
+    if (map.get("GAME2048_DUMP_MIN_TILE")) |t| {
+        const tile = try envInt(u32, "GAME2048_DUMP_MIN_TILE", "a tile value", t, "");
+        nn.dump_min_tile = @intCast(tile);
+    }
+    // `GAME2048_RISK_MIN_TILE` (#486): refuse deep starts whose max tile is below this value, so a run can
+    // begin only where the tiles are already high. `0` (default) disables the filter and keeps every
+    // older seed bit-identical.
+    if (map.get("GAME2048_RISK_MIN_TILE")) |t| {
+        const tile = try envInt(u32, "GAME2048_RISK_MIN_TILE", "a tile value", t, "");
+        nn.risk_min_tile = @intCast(tile);
+    }
+    // `GAME2048_TARGET=search2` (#485): bootstrap every step from the 2-ply search value instead of the
+    // 1-ply net value, i.e. learn from the search the served policy uses. Only the bootstrap changes.
+    if (map.get("GAME2048_TARGET")) |t| {
+        if (std.mem.eql(u8, t, "search2")) {
+            opts.target = .search2;
+        } else if (std.mem.eql(u8, t, "td1")) {
+            opts.target = .td1;
+        } else {
+            return envRefuse("GAME2048_TARGET must be td1 or search2, got `{s}`\n", .{t});
+        }
+    }
+    // `GAME2048_NSTEP` (#438): on the start-mix families the window lives in the mix trainer, so the
+    // knob also works there; `validateOptions` rejects the shapes that path cannot feed.
+    if (map.get("GAME2048_NSTEP")) |n| {
+        const steps = try envInt(usize, "GAME2048_NSTEP", "an integer", n, "");
+        try envRange("GAME2048_NSTEP must be in 1..{d}, got {d}\n", steps >= 1 and steps <= nn.nstep_cap, .{ nn.nstep_cap, steps });
+        opts.nstep = steps;
+    }
+    // `GAME2048_SHALLOW_DUMP` is the mid-depth pool: a `riskdump` run with `GAME2048_SHALLOW_RECORD=1`
+    // fills it, training reads it back with `GAME2048_SHALLOW_PERCENT`. Both pools live in one file
+    // because the classes are disjoint.
+    const shallow = try init.gpa.create(nn.Dump);
+    shallow.* = .{};
+    env.shallow = shallow;
+    env.shallow_path = map.get("GAME2048_SHALLOW_DUMP");
+    if (env.shallow_path != null and map.get("GAME2048_SHALLOW_RECORD") != null) {
+        opts.shallow_dump_record = true;
+        opts.shallow_dump = shallow;
+    } else if (env.shallow_path) |path| {
+        loadShallowDump(shallow, init.io, init.gpa, path);
+        opts.shallow_dump = shallow;
+        opts.shallow_percent = parseShallowPercent(map.get("GAME2048_SHALLOW_PERCENT"));
+    }
+}
+
+/// The knobs read once the run is known to train: the checkpoint interval and the Adam optimizer.
+fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
+    const map = init.environ_map;
+    // Checkpoint interval in games (#422): the default 5,000 is above every budget this repo trains at,
+    // so a short run can only be inspected after its last game. A smaller interval writes
+    // `<weights>.<games>` snapshots, which is how the score-vs-games curve is measured.
+    if (map.get("GAME2048_CKPT_EVERY")) |every| {
+        const n = try envInt(usize, "GAME2048_CKPT_EVERY", "a positive integer", every, usage);
+        try envRange("GAME2048_CKPT_EVERY must be in 1..100000, got {d}\n{s}", n != 0 and n <= 100_000, .{ n, usage });
+        env.ckpt_every = n;
+    }
+    // The optimizer (#417): `GAME2048_ADAM_LR=<lr>` replaces the merged-SGD step with one Adam step on
+    // the same merged gradient, so every parameter moves about `lr` per batch regardless of the
+    // gradient scale. The moments live for the whole run (a resumed run restarts them, which is fine
+    // offline). `par` merges the per-game gradients and then steps once, which is the batch Adam wants.
+    if (map.get("GAME2048_ADAM_LR")) |adam_lr| {
+        const lr = try envFloat("GAME2048_ADAM_LR", "a number", adam_lr, usage);
+        try envRange("GAME2048_ADAM_LR must be in (0, 1], got {d}\n{s}", lr > 0 and lr <= 1, .{ lr, usage });
+        const state = try init.gpa.create(nn.Adam);
+        state.* = .{};
+        env.adam = state;
+        opts.adam = state;
+        opts.adam_lr = lr;
+    }
+}
+
+/// `GAME2048_TARGET_EVERY=N` (#489): refresh a frozen copy of the net every N merged batches and use it
+/// for the bootstrap, on any variant. The mix trainer needs this for `GAME2048_TARGET=search2`, whose
+/// leaf values chase the live net; `tnet` is the variant that always does this.
+fn readTargetEnv(init: std.process.Init, env: *Env, opts: *nn.Options, net: *const nn.Net, sync: *TargetSync) EnvStop!void {
+    const n = init.environ_map.get("GAME2048_TARGET_EVERY") orelse return;
+    const every = try envInt(usize, "GAME2048_TARGET_EVERY", "a positive integer", n, "");
+    try envRange("GAME2048_TARGET_EVERY must be a positive integer, got 0\n", every != 0, .{});
+    env.search_sync = true;
+    sync.* = TargetSync.init(net, every);
+    opts.target_net = &sync.net;
+}
+
+/// The knobs the eval table reads: the rung pool every game starts from and the per-game trace.
+fn readEvalEnv(init: std.process.Init, env: *Env, games: usize) !void {
+    const map = init.environ_map;
+    // Ladder evaluation (#494): with `GAME2048_EVAL_RUNG` set, every eval game starts from a stored
+    // board whose max tile is that rung instead of the two-tile opening. The boards come from a pool
+    // (`GAME2048_EVAL_POOL`, else `GAME2048_DUMP`) in pool order, so every row and every net plays the
+    // same starts: the comparison is paired on the board, not only on the seed. A rung whose reach rate
+    // is saturated (1024 and 2048 for a strong net) carries no information, so a measurement starts at
+    // the deepest saturated rung and pays only for the arc above it.
+    if (map.get("GAME2048_EVAL_RUNG")) |rung_text| {
+        const rung = try envInt(core.Tile, "GAME2048_EVAL_RUNG", "a tile (1024, 2048, 4096, 8192)", rung_text, "");
+        const pool_path = map.get("GAME2048_EVAL_POOL") orelse map.get("GAME2048_DUMP") orelse
+            return envRefuse("GAME2048_EVAL_RUNG needs GAME2048_EVAL_POOL (or GAME2048_DUMP)\n", .{});
+        const rung_buffer = try init.arena.allocator().create(nn.Dump);
+        rung_buffer.* = .{};
+        rung_buffer.load(init.io, init.gpa, pool_path) catch |err| {
+            return envRefuse("error: cannot read rung pool {s}: {s}\n{s}", .{ pool_path, @errorName(err), usage });
+        };
+        const starts = try init.arena.allocator().alloc(core.Board, games);
+        const found = rung_buffer.rungBoards(rung, starts);
+        if (found == 0) return envRefuse("error: rung pool {s} holds no board with max tile {d}\n", .{ pool_path, rung });
+        // Cycle the rung boards so every game has a start even when the pool is smaller than `games`.
+        for (found..games) |i| starts[i] = starts[i % found];
+        env.rung_starts = starts;
+        std.debug.print("eval rung: tile={d} distinct_starts={d} pool={s}\n", .{ rung, found, pool_path });
+    }
+    // Staged evaluation (#495): one line per game so the runner can pair two nets on the same board
+    // and test the difference exactly, not just compare two aggregate reach counts.
+    if (map.get("GAME2048_EVAL_TRACE")) |trace_text| {
+        nn.trace_eval = !std.mem.eql(u8, trace_text, "0");
+    }
+}
+
+/// Which side of a paired game a call plays.
+const PairSide = enum { a, b };
+
+/// One side's game and the time it took.
+const PairSideResult = struct { play: nn.PlayResult, ns: u64 };
+
+/// What a paired side needs besides its tape: the value, search and options that side plays, and the
+/// name a timeout is reported under.
+const PairCtx = struct {
+    kind: PairKind,
+    value: nn.Value,
+    /// the second net of `weights` / `ens`; `value` for every other kind
+    b_value: nn.Value,
+    opts: nn.Options,
+    leaf_mode: nn.Mode,
+    row_a: ?NnEvalRow,
+    row_b: ?NnEvalRow,
+    name_a: []const u8,
+    name_b: []const u8,
+    extended_time: bool,
+    io: std.Io,
+};
+
+/// Play one side of a paired game on `tape`. A records the spawns and B replays them, so both sides
+/// see identical tiles; `rng` is the run's, drawn in the order the sides are played.
+fn pairSide(ctx: PairCtx, which: PairSide, game: usize, tape: *nn.Tape, rng: std.Random) error{EvalGameTimeLimit}!PairSideResult {
+    const start = std.Io.Clock.awake.now(ctx.io);
+    const row = if (which == .a) ctx.row_a else ctx.row_b;
+    const value = if (which == .b and (ctx.kind == .weights or ctx.kind == .ens)) ctx.b_value else ctx.value;
+    const mode: nn.Mode = switch (ctx.kind) {
+        .rows => row.?.mode,
+        .tape => if (which == .a) .deep else .deep3,
+        .weights, .ens => .deep,
+        .leaf => ctx.leaf_mode,
+    };
+    const opts: nn.Options = switch (ctx.kind) {
+        .rows => evaluationOptions(row.?.opts, ctx.extended_time),
+        .leaf => if (which == .a) ctx.opts else evaluationOptions(.{ .omit_leaf_reward = true }, ctx.extended_time),
+        .tape, .weights, .ens => ctx.opts,
+    };
+    const play = nn.playTapedValueOpts(value, rng, mode, tape, opts);
+    const ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(ctx.io)).toNanoseconds());
+    if (play.timed_out) {
+        const name = if (ctx.kind == .rows) (if (which == .a) ctx.name_a else ctx.name_b) else if (which == .a) "A" else "B";
+        return evalTimeLimit(name, game, play, ctx.extended_time);
+    }
+    return .{ .play = play, .ns = ns };
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     // `zig build nn` without `--` used to run the defaults (2000 games, write weights_path = the shipped
@@ -1292,175 +1675,9 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     }
-    // `GAME2048_ROOT_THREADS=1` turns the per-move root pool off. Nothing read this before #159, so
-    // every game in a suite ran four threads while `.auto/suite.sh` ran eight games at once: the box
-    // spent its time in the scheduler and two 240-game suites finished no block in six hours.
-    if (init.environ_map.get("GAME2048_ROOT_THREADS")) |threads| {
-        nn.root_pool_enabled = !std.mem.eql(u8, threads, "1");
-    }
-    // The eval itself maps its games over worker threads, so a suite running several seed blocks at
-    // once has to divide the cores: `GAME2048_THREADS=2` with four blocks is the shape that keeps the
-    // box at eight busy threads instead of thirty-two (#159).
-    if (init.environ_map.get("GAME2048_THREADS")) |threads| {
-        parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
-    }
-    if (init.environ_map.get("GAME2048_BATCH_SIZE")) |size| {
-        nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
-    }
-    // Where the linear lr decay lands (#426): 1.0 keeps the start rate, 0.0 anneals to zero. The recipe
-    // has always decayed to 10% (`1 - 0.9 * frac`); the final 10% is where the net wanders, so this is
-    // the one schedule knob that can be read directly.
-    var lr_end: f64 = 0.1;
-    if (init.environ_map.get("GAME2048_LR_END")) |end| {
-        lr_end = std.fmt.parseFloat(f64, end) catch {
-            std.debug.print("GAME2048_LR_END must be a number in [0,1], got `{s}`\n", .{end});
-            return;
-        };
-        if (!(lr_end >= 0 and lr_end <= 1)) {
-            std.debug.print("GAME2048_LR_END must be in [0,1], got {d}\n", .{lr_end});
-            return;
-        }
-    }
-    // Net2wider start (#498): instead of loading a file of exactly this build's width, expand a narrow
-    // file into it so a wider net begins where the shipped one left off. Function preserving, so a
-    // 192x48 run with `GAME2048_WIDEN_FROM=ai/solver/nn_weights.bin` starts on the 128x32 value surface.
-    if (init.environ_map.get("GAME2048_WIDEN_FROM")) |widen_path| {
-        if (widen_path.len == 0) {
-            std.debug.print("GAME2048_WIDEN_FROM must be a weights path\n", .{});
-            return;
-        }
-        if (init.environ_map.get("GAME2048_WIDEN_H1")) |widen_h1_text| {
-            widen_h1 = std.fmt.parseInt(u32, widen_h1_text, 10) catch {
-                std.debug.print("GAME2048_WIDEN_H1 must be a width, got `{s}`\n", .{widen_h1_text});
-                return;
-            };
-        }
-        if (init.environ_map.get("GAME2048_WIDEN_H2")) |widen_h2_text| {
-            widen_h2 = std.fmt.parseInt(u32, widen_h2_text, 10) catch {
-                std.debug.print("GAME2048_WIDEN_H2 must be a width, got `{s}`\n", .{widen_h2_text});
-                return;
-            };
-        }
-        widen_from = widen_path;
-    }
-    // Where the deep-start share lands at the last game (#466). The start mix is drawn per game from
-    // `restart_percent` and `shallow_percent`, so a ramp keeps their sum fixed and only shifts weight
-    // from the mid class into the deep one: 0 keeps the argv split for the whole run.
-    var restart_ramp: u8 = 0;
-    if (init.environ_map.get("GAME2048_RESTART_RAMP")) |target| {
-        restart_ramp = std.fmt.parseInt(u8, target, 10) catch {
-            std.debug.print("GAME2048_RESTART_RAMP must be a percentage in 0..100, got `{s}`\n", .{target});
-            return;
-        };
-        if (restart_ramp > 100) {
-            std.debug.print("GAME2048_RESTART_RAMP must be in 0..100, got {d}\n", .{restart_ramp});
-            return;
-        }
-    }
-    // Expected-spawn target on the start-mix recipe (#470). The drawn spawn is the largest source of
-    // variance in a TD target, and the mix trainer uses the same per-move update, so the average over
-    // every spawn outcome is allowed there too.
-    var expected_spawn = false;
-    if (init.environ_map.get("GAME2048_EXPSPAWN")) |on| {
-        expected_spawn = !std.mem.eql(u8, on, "0");
-    }
-    // Late-game step weight on the start-mix recipe (#471). `tailw` has always been its own variant,
-    // i.e. plain path only; the weight itself is generic, so it can be read from the env and added to
-    // whatever variant is running. 0 keeps every run bit-identical.
-    var tail_alpha: f64 = 0;
-    if (init.environ_map.get("GAME2048_TAIL_ALPHA")) |alpha| {
-        tail_alpha = std.fmt.parseFloat(f64, alpha) catch {
-            std.debug.print("GAME2048_TAIL_ALPHA must be a number in [0,16], got `{s}`\n", .{alpha});
-            return;
-        };
-        if (!(tail_alpha >= 0 and tail_alpha <= 16)) {
-            std.debug.print("GAME2048_TAIL_ALPHA must be in [0,16], got {d}\n", .{tail_alpha});
-            return;
-        }
-    }
-    // Deep bucket weights (#473): the mix draws 2048 / 4096 / 8192+ checkpoints uniformly, which
-    // decides how deep the average start is. `GAME2048_RISK_WEIGHTS="1,1,2"` leans on 8192+.
-    if (init.environ_map.get("GAME2048_RISK_WEIGHTS")) |spec| {
-        var it = std.mem.splitScalar(u8, spec, ',');
-        var weights: [nn.risk_bucket_count]usize = @splat(1);
-        for (0..nn.risk_bucket_count) |i| {
-            const field = it.next() orelse {
-                std.debug.print("GAME2048_RISK_WEIGHTS needs {d} comma-separated weights\n", .{nn.risk_bucket_count});
-                return;
-            };
-            weights[i] = std.fmt.parseInt(usize, field, 10) catch {
-                std.debug.print("GAME2048_RISK_WEIGHTS must be non-negative integers, got `{s}`\n", .{field});
-                return;
-            };
-            if (weights[i] > 1000) {
-                std.debug.print("GAME2048_RISK_WEIGHTS entries must be 0..1000, got {d}\n", .{weights[i]});
-                return;
-            }
-        }
-        var sum: usize = 0;
-        for (weights[0..nn.risk_bucket_count]) |w| sum += w;
-        if (sum == 0) {
-            std.debug.print("GAME2048_RISK_WEIGHTS needs at least one non-zero weight\n", .{});
-            return;
-        }
-        nn.risk_bucket_weights = weights;
-    }
-    // Mid-depth start band (#436). Defaults are the measured 512..2048 / 7..8 empties class; the
-    // share sweep moved the batch deeper, so the band can be widened without rebuilding the recorder.
-    if (init.environ_map.get("GAME2048_MID_TILE")) |tile| {
-        const t = std.fmt.parseInt(core.Tile, tile, 10) catch {
-            std.debug.print("GAME2048_MID_TILE must be a power of two tile, got `{s}`\n", .{tile});
-            return;
-        };
-        if (t < nn.shallow_max_tile or t > 16384) {
-            std.debug.print("GAME2048_MID_TILE must be in {d}..16384, got {d}\n", .{ nn.shallow_max_tile, t });
-            return;
-        }
-        nn.mid_max_tile = t;
-    }
-    if (init.environ_map.get("GAME2048_MID_EMPTIES")) |empties| {
-        const e = std.fmt.parseInt(usize, empties, 10) catch {
-            std.debug.print("GAME2048_MID_EMPTIES must be an integer, got `{s}`\n", .{empties});
-            return;
-        };
-        if (e < 3 or e > nn.mid_max_empties) {
-            std.debug.print("GAME2048_MID_EMPTIES must be in 3..{d}, got {d}\n", .{ nn.mid_max_empties, e });
-            return;
-        }
-        nn.mid_min_empties = e;
-    }
-    // The self-play policy of the per-move trainer, including the start-mix one (#484): the served
-    // policy is the 2-ply search, but every mix arm so far trained on 1-ply greedy moves. `GAME2048_SELFPLAY=p2`
-    // sets `Options.selfplay = .deep2`, which only changes which boards a game visits, not the update.
-    if (init.environ_map.get("GAME2048_SELFPLAY")) |sp| {
-        if (std.mem.eql(u8, sp, "p2")) {
-            nn.selfplay_override = .deep2;
-        } else if (std.mem.eql(u8, sp, "greedy") or std.mem.eql(u8, sp, "greedy1")) {
-            nn.selfplay_override = null;
-        } else {
-            std.debug.print("GAME2048_SELFPLAY must be greedy1 or p2, got `{s}`\n", .{sp});
-            return;
-        }
-    }
-    // Which half of the mid-depth pool a run draws from (#483): `GAME2048_SHALLOW_HALF="1,0"` is the
-    // 512..1024 half only, `"0,1"` the 1024..2048 half only, `"1,1"` (default) the recorded mix.
-    if (init.environ_map.get("GAME2048_SHALLOW_HALF")) |half| {
-        var parts = std.mem.splitScalar(u8, half, ',');
-        const first = std.fmt.parseInt(usize, parts.next() orelse "", 10) catch {
-            std.debug.print("GAME2048_SHALLOW_HALF must be `shallow,mid`, got `{s}`\n", .{half});
-            return;
-        };
-        const second = std.fmt.parseInt(usize, parts.next() orelse "", 10) catch {
-            std.debug.print("GAME2048_SHALLOW_HALF must be `shallow,mid`, got `{s}`\n", .{half});
-            return;
-        };
-        if (first > 8 or second > 8 or (first == 0 and second == 0)) {
-            std.debug.print("GAME2048_SHALLOW_HALF weights are 0..8 and not both zero, got `{s}`\n", .{half});
-            return;
-        }
-        nn.shallow_half_weights = .{ first, second };
-    }
-    const lr_decay: f64 = 1 - lr_end;
+    var env: Env = .{};
+    readBootEnv(init, &env) catch |err| if (err == error.EnvStop) return else return err;
+    const lr_decay: f64 = 1 - env.lr_end;
     const train_games: u32 = try cli.argOr(u32, args, 1, default_train_games);
     const eval_games: u32 = try cli.argOr(u32, args, 2, default_eval_games);
     const eval_seed: u64 = try cli.argOr(u64, args, 3, default_eval_seed);
@@ -1481,47 +1698,17 @@ pub fn main(init: std.process.Init) !void {
     const extended_time = if (parsed_variant) |parsed| parsed.extended_time else false;
     const variant = @tagName(spec.variant);
     const use_par = spec.variant == .par or par_tail;
-    const is_mstd = spec.variant == .mstd;
-    const is_death = spec.variant == .death;
-    const is_oi = spec.variant == .oi;
-    const is_oi16 = spec.variant == .oi16;
-    // `dump` and `dumpp2` record the same buffer and are refused under `par` alike; their
-    // options differ in the self-play policy and live in `buildDump`/`buildDumpP2`.
-    const is_dump = spec.variant == .dump or spec.variant == .dumpp2 or spec.variant == .riskdump or spec.variant == .riskdump2;
-    const is_ft2 = spec.variant == .ft2;
-    const is_restart = spec.variant == .restart or spec.variant == .mix10 or spec.variant == .mix25 or spec.variant == .riskmix25 or spec.variant == .riskmix;
-    // PopArt: adaptive target normalization on the plain serial TD(0) path. `popartresume`
-    // reloads the raw weights plus the `<weights_path>.popart` statistics sidecar.
-    const is_popart = spec.variant == .popart or spec.variant == .popartresume;
-    const is_popart_resume = spec.variant == .popartresume;
-    // Paired comparison: two policies play the same spawn tape.
-    const is_pair = spec.variant == .pair;
-    // Paired comparison of two weight files: A = weights_path, B = the file at index 12, both with
-    // the same policy, so a candidate net is judged against the shipped one on identical spawns.
-    const is_pairw = spec.variant == .pairw;
-    const is_pairleaf = spec.variant == .pairleaf;
-    const is_pairesn = spec.variant == .pairesn;
-    const is_pairrow = spec.variant == .pairrow;
-    const is_leaf = spec.variant == .leaf;
-    const leaf_mode: nn.Mode = if (is_pairleaf) parsePairLeafMode(if (args.len > 11) args[11] else null) orelse {
+    const leaf_mode: nn.Mode = if (spec.pair == .leaf) parsePairLeafMode(if (args.len > 11) args[11] else null) orelse {
         std.debug.print("pairleaf mode must be deep or deep3\\n{s}", .{usage});
         return;
     } else .deep;
-    const is_tch = spec.variant == .tch or spec.variant == .tchadd;
-    const is_tchadd = spec.variant == .tchadd;
-    const is_dist = spec.variant == .dist;
-    const is_dson = spec.variant == .dson;
-    // `par` only: Adam steps on the merged batch gradient, refused below without it.
-    const is_adam = spec.variant == .adam;
     // replay with a frozen bootstrap net: a `par` variable, see `TargetSync`.
-    const is_tnet = spec.variant == .tnet;
-    const target_every: usize = if (is_tnet) try parseTargetEvery(args) else 0;
+    const target_every: usize = if (spec.tnet) try parseTargetEvery(args) else 0;
     // the step ceiling: `norm` bounds the merged `par` delta, `step` every element of a step.
-    const is_clip = spec.variant == .clip;
-    const clip_mode: ClipMode = if (is_clip) try parseClipMode(args) else .norm;
+    const clip_mode: ClipMode = if (spec.clip) try parseClipMode(args) else .norm;
     // the teacher mix: `distill_every` (arg 12) and the rate divisor (arg 13). Handed to the
     // `dist`/`dson` builder instead of parsed there, to keep the old parse order (see `BuildCtx`).
-    const dist_mix: DistillMix = if (is_dist or is_dson) try parseDistillMix(args) else .{};
+    const dist_mix: DistillMix = if (spec.distill != .none) try parseDistillMix(args) else .{};
     // `use_resume` only decides whether `weights_path` is loaded; the variant's options come from its own
     // builder, never from this flag.
     const use_resume = spec.load_weights;
@@ -1529,7 +1716,7 @@ pub fn main(init: std.process.Init) !void {
     const uses_dump = spec.dump;
     const replay_k: usize = try cli.argOr(usize, args, 7, default_replay_k);
     const weights_path: []const u8 = try cli.argOr([]const u8, args, 8, default_weights_path);
-    const popart_path: ?[]const u8 = if (is_popart) try std.fmt.allocPrint(init.arena.allocator(), "{s}.popart", .{weights_path}) else null;
+    const popart_path: ?[]const u8 = if (spec.popart != .none) try std.fmt.allocPrint(init.arena.allocator(), "{s}.popart", .{weights_path}) else null;
     const train_seed: u64 = try cli.argOr(u64, args, 9, default_train_seed);
     // Deep-position buffer. Index 10 must say "par" or "-" (see `parseParFlag`); index 11 is the
     // dump path.
@@ -1577,116 +1764,23 @@ pub fn main(init: std.process.Init) !void {
     // the merge multiplier applies to every variant that reached a batched path; the builders never
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
+    readOptsEnv(init, &env, &opts) catch |err| if (err == error.EnvStop) return else return err;
+    defer if (env.shallow) |shallow| init.gpa.destroy(shallow);
     // `GAME2048_SELFPLAY=p2` (#484): the served policy is the 2-ply search, but every start-mix arm so
     // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
     // override only changes which nodes a game visits, not the update; the recording variants have to
     // stay greedy (their pools are defined on the greedy distribution), so they ignore it.
-    // `GAME2048_DUMP_MIN_TILE` (#487): the shallowest max tile a recorded deep start may hold. The pool
-    // saturates at the 4096 tier upwards, so lowering this to 2048 widens the deep class downwards into
-    // boards that are crowded but still young; `4096` is the default and keeps every older pool identical.
-    if (init.environ_map.get("GAME2048_DUMP_MIN_TILE")) |t| {
-        const tile = std.fmt.parseInt(u32, t, 10) catch {
-            std.debug.print("GAME2048_DUMP_MIN_TILE must be a tile value, got `{s}`\n", .{t});
-            return;
-        };
-        nn.dump_min_tile = @intCast(tile);
-    }
-    // `GAME2048_RISK_MIN_TILE` (#486): refuse deep starts whose max tile is below this value, so a run can
-    // begin only where the tiles are already high. `0` (default) disables the filter and keeps every
-    // older seed bit-identical.
-    if (init.environ_map.get("GAME2048_RISK_MIN_TILE")) |t| {
-        const tile = std.fmt.parseInt(u32, t, 10) catch {
-            std.debug.print("GAME2048_RISK_MIN_TILE must be a tile value, got `{s}`\n", .{t});
-            return;
-        };
-        nn.risk_min_tile = @intCast(tile);
-    }
-    // `GAME2048_TARGET=search2` (#485): bootstrap every step from the 2-ply search value instead of the
-    // 1-ply net value, i.e. learn from the search the served policy uses. Only the bootstrap changes.
-    if (init.environ_map.get("GAME2048_TARGET")) |t| {
-        if (std.mem.eql(u8, t, "search2")) {
-            opts.target = .search2;
-        } else if (std.mem.eql(u8, t, "td1")) {
-            opts.target = .td1;
-        } else {
-            std.debug.print("GAME2048_TARGET must be td1 or search2, got `{s}`\n", .{t});
-            return;
-        }
-    }
     if (nn.selfplay_override) |sp| {
-        if (!is_dump and !is_tch) opts.selfplay = sp;
-    }
-    // `GAME2048_NSTEP` (#438): on the start-mix families the window lives in the mix trainer, so the
-    // knob also works there; `validateOptions` rejects the shapes that path cannot feed.
-    if (init.environ_map.get("GAME2048_NSTEP")) |n| {
-        const steps = std.fmt.parseInt(usize, n, 10) catch {
-            std.debug.print("GAME2048_NSTEP must be an integer, got `{s}`\n", .{n});
-            return;
-        };
-        if (steps < 1 or steps > nn.nstep_cap) {
-            std.debug.print("GAME2048_NSTEP must be in 1..{d}, got {d}\n", .{ nn.nstep_cap, steps });
-            return;
-        }
-        opts.nstep = steps;
-    }
-    // `GAME2048_SHALLOW_DUMP` is the mid-depth pool (`nn.Dump` is ~1 MB, too much for the stack): a
-    // `riskdump` run with `GAME2048_SHALLOW_RECORD=1` fills it, training reads it back with
-    // `GAME2048_SHALLOW_PERCENT`. Both pools live in one file because the classes are disjoint.
-    const shallow = try init.gpa.create(nn.Dump);
-    defer init.gpa.destroy(shallow);
-    shallow.* = .{};
-    const shallow_path = init.environ_map.get("GAME2048_SHALLOW_DUMP");
-    const shallow_record = shallow_path != null and init.environ_map.get("GAME2048_SHALLOW_RECORD") != null;
-    if (shallow_record) {
-        opts.shallow_dump_record = true;
-        opts.shallow_dump = shallow;
-    } else if (shallow_path) |path| {
-        loadShallowDump(shallow, init.io, init.gpa, path);
-        opts.shallow_dump = shallow;
-        opts.shallow_percent = parseShallowPercent(init.environ_map.get("GAME2048_SHALLOW_PERCENT"));
+        if (spec.dump_io != .write and spec.teacher == .none) opts.selfplay = sp;
     }
     // PopArt's EMA is cross-move state, so a merged `par` batch would race on it. Checked before
     // `validateOptions`, whose PopArt arm rejects a non-unit `batch_scale` with the generic usage.
-    if (is_popart and use_par) {
+    if (spec.popart != .none and use_par) {
         std.debug.print("PopArt is serial-only\n{s}", .{usage});
         return;
     }
-    // The optimizer (#417): `GAME2048_ADAM_LR=<lr>` replaces the merged-SGD step with one Adam step on
-    // the same merged gradient, so every parameter moves about `lr` per batch regardless of the
-    // gradient scale. The moments live for the whole run (a resumed run restarts them, which is fine
-    // offline). `par` merges the per-game gradients and then steps once, which is the batch Adam wants.
-    // Checkpoint interval in games (#422): the default 5,000 is above every budget this repo trains at,
-    // so a short run can only be inspected after its last game. A smaller interval writes
-    // `<weights>.<games>` snapshots, which is how the score-vs-games curve is measured.
-    var ckpt_every: usize = 5000;
-    if (init.environ_map.get("GAME2048_CKPT_EVERY")) |every| {
-        const n = std.fmt.parseInt(usize, every, 10) catch {
-            std.debug.print("GAME2048_CKPT_EVERY must be a positive integer, got `{s}`\n{s}", .{ every, usage });
-            return;
-        };
-        if (n == 0 or n > 100_000) {
-            std.debug.print("GAME2048_CKPT_EVERY must be in 1..100000, got {d}\n{s}", .{ n, usage });
-            return;
-        }
-        ckpt_every = n;
-    }
-    var adam_state: ?*nn.Adam = null;
-    if (init.environ_map.get("GAME2048_ADAM_LR")) |adam_lr| {
-        const lr = std.fmt.parseFloat(f64, adam_lr) catch {
-            std.debug.print("GAME2048_ADAM_LR must be a number, got `{s}`\n{s}", .{ adam_lr, usage });
-            return;
-        };
-        if (!(lr > 0 and lr <= 1)) {
-            std.debug.print("GAME2048_ADAM_LR must be in (0, 1], got {d}\n{s}", .{ lr, usage });
-            return;
-        }
-        const state = try init.gpa.create(nn.Adam);
-        state.* = .{};
-        adam_state = state;
-        opts.adam = state;
-        opts.adam_lr = lr;
-    }
-    defer if (adam_state) |state| init.gpa.destroy(state);
+    readTrainEnv(init, &env, &opts) catch |err| if (err == error.EnvStop) return else return err;
+    defer if (env.adam) |state| init.gpa.destroy(state);
     opts.game_time_limit_ns = gameTimeLimitNs(.train, extended_time);
     // Refuse a shaped run mixed with a variant that retrains afterstates later or replaces the
     // TD target: those paths do not implement the shaped reward, and silently training on the raw
@@ -1695,7 +1789,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return;
     };
-    if (!popartModeAllowed(is_popart, is_popart_resume, train_games)) {
+    if (!popartModeAllowed(spec.popart != .none, spec.popart == .@"resume", train_games)) {
         std.debug.print("popart requires training; use popartresume to evaluate saved PopArt weights\n{s}", .{usage});
         return;
     }
@@ -1704,8 +1798,7 @@ pub fn main(init: std.process.Init) !void {
     if (train_games > 0) {
         const cwd = try std.process.currentPathAlloc(init.io, init.gpa);
         defer init.gpa.free(cwd);
-        const allow_shipped_write = if (init.environ_map.get("GAME2048_ALLOW_SHIPPED_WRITE")) |on| !std.mem.eql(u8, on, "0") else false;
-        if (!try shippedWeightsWriteAllowed(init.gpa, cwd, train_games, weights_path, allow_shipped_write)) {
+        if (!try shippedWeightsWriteAllowed(init.gpa, cwd, train_games, weights_path, env.allow_shipped_write)) {
             std.debug.print("refusing to train into the shipped net ({s}): pass a candidate weights_path, or set GAME2048_ALLOW_SHIPPED_WRITE=1\n{s}", .{ weights_path, usage });
             std.process.exit(1);
         }
@@ -1718,52 +1811,51 @@ pub fn main(init: std.process.Init) !void {
     const riskmix_par = spec.variant == .riskmix and use_par;
     const row_spec: ?[]const u8 = if (spec.rows and args.len > 13 and !riskmix_par) args[13] else null;
     const max_args = maxArgs(spec, row_spec, use_par);
-    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or ((is_pairleaf or is_leaf or is_pairrow) and train_games != 0)) {
+    if (args.len > max_args or seed_ranges == 0 or (uses_dump and dump_path == null) or (spec.eval_only and train_games != 0)) {
         std.debug.print("{s}", .{usage});
         return;
     }
     // the priority ring buffer, the dump, the deep mix and the restart buffer are cross-game state:
     // batching would race on them. `mstd` has no batch path either (one staged net is ~1 MB).
     const unsafe_nonrisk_restart = opts.restart or (opts.restart_percent > 0 and !opts.risk_restart);
-    if (use_par and (!parSupported(opts, is_mstd) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
+    if (use_par and (!parSupported(opts, spec.staged) or opts.dump_record or opts.deep_mix or unsafe_nonrisk_restart or opts.distill != null)) {
         std.debug.print("{s}", .{usage});
         return;
     }
     // Adam steps on the merged batch gradient only, so the variant needs `par` at arg 10.
-    if (is_adam and !use_par) {
+    if (spec.adam and !use_par) {
         std.debug.print("{s}", .{usage});
         return;
     }
     // the norm ceiling is on the delta one merged batch builds, which only `par` has.
-    if (is_clip and clip_mode == .norm and !use_par) {
+    if (spec.clip and clip_mode == .norm and !use_par) {
         std.debug.print("{s}", .{usage});
         return;
     }
     // the frozen snapshot is per merged batch, so the serial loop has no equivalent interval.
-    if (is_tnet and !use_par) {
+    if (spec.tnet and !use_par) {
         std.debug.print("{s}", .{usage});
         return;
     }
-    // `dist` has no replay / death / restart / dump half to combine with: refuse instead of ignoring.
-    // `dist` keeps the plain TD half (so replay applies to it); `dson` has no TD half, so a replay
-    // buffer would be dropped on the floor.
-    if ((is_dson and replay_k > 0) or ((is_dist or is_dson) and (is_death or is_restart or is_dump))) {
+    // `dson` has no TD half, so a replay buffer would be dropped on the floor; `dist` keeps the plain
+    // TD half, so replay applies to it.
+    if (spec.distill == .only and replay_k > 0) {
         std.debug.print("{s}", .{usage});
         return;
     }
-    if (is_ft2 or is_restart or is_tch) loadDump(&dump, init.io, init.gpa, dump_path.?);
-    if (is_dist or is_dson) loadTeachers(teachers, init.io, init.gpa, dump_path.?);
+    if (spec.dump_io == .read) loadDump(&dump, init.io, init.gpa, dump_path.?);
+    if (spec.distill != .none) loadTeachers(teachers, init.io, init.gpa, dump_path.?);
 
     var net: nn.Net = undefined;
     // `nn.Staged` is 7 nets (~2 MB at the 128/32 default), too much for the stack.
     const staged = try init.gpa.create(nn.Staged);
     defer init.gpa.destroy(staged);
-    const loaded = if (is_mstd)
+    const loaded = if (spec.staged)
         try startStaged(staged, init.io, init.gpa, train_games, train_seed, weights_path)
     else
         try startNet(&net, init.io, init.gpa, train_games, use_resume, train_seed, weights_path);
     if (loaded) std.debug.print("loaded {s}\n", .{weights_path});
-    if (is_popart_resume) {
+    if (spec.popart == .@"resume") {
         try popart_state.load(init.io, init.gpa, popart_path.?);
         std.debug.print("loaded PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
             popart_state.mu,
@@ -1777,33 +1869,15 @@ pub fn main(init: std.process.Init) !void {
         });
     }
     // The initial snapshot is the starting net; the first batch trains against it.
-    // `GAME2048_TARGET_EVERY=N` (#489): refresh a frozen copy of the net every N merged batches and use it
-    // for the bootstrap, on any variant. The mix trainer needs this for `GAME2048_TARGET=search2`, whose
-    // leaf values chase the live net; `tnet` is the variant that always does this.
-    var search_sync = false;
-    if (!is_tnet) {
-        if (init.environ_map.get("GAME2048_TARGET_EVERY")) |n| {
-            const every = std.fmt.parseInt(usize, n, 10) catch {
-                std.debug.print("GAME2048_TARGET_EVERY must be a positive integer, got `{s}`\n", .{n});
-                return;
-            };
-            if (every == 0) {
-                std.debug.print("GAME2048_TARGET_EVERY must be a positive integer, got 0\n", .{});
-                return;
-            }
-            search_sync = true;
-            target_sync = TargetSync.init(&net, every);
-            opts.target_net = &target_sync.net;
-        }
-    }
-    if (is_tnet) target_sync = TargetSync.init(&net, target_every);
+    if (!spec.tnet) readTargetEnv(init, &env, &opts, &net, &target_sync) catch |err| if (err == error.EnvStop) return else return err;
+    if (spec.tnet) target_sync = TargetSync.init(&net, target_every);
     // Optimistic initialization only rescales the random init, so it stays out of `nn.Options`.
-    if (is_oi) nn.scaleInit(&net, 4) else if (is_oi16) nn.scaleInit(&net, 16);
-    if (is_tch) {
+    if (spec.init_scale != 1) nn.scaleInit(&net, @floatFromInt(spec.init_scale));
+    if (spec.teacher != .none) {
         // teacher pass: price every stored deep afterstate once, write `<dump_path>.tch`, train nothing.
         // `tchadd` appends to that file instead of replacing it, so N dumps give one N x 65,536 teacher.
         const path = try std.fmt.allocPrint(init.arena.allocator(), "{s}.tch", .{dump_path.?});
-        if (is_tchadd) loadTeachers(teachers, init.io, init.gpa, path);
+        if (spec.teacher == .append) loadTeachers(teachers, init.io, init.gpa, path);
         var rng = std.Random.DefaultPrng.init(train_seed);
         const start = std.Io.Clock.awake.now(init.io);
         const extra = try init.gpa.create(nn.Teachers);
@@ -1825,11 +1899,11 @@ pub fn main(init: std.process.Init) !void {
     }
     // `restart_ramp` moves the deep share from the argv value to the ramp target over the run, keeping
     // `restart_percent + shallow_percent` fixed so the opening share does not move (#466).
-    if (expected_spawn) opts.expected_spawn = true;
-    if (tail_alpha > 0) opts.tail_alpha = tail_alpha;
+    if (env.expected_spawn) opts.expected_spawn = true;
+    if (env.tail_alpha > 0) opts.tail_alpha = env.tail_alpha;
     const rampBase: u8 = opts.restart_percent;
     const rampTotal: u8 = @as(u8, @intCast(@as(u16, opts.restart_percent) + opts.shallow_percent));
-    if (restart_ramp > 0 and restart_ramp > rampTotal) {
+    if (env.restart_ramp > 0 and env.restart_ramp > rampTotal) {
         std.debug.print("GAME2048_RESTART_RAMP must not exceed the start mix total {d}\n", .{rampTotal});
         return;
     }
@@ -1839,7 +1913,7 @@ pub fn main(init: std.process.Init) !void {
         var last_score: u64 = 0;
         var total_moves: u64 = 0;
         var diag: nn.Diag = .{};
-        if (is_mstd) {
+        if (spec.staged) {
             for (0..train_games) |g| {
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 const game = nn.trainGameStagedOpts(staged, rng.random(), learning_rate * (1 - lr_decay * frac), opts);
@@ -1860,8 +1934,8 @@ pub fn main(init: std.process.Init) !void {
                 const games = @min(batch_size, train_games - g);
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 var ramp_opts = opts;
-                if (restart_ramp > 0) {
-                    const delta: f64 = @as(f64, @floatFromInt(restart_ramp)) - @as(f64, @floatFromInt(rampBase));
+                if (env.restart_ramp > 0) {
+                    const delta: f64 = @as(f64, @floatFromInt(env.restart_ramp)) - @as(f64, @floatFromInt(rampBase));
                     const deep_f: f64 = @as(f64, @floatFromInt(rampBase)) + delta * frac;
                     const deep: u8 = @intFromFloat(@round(@max(0.0, @min(deep_f, @as(f64, @floatFromInt(rampTotal))))));
                     ramp_opts.restart_percent = @min(deep, rampTotal);
@@ -1882,10 +1956,10 @@ pub fn main(init: std.process.Init) !void {
                 if (!nn.weightsFinite(&net)) return diverged(g + games, train_games, weights_path);
                 // Refresh only after the merged batch is complete: every game in it saw the
                 // same target, and no thread observed a half-written copy.
-                if (is_tnet or search_sync) target_sync.afterBatch(&net);
-                if ((g + games) % ckpt_every == 0) {
+                if (spec.tnet or env.search_sync) target_sync.afterBatch(&net);
+                if ((g + games) % env.ckpt_every == 0) {
                     std.debug.print("train {d}/{d} last game score {d}\n", .{ g + games, train_games, last_score });
-                    if (ckpt_every == 5000) {
+                    if (env.ckpt_every == 5000) {
                         try nn.save(&net, init.io, weights_path); // checkpoint
                     } else {
                         const snap = try std.fmt.allocPrint(init.gpa, "{s}.{d}", .{ weights_path, g + games });
@@ -1899,8 +1973,8 @@ pub fn main(init: std.process.Init) !void {
                 // linear decay to 10% of the start rate: big steps early, fine tuning late
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 var ramp_opts = opts;
-                if (restart_ramp > 0) {
-                    const delta: f64 = @as(f64, @floatFromInt(restart_ramp)) - @as(f64, @floatFromInt(rampBase));
+                if (env.restart_ramp > 0) {
+                    const delta: f64 = @as(f64, @floatFromInt(env.restart_ramp)) - @as(f64, @floatFromInt(rampBase));
                     const deep_f: f64 = @as(f64, @floatFromInt(rampBase)) + delta * frac;
                     const deep: u8 = @intFromFloat(@round(@max(0.0, @min(deep_f, @as(f64, @floatFromInt(rampTotal))))));
                     ramp_opts.restart_percent = @min(deep, rampTotal);
@@ -1915,14 +1989,14 @@ pub fn main(init: std.process.Init) !void {
                 if ((g + 1) % 5000 == 0) {
                     std.debug.print("train {d}/{d} last game score {d}\n", .{ g + 1, train_games, last_score });
                     try nn.save(&net, init.io, weights_path); // checkpoint
-                    if (is_popart) try popart_state.save(init.io, popart_path.?);
+                    if (spec.popart != .none) try popart_state.save(init.io, popart_path.?);
                 }
             }
         }
         const elapsed = start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         const variant_label = label: {
             // `clip` has two ceilings, so the log names the one that ran.
-            const base_label = if (is_clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (is_tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix) try std.fmt.allocPrint(init.arena.allocator(), "riskmix:{d}", .{opts.restart_percent}) else variant;
+            const base_label = if (spec.clip) try std.fmt.allocPrint(init.arena.allocator(), "{s}:{s}", .{ variant, @tagName(clip_mode) }) else if (spec.tnet) try std.fmt.allocPrint(init.arena.allocator(), "tnet:{d}", .{target_every}) else if (spec.variant == .riskmix) try std.fmt.allocPrint(init.arena.allocator(), "riskmix:{d}", .{opts.restart_percent}) else variant;
             break :label if (par_tail) try std.fmt.allocPrint(init.arena.allocator(), "{s}+par", .{base_label}) else base_label;
         };
         std.debug.print("trained {d} games, {d} moves in {d:.1} s (lr={d}, seed={d}, variant={s})\n", .{
@@ -1933,7 +2007,7 @@ pub fn main(init: std.process.Init) !void {
             train_seed,
             variant_label,
         });
-        if (is_popart) std.debug.print("PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
+        if (spec.popart != .none) std.debug.print("PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
             popart_state.mu,
             popart_state.variance(),
             popart_state.sigma(),
@@ -1943,22 +2017,23 @@ pub fn main(init: std.process.Init) !void {
             popart_state.valueSigma(),
             popart_state.value_updates,
         });
-        if (want_diag and !is_mstd) printDiag(&diag);
-        if (is_dist or is_dson) std.debug.print("distill: {d} teacher samples, {d} regression steps\n", .{ teachers.len, teachers.draws });
-        if (is_dump) {
+        if (want_diag and !spec.staged) printDiag(&diag);
+        if (spec.distill != .none) std.debug.print("distill: {d} teacher samples, {d} regression steps\n", .{ teachers.len, teachers.draws });
+        if (spec.dump_io == .write) {
             const path = dump_path.?;
             try dump.save(init.io, init.gpa, path);
             std.debug.print("dump: {d} deep afterstates ({d} dropped) -> {s}\n", .{ dump.len, dump.dropped, path });
-            if (opts.shallow_dump_record) if (shallow_path) |shallow_file| {
+            if (opts.shallow_dump_record) if (env.shallow_path) |shallow_file| {
+                const shallow = env.shallow.?;
                 try shallow.saveShallow(init.io, init.gpa, shallow_file);
                 std.debug.print("shallow dump: {d} checkpoints ({d} dropped) -> {s}\n", .{ shallow.shallow_count, shallow.shallow_dropped, shallow_file });
             };
         }
-        if (is_mstd) {
+        if (spec.staged) {
             try staged.saveFile(init.io, init.gpa, weights_path);
         } else {
             try nn.save(&net, init.io, weights_path);
-            if (is_popart) try popart_state.save(init.io, popart_path.?);
+            if (spec.popart != .none) try popart_state.save(init.io, popart_path.?);
         }
     }
 
@@ -1987,44 +2062,8 @@ pub fn main(init: std.process.Init) !void {
     }
     const results = results_buf[0..result_count];
     const games = eval_games * seed_ranges;
-    // Ladder evaluation (#494): with `GAME2048_EVAL_RUNG` set, every eval game starts from a stored
-    // board whose max tile is that rung instead of the two-tile opening. The boards come from a pool
-    // (`GAME2048_EVAL_POOL`, else `GAME2048_DUMP`) in pool order, so every row and every net plays the
-    // same starts: the comparison is paired on the board, not only on the seed. A rung whose reach rate
-    // is saturated (1024 and 2048 for a strong net) carries no information, so a measurement starts at
-    // the deepest saturated rung and pays only for the arc above it.
-    var rung_starts: ?[]const core.Board = null;
-    if (init.environ_map.get("GAME2048_EVAL_RUNG")) |rung_text| {
-        const rung = std.fmt.parseInt(core.Tile, rung_text, 10) catch {
-            std.debug.print("GAME2048_EVAL_RUNG must be a tile (1024, 2048, 4096, 8192), got `{s}`\n", .{rung_text});
-            return;
-        };
-        const pool_path = init.environ_map.get("GAME2048_EVAL_POOL") orelse init.environ_map.get("GAME2048_DUMP") orelse {
-            std.debug.print("GAME2048_EVAL_RUNG needs GAME2048_EVAL_POOL (or GAME2048_DUMP)\n", .{});
-            return;
-        };
-        const rung_buffer = try init.arena.allocator().create(nn.Dump);
-        rung_buffer.* = .{};
-        rung_buffer.load(init.io, init.gpa, pool_path) catch |err| {
-            std.debug.print("error: cannot read rung pool {s}: {s}\n{s}", .{ pool_path, @errorName(err), usage });
-            return;
-        };
-        const starts = try init.arena.allocator().alloc(core.Board, games);
-        const found = rung_buffer.rungBoards(rung, starts);
-        if (found == 0) {
-            std.debug.print("error: rung pool {s} holds no board with max tile {d}\n", .{ pool_path, rung });
-            return;
-        }
-        // Cycle the rung boards so every game has a start even when the pool is smaller than `games`.
-        for (found..games) |i| starts[i] = starts[i % found];
-        rung_starts = starts;
-        std.debug.print("eval rung: tile={d} distinct_starts={d} pool={s}\n", .{ rung, found, pool_path });
-    }
-    // Staged evaluation (#495): one line per game so the runner can pair two nets on the same board
-    // and test the difference exactly, not just compare two aggregate reach counts.
-    if (init.environ_map.get("GAME2048_EVAL_TRACE")) |trace_text| {
-        nn.trace_eval = !std.mem.eql(u8, trace_text, "0");
-    }
+    readEvalEnv(init, &env, games) catch |err| if (err == error.EnvStop) return else return err;
+    const rung_starts: ?[]const core.Board = env.rung_starts;
     // One search per core already: splitting each move over four threads as well only oversubscribes
     // the box (#92), so the root pool is for the single-game path. An explicit
     // `GAME2048_ROOT_THREADS=1` still wins, so a measurement can turn the pool off for one game.
@@ -2033,7 +2072,7 @@ pub fn main(init: std.process.Init) !void {
     // the build asks for f32 weights, in which case the eval runs exactly what `solver.nnValue`
     // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
     var net32: nn.Net32 = undefined;
-    const eval_value: nn.Value = if (is_mstd)
+    const eval_value: nn.Value = if (spec.staged)
         .{ .staged = staged }
     else if (comptime nn.f32_weights) blk: {
         net32 = nn.toF32(&net);
@@ -2048,7 +2087,7 @@ pub fn main(init: std.process.Init) !void {
     var net32_b: nn.Net32 = undefined;
     var pair_ens: nn.Pair = undefined;
     var pair_ens32: nn.Pair32 = undefined;
-    const pair_b_value: nn.Value = if (is_pairw or is_pairesn) blk: {
+    const pair_b_value: nn.Value = if (spec.pair == .weights or spec.pair == .ens) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (args.len <= 11) {
             std.debug.print("pairw needs the second weights path after the `-` par slot\n{s}", .{usage});
@@ -2057,13 +2096,13 @@ pub fn main(init: std.process.Init) !void {
         try nn.load(&net_b, init.io, init.gpa, args[11]);
         if (comptime nn.f32_weights) {
             net32_b = nn.toF32(&net_b);
-            if (is_pairesn) {
+            if (spec.pair == .ens) {
                 pair_ens32 = .{ .a = if (eval_value == .f32) eval_value.f32 else &net32_b, .b = &net32_b };
                 break :blk .{ .pair32 = &pair_ens32 };
             }
             break :blk .{ .f32 = &net32_b };
         }
-        if (is_pairesn) {
+        if (spec.pair == .ens) {
             pair_ens = .{ .a = if (eval_value == .single) eval_value.single else &net, .b = &net_b };
             break :blk .{ .pair = &pair_ens };
         }
@@ -2073,7 +2112,7 @@ pub fn main(init: std.process.Init) !void {
     var pair_spec_b: ?NnEvalRow = null;
     var pair_name_a: []const u8 = "";
     var pair_name_b: []const u8 = "";
-    if (is_pairrow) {
+    if (spec.pair == .rows) {
         if (args.len <= 12) {
             std.debug.print("pairrow needs two eval row indices after the `-` par slot (e.g. `- 15 17`)\n{s}", .{usage});
             return;
@@ -2107,7 +2146,7 @@ pub fn main(init: std.process.Init) !void {
             },
         };
     }
-    if (is_pair or is_pairw or is_pairleaf or is_pairrow or is_pairesn) {
+    if (spec.pair) |pair_kind| {
         const pair_games = eval_games * seed_ranges;
         const spawns = try init.gpa.alloc(nn.Spawn, 20_000);
         defer init.gpa.free(spawns);
@@ -2125,53 +2164,47 @@ pub fn main(init: std.process.Init) !void {
         var b_leaves: u64 = 0;
         var a_reach_8192: usize = 0;
         var b_reach_8192: usize = 0;
+        const sides = PairCtx{
+            .kind = pair_kind,
+            .value = eval_value,
+            .b_value = pair_b_value,
+            .opts = opts,
+            .leaf_mode = leaf_mode,
+            .row_a = pair_spec_a,
+            .row_b = pair_spec_b,
+            .name_a = pair_name_a,
+            .name_b = pair_name_b,
+            .extended_time = extended_time,
+            .io = init.io,
+        };
         for (0..pair_games) |i| {
             var tape = nn.Tape.initRecord(spawns);
-            const pair_mode = if (is_pairleaf) leaf_mode else .deep;
-            const a_start = std.Io.Clock.awake.now(init.io);
-            const pair_opts_a = if (is_pairrow) evaluationOptions(pair_spec_a.?.opts, extended_time) else opts;
-            const pair_opts_b = if (is_pairrow) evaluationOptions(pair_spec_b.?.opts, extended_time) else if (is_pairleaf) evaluationOptions(.{ .omit_leaf_reward = true }, extended_time) else opts;
-            const a = if (is_pairrow)
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_a.?.mode, &tape, pair_opts_a)
-            else
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_mode, &tape, pair_opts_a);
-            const a_ns_i: u64 = @intCast(a_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds());
-            if (a.timed_out) return evalTimeLimit(if (is_pairrow) pair_name_a else "A", i, a, extended_time);
+            const a = try pairSide(sides, .a, i, &tape, pair_rng.random());
             var replay = nn.Tape.initReplay(spawns[0..tape.len]);
-            const b_start = std.Io.Clock.awake.now(init.io);
-            const b = if (is_pairrow)
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), pair_spec_b.?.mode, &replay, pair_opts_b)
-            else if (is_pairw or is_pairesn)
-                nn.playTapedValueOpts(pair_b_value, pair_rng.random(), .deep, &replay, pair_opts_b)
-            else if (is_pairleaf)
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), leaf_mode, &replay, pair_opts_b)
-            else
-                nn.playTapedValueOpts(eval_value, pair_rng.random(), .deep3, &replay, pair_opts_b);
-            const b_ns_i: u64 = @intCast(b_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds());
-            if (b.timed_out) return evalTimeLimit(if (is_pairrow) pair_name_b else "B", i, b, extended_time);
-            diffs[i] = @as(f64, @floatFromInt(b.score)) - @as(f64, @floatFromInt(a.score));
-            a_ns += a_ns_i;
-            b_ns += b_ns_i;
-            a_moves += a.moves;
-            b_moves += b.moves;
-            a_score += a.score;
-            b_score += b.score;
-            a_leaves += a.leaves;
-            b_leaves += b.leaves;
-            if (a.max_tile >= 8192) a_reach_8192 += 1;
-            if (b.max_tile >= 8192) b_reach_8192 += 1;
-            if (is_pairrow) {
-                const a_ms = @as(f64, @floatFromInt(a_ns_i)) / 1e6 / @as(f64, @floatFromInt(a.moves));
-                const b_ms = @as(f64, @floatFromInt(b_ns_i)) / 1e6 / @as(f64, @floatFromInt(b.moves));
-                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0} A={d:.2} ms/move B={d:.2} ms/move\n", .{ i, a.score, a.moves, b.score, b.moves, diffs[i], a_ms, b_ms });
+            const b = try pairSide(sides, .b, i, &replay, pair_rng.random());
+            diffs[i] = @as(f64, @floatFromInt(b.play.score)) - @as(f64, @floatFromInt(a.play.score));
+            a_ns += a.ns;
+            b_ns += b.ns;
+            a_moves += a.play.moves;
+            b_moves += b.play.moves;
+            a_score += a.play.score;
+            b_score += b.play.score;
+            a_leaves += a.play.leaves;
+            b_leaves += b.play.leaves;
+            if (a.play.max_tile >= 8192) a_reach_8192 += 1;
+            if (b.play.max_tile >= 8192) b_reach_8192 += 1;
+            if (pair_kind == .rows) {
+                const a_ms = @as(f64, @floatFromInt(a.ns)) / 1e6 / @as(f64, @floatFromInt(a.play.moves));
+                const b_ms = @as(f64, @floatFromInt(b.ns)) / 1e6 / @as(f64, @floatFromInt(b.play.moves));
+                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0} A={d:.2} ms/move B={d:.2} ms/move\n", .{ i, a.play.score, a.play.moves, b.play.score, b.play.moves, diffs[i], a_ms, b_ms });
             } else {
-                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0}\n", .{ i, a.score, a.moves, b.score, b.moves, diffs[i] });
+                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0}\n", .{ i, a.play.score, a.play.moves, b.play.score, b.play.moves, diffs[i] });
             }
         }
         const st = nn.pairStats(diffs);
         const elapsed = start_pair.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         std.debug.print("pair A vs B: games={d} mean diff={d:.1} ± {d:.1} (stderr) better={d} worse={d} elapsed={d:.1} s\n", .{ st.games, st.mean, st.stderr, st.better, st.worse, @as(f64, @floatFromInt(elapsed)) / 1e9 });
-        if (is_pairrow) {
+        if (pair_kind == .rows) {
             const n: f64 = @floatFromInt(pair_games);
             const a_ms = @as(f64, @floatFromInt(a_ns)) / 1e6 / @as(f64, @floatFromInt(a_moves));
             const b_ms = @as(f64, @floatFromInt(b_ns)) / 1e6 / @as(f64, @floatFromInt(b_moves));
@@ -2900,6 +2933,62 @@ test "only the replay families read the replay_k slot (#450)" {
         if (spec.reads_replay_k) reader_count += 1;
     }
     try std.testing.expectEqual(readers.len, reader_count);
+}
+
+test "variant table carries the run facts every variant name used to be compared for (#444)" {
+    const has = struct {
+        fn f(list: []const []const u8, name: []const u8) bool {
+            for (list) |candidate| {
+                if (std.mem.eql(u8, candidate, name)) return true;
+            }
+            return false;
+        }
+    }.f;
+    const teachers = [_][]const u8{ "tch", "tchadd" };
+    const appends = [_][]const u8{"tchadd"};
+    const paired = [_][]const u8{ "pair", "pairw", "pairleaf", "pairesn", "pairrow" };
+    const eval_only = [_][]const u8{ "leaf", "pairleaf", "pairrow" };
+    const staged = [_][]const u8{"mstd"};
+    const optimistic = [_][]const u8{ "oi", "oi16" };
+    const popart = [_][]const u8{ "popart", "popartresume" };
+    const popart_resume = [_][]const u8{"popartresume"};
+    const reads_dump = [_][]const u8{ "ft2", "restart", "mix10", "mix25", "riskmix25", "riskmix", "tch", "tchadd" };
+    const writes_dump = [_][]const u8{ "dump", "dumpp2", "riskdump", "riskdump2" };
+    const distills = [_][]const u8{ "dist", "dson" };
+    const distill_only = [_][]const u8{"dson"};
+    const batch_only = [_][]const u8{ "adam", "tnet" };
+    const clips = [_][]const u8{"clip"};
+    for (variant_specs) |spec| {
+        const name = @tagName(spec.variant);
+        try std.testing.expectEqual(has(&teachers, name), spec.teacher != .none);
+        try std.testing.expectEqual(has(&appends, name), spec.teacher == .append);
+        try std.testing.expectEqual(has(&paired, name), spec.pair != null);
+        try std.testing.expectEqual(has(&eval_only, name), spec.eval_only);
+        try std.testing.expectEqual(has(&staged, name), spec.staged);
+        try std.testing.expectEqual(has(&optimistic, name), spec.init_scale != 1);
+        try std.testing.expectEqual(has(&popart, name), spec.popart != .none);
+        try std.testing.expectEqual(has(&popart_resume, name), spec.popart == .@"resume");
+        try std.testing.expectEqual(has(&reads_dump, name), spec.dump_io == .read);
+        try std.testing.expectEqual(has(&writes_dump, name), spec.dump_io == .write);
+        try std.testing.expectEqual(has(&distills, name), spec.distill != .none);
+        try std.testing.expectEqual(has(&distill_only, name), spec.distill == .only);
+        try std.testing.expectEqual(has(&batch_only, name), spec.adam or spec.tnet);
+        try std.testing.expectEqual(has(&clips, name), spec.clip);
+    }
+    try std.testing.expectEqual(@as(u8, 4), findVariant("oi").?.init_scale);
+    try std.testing.expectEqual(@as(u8, 16), findVariant("oi16").?.init_scale);
+}
+
+test "each paired variant names the two sides it plays (#444)" {
+    const Expect = struct { name: []const u8, kind: PairKind };
+    const expected = [_]Expect{
+        .{ .name = "pair", .kind = .tape },
+        .{ .name = "pairw", .kind = .weights },
+        .{ .name = "pairesn", .kind = .ens },
+        .{ .name = "pairleaf", .kind = .leaf },
+        .{ .name = "pairrow", .kind = .rows },
+    };
+    for (expected) |e| try std.testing.expectEqual(e.kind, findVariant(e.name).?.pair.?);
 }
 
 test "a slot the run does not read is reported with a value other than its default (#450)" {
