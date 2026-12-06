@@ -303,8 +303,7 @@ The next real step for credit assignment is an n-step window *inside* `trainGame
 n=4 in `trainGamePerMove`: 138,073.2, reach8192 266/320, avg moves 5,762 (control 6,194), 8.6 s vs 11.8 s.
 The reward here is a merge delta, i.e. dense, so a longer return does not fix credit assignment — it only
 makes each update bootstrap from a state 4 moves ahead, and the policy it learns dies sooner even though it
-trains 27% faster. TD(0) is the right estimator for this reward; `GAME2048_NSTEP` stays as an inert,
-tested knob (default 0, n=1 contract bit-identical).
+trains 27% faster. TD(0) is the right estimator for this reward; the `nstep` variant keeps the code for #84; the env knob is gone (#449).
 
 ## #439: the warm start pins the architecture — activation swaps included
 -Dleaky=0.05 on the same warm start: 115,041.6, reach8192 211/320 (-22.7%). The file loads (shapes match) but
@@ -434,7 +433,7 @@ question at this budget: both classes are needed in the same proportion for the 
 ## #467/#468: the start-mix schedule is closed from both directions
 None of the schedule variants beat flat: 70->90 gives 148,218.5 / 285; 70->50 gives 146,846.0 / 290
 (8.13M moves, longer games); ramp == base is bit-identical, so the mechanism is sound and the finding is
-real. Both classes have to be present in the same proportion the whole way. The `GAME2048_RESTART_RAMP`
+real. Both classes have to be present in the same proportion the whole way. The ramp knob
 knob stays as an inert, tested surface (default 0).
 
 ## #470: the sampled spawn is load-bearing
@@ -446,7 +445,7 @@ target-noise removal (n-step #438 failed the same way for the same reason).
 ## #471: tail weighting is closed too
 2x step on near-full boards: 147,623.2 / 283 vs 150,274.1 / 295. With 70% deep starts the budget is
 already spent late, so re-weighting only starves the mid boards the mix deliberately includes. The
-`GAME2048_TAIL_ALPHA` knob stays (default 0, bit-identical when unset).
+the `tailw` variant keeps the weight for #232; the env knob is gone (#449).
 
 ## #472: batch 6 confirmed from below as well
 batch 4 -> 148,913.7 / 288 at 21.3 s (more steps, same data, slower). 6 is the local optimum with
@@ -455,7 +454,7 @@ batch 4 -> 148,913.7 / 288 at 21.3 s (more steps, same data, slower). 6 is the l
 ## #473: the uniform deep-bucket draw is not a lever
 2048 : 4096 : 8192+ = 1 : 1 : 2 -> 147,996.0 / 287 (7.05M moves) vs 150,274.1 / 295. Leaning the
 draw on the 8192+ bucket shortens games but starves the 4096 class, so the three bucket shares are at
-their optimum; `GAME2048_RISK_WEIGHTS` stays as an inert surface (default 1,1,1, bit-identical).
+their optimum; the weighted draw was dead and is gone (#449).
 
 ## #474: the deep bucket balance is a peak, not a slope
 2048 : 4096 : 8192+ = 2 : 1 : 1 -> 147,688.6 / 292 (8.06M moves, longer games). With #473 that closes

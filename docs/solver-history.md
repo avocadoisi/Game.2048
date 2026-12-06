@@ -4240,11 +4240,11 @@ tape を替えただけで、seed は 1 のままだった）。以降の A/B �
 | batch 10 | 146,168.1 | batch 6 が上限 |
 | 新しい deep pool（現行 model で再録、6.0M 捨て） | 150,224.8 / 289 | pool の出所は無関係、deep 盤面は汎用 |
 | 3-seed soup に同梱 net を混ぜる | 145,435.7 | 弱い basin を混ぜると落ちる（旧 recipe の +1k はノイズ） |
-| start mix のスケジュール（70→90、70→50） | 148,218.5 / 146,846.0 | 割合は最後まで一定が良い（`GAME2048_RESTART_RAMP`、既定 0） |
+| start mix のスケジュール（70→90、70→50） | 148,218.5 / 146,846.0 | 割合は最後まで一定が良い（ランプの env ノブは #449 で削除） |
 | expected-spawn target（spawn 全平均） | 142,833.7 / 284、5 倍の時間 | 引いた spawn は**役に立つノイズ**。n-step と同じ理由で除去は逆効果 |
 | 2-pass expert iteration（pool 再録 → 再学習） | 146,438.7 / 290 | pool v2 の価値は 3,250 games で使い切る |
 
-`GAME2048_RESTART_RAMP`（deep share を走行中に動かす、`restart+shallow` は一定）と
+ランプ（deep share を走行中に動かす、`restart+shallow` は一定）と
 `GAME2048_EXPSPAWN`（mix 経路でも expected-spawn を使う）は実装・テスト済みで既定は無効。
 ramp は base と同じ値を渡すと重みが bit 一致するので、mechanism の検証は取れている。
 
