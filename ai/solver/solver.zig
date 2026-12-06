@@ -2096,10 +2096,11 @@ test "nn policy reproduces the same move sequence and score on a fixed seed" {
     if (!nn.slow_tests) return error.SkipZigTest;
     const g = goldenPlay(.nn, 20240601, 0);
     // re-recorded at with the 60k-polished 128/32 net (was 112,940 / 8192 / 4,662 moves)
-    try std.testing.expectEqual(@as(u32, 130092), g.score);
-    try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
-    try std.testing.expectEqual(@as(u32, 5378), g.moves);
-    try std.testing.expectEqual(@as(u64, 1839493775265053749), g.checksum);
+    // re-recorded with the shipped #493 70/30-mix net (nn_weights.bin sha256 fc7655f5...): a determinism pin, not a strength pin
+    try std.testing.expectEqual(@as(u32, 71400), g.score);
+    try std.testing.expectEqual(@as(core.Tile, 4096), g.max_tile);
+    try std.testing.expectEqual(@as(u32, 3258), g.moves);
+    try std.testing.expectEqual(@as(u64, 16071921874899237824), g.checksum);
 }
 
 test "expectimax evaluation can reject an unfinished game (#336)" {
@@ -2114,16 +2115,17 @@ test "nn2 policy reproduces the same move sequence and score on a fixed seed" {
     if (!nn.slow_tests) return error.SkipZigTest;
     const g = goldenPlay(.nn2, 20240601, 0);
     // re-recorded at with the 60k-polished 128/32 net (was 80,248 / 4096 / 3,704 moves)
-    try std.testing.expectEqual(@as(u32, 122868), g.score);
+    // re-recorded with the shipped #493 70/30-mix net (nn_weights.bin sha256 fc7655f5...): a determinism pin, not a strength pin
+    try std.testing.expectEqual(@as(u32, 170428), g.score);
     try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
-    try std.testing.expectEqual(@as(u32, 5034), g.moves);
+    try std.testing.expectEqual(@as(u32, 7138), g.moves);
     // Re-recorded when the f32 leaf became the default: score, tile and move count came out
     // identical and only one near-tie flipped, so this stays a determinism pin, not a strength pin.
     // Re-recorded again after the speed campaign tuned the same leaf (54ea82e folds the ReLU into
     // layer 1's store, c60e146 fuses layer 2 with @mulAdd, c5ddb05 sets .optimized, 6e8cd6a batches
     // layer 2, a5ee42e drops the f64 round trip): the rounded arithmetic moved back onto the f64
     // leaf's outcome, so this value is now the one both -Dnn-f32=true and =false produce.
-    try std.testing.expectEqual(@as(u64, 10383812049443369385), g.checksum);
+    try std.testing.expectEqual(@as(u64, 10600863384708660722), g.checksum);
 }
 
 test "nn policy parses the weights once per thread, not once per move" {
