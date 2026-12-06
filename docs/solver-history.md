@@ -1042,6 +1042,7 @@ par 前提だったため絶対値が控えめに出ている（同一条件ど�
   **1 局の golden で優劣を判断しない**（`nn2` の golden は 73,964 → 77,164 に上がっている）。
 
 再現: `zig build nn -Doptimize=ReleaseFast -- 100000 10 9000 0.003 10 base 30 ai/solver/nn_weights.bin 2`
+（#452 以降は同梱 net への書き込みなので `GAME2048_ALLOW_SHIPPED_WRITE=1` が要る）
 
 ## nn の学習を 100k より延ばせるか (#135, 2026-10-31)
 

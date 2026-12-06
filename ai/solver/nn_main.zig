@@ -147,6 +147,9 @@ const usage =
     \\                A timed-out game is never aggregated or saved; a second timeout closes inconclusive.
     \\Weights are written to `weights_path` only when train_games > 0;
     \\train_games = 0 (eval only) never writes.
+    \\A training run whose weights_path resolves to ai/solver/nn_weights.bin (or any file with that
+    \\name) is refused, so a short command line cannot overwrite the shipped net; set
+    \\GAME2048_ALLOW_SHIPPED_WRITE=1 to replace it on purpose.
     \\
     \\No arguments (e.g. `zig build nn` without `--`) prints this and exits: it must not retrain and
     \\overwrite ai/solver/nn_weights.bin (#207).
@@ -159,17 +162,18 @@ fn popartModeAllowed(is_popart: bool, is_resume: bool, train_games: u32) bool {
     return !is_popart or is_resume or train_games > 0;
 }
 
-fn popartTrainingPathAllowed(
+/// A training run that resolves `weights_path` to the shipped net is refused unless the caller opts
+/// in. The basename is compared as well, so an absolute path into another checkout cannot slip past.
+fn shippedWeightsWriteAllowed(
     allocator: std.mem.Allocator,
     cwd: []const u8,
-    is_popart: bool,
     train_games: u32,
     weights_path: []const u8,
+    allow_shipped_write: bool,
 ) !bool {
-    if (!is_popart or train_games == 0) return true;
+    if (train_games == 0 or allow_shipped_write) return true;
     const output_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, weights_path });
     defer allocator.free(output_path);
-    // Also block shipped basenames outside this worktree (e.g. an absolute path into the main checkout).
     if (std.ascii.eqlIgnoreCase(std.fs.path.basename(output_path), std.fs.path.basename(default_weights_path))) return false;
     const shipped_path = try std.fs.path.resolveAlloc(allocator, &.{ cwd, default_weights_path });
     defer allocator.free(shipped_path);
@@ -1631,12 +1635,15 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("popart requires training; use popartresume to evaluate saved PopArt weights\n{s}", .{usage});
         return;
     }
-    if (is_popart and train_games > 0) {
+    // A short command line leaves `weights_path` at its default, and every shipped policy embeds that
+    // file, so a training run that resolves there is refused unless the caller opts in.
+    if (train_games > 0) {
         const cwd = try std.process.currentPathAlloc(init.io, init.gpa);
         defer init.gpa.free(cwd);
-        if (!try popartTrainingPathAllowed(init.gpa, cwd, is_popart, train_games, weights_path)) {
-            std.debug.print("PopArt training requires a candidate weights_path with a distinct filename\n{s}", .{usage});
-            return;
+        const allow_shipped_write = if (init.environ_map.get("GAME2048_ALLOW_SHIPPED_WRITE")) |on| !std.mem.eql(u8, on, "0") else false;
+        if (!try shippedWeightsWriteAllowed(init.gpa, cwd, train_games, weights_path, allow_shipped_write)) {
+            std.debug.print("refusing to train into the shipped net ({s}): pass a candidate weights_path, or set GAME2048_ALLOW_SHIPPED_WRITE=1\n{s}", .{ weights_path, usage });
+            std.process.exit(1);
         }
     }
     // `dump` is the shared layout plus one slot: index 11 carries the dump path.
@@ -2412,17 +2419,27 @@ test "fresh PopArt mode requires training while resume mode can evaluate (#289)"
     try std.testing.expect(popartModeAllowed(false, false, 0));
 }
 
-test "PopArt training cannot overwrite shipped weights (#289)" {
+test "training cannot overwrite the shipped net without an explicit opt-in (#452)" {
     const cwd = "/repo";
-    try std.testing.expect(!(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, default_weights_path)));
-    try std.testing.expect(!(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, "./ai/solver/nn_weights.bin")));
-    try std.testing.expect(!(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, "ai/solver/../solver/nn_weights.bin")));
-    try std.testing.expect(!(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, "/repo/ai/solver/nn_weights.bin")));
-    try std.testing.expect(!(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, "/other/repo/ai/solver/nn_weights.bin")));
-    try std.testing.expect(!(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, "/tmp/NN_WEIGHTS.BIN")));
-    try std.testing.expect(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 0, default_weights_path));
-    try std.testing.expect(try popartTrainingPathAllowed(std.testing.allocator, cwd, true, 1, "candidate.bin"));
-    try std.testing.expect(try popartTrainingPathAllowed(std.testing.allocator, cwd, false, 1, default_weights_path));
+    const a = std.testing.allocator;
+    // a short command line leaves weights_path at its default, and the same file written through
+    // `./`, a `..` segment or an absolute path of this tree
+    try std.testing.expect(!(try shippedWeightsWriteAllowed(a, cwd, default_train_games, default_weights_path, false)));
+    try std.testing.expect(!(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "./ai/solver/nn_weights.bin", false)));
+    try std.testing.expect(!(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "ai/solver/../solver/nn_weights.bin", false)));
+    try std.testing.expect(!(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "/repo/ai/solver/nn_weights.bin", false)));
+    // a shipped basename outside this tree, e.g. an absolute path into another checkout
+    try std.testing.expect(!(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "/other/repo/ai/solver/nn_weights.bin", false)));
+    try std.testing.expect(!(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "/tmp/NN_WEIGHTS.BIN", false)));
+    // eval only never writes, and a candidate path trains
+    try std.testing.expect(try shippedWeightsWriteAllowed(a, cwd, 0, default_weights_path, false));
+    try std.testing.expect(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "/tmp/cand.bin", false));
+    try std.testing.expect(try shippedWeightsWriteAllowed(a, cwd, default_train_games, "candidate.bin", false));
+    try std.testing.expect(try shippedWeightsWriteAllowed(a, cwd, default_train_games, default_weights_path, true));
+}
+
+test "usage text documents the shipped-write opt-in (#452)" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_ALLOW_SHIPPED_WRITE") != null);
 }
 
 test "usage text lists the nstep variant" {

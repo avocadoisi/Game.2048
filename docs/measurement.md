@@ -186,8 +186,9 @@ on-policy（greedy 自己対戦の軌道）でしか学習できない（#224）
 | `dump` 1 本（65,536 深い局面, `dumpp2` 200 局） | 約 37 分 |
 | `tch` 1 本（65,536 局面の deep3 ラベル） | 約 100 s |
 
-`zig build nn` は **必ず `--` を付ける**。付けないと既定の 2000 ゲーム学習が走り、同梱 net を上書きする
-（`git checkout -- ai/solver/nn_weights.bin` で戻す）。
+`zig build nn` は **必ず `--` を付ける**。引数なしは usage を出して終了し、一部だけ（`nn 200`）でも
+`weights_path` が既定の同梱 net を指すので、`nn_main` が拒否して usage を出して非 0 で終わる（#452）。
+同梱 net を意図して書き換えるときだけ `GAME2048_ALLOW_SHIPPED_WRITE=1` を付ける。
 
 ## 再現性の確認（L1）
 
