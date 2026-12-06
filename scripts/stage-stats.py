@@ -2,9 +2,11 @@
 """Exact paired statistics for the staged evaluation (#495).
 
 Reads two `GAME2048_EVAL_TRACE=1` traces (`trace i=<i> best=<tile> score=<s> moves=<m> h=<start board
-hash>`) and reports how often each net finished at or above `--target` on the same boards. Both arms
-play the same boards, so the comparison is paired: b = candidate reached the target and the control did
-not, c = the other way round, and the pair (b, c) drives an exact McNemar test.
+hash> sb=<start board max tile>`) and reports how often each net reached `--target` on the same
+boards. A game counts as a reach only when it started below the target (`best >= target` and
+`sb < target`): a rung board whose max tile is already the target reaches it without playing a move.
+Both arms play the same boards, so the comparison is paired: b = candidate reached the target and the
+control did not, c = the other way round, and the pair (b, c) drives an exact McNemar test.
 
     python3 scripts/stage-stats.py --target 8192 cand.trace ctrl.trace
 
@@ -40,6 +42,33 @@ def read_trace(path):
             continue
         rows.append({name: int(value) for name, value in (item.split("=", 1) for item in line.split()[1:])})
     return rows
+
+
+def reached(row, target):
+    """Whether one game reached the target from a board that was still below it.
+
+    A trace recorded before `sb=` existed leaves the start board unknown, so the old rule stands for
+    it; `warn_start_boards` says how many games that covers.
+    """
+    return row["best"] >= target and row.get("sb", 0) < target
+
+
+def warn_start_boards(label, path, rows, keys, target):
+    """Warn about the games whose start board makes a reach automatic or unknowable."""
+    above = sum(1 for key in keys if rows[key].get("sb", 0) >= target)
+    if above:
+        print(
+            f"warning: {label}: {above} game(s) in {path} started at or above target {target}; "
+            "they cannot count as a reach",
+            file=sys.stderr,
+        )
+    unknown = sum(1 for key in keys if "sb" not in rows[key])
+    if unknown:
+        print(
+            f"warning: {label}: {unknown} game(s) in {path} have no sb= start board max tile; "
+            f"counted on best >= {target} alone",
+            file=sys.stderr,
+        )
 
 
 def index_by_hash(rows, path):
@@ -78,15 +107,14 @@ def pair_by_hash(cand, ctrl, cand_path, ctrl_path):
         if other != row["i"]:
             message = f"h={board_hash} is game i={row['i']} in {cand_path} but i={other} in {ctrl_path}"
             raise TraceMismatchError(message)
-    keys = sorted(cand_by_hash)
-    return keys, {key: cand_by_hash[key]["best"] for key in keys}, {key: ctrl_by_hash[key]["best"] for key in keys}
+    return sorted(cand_by_hash), cand_by_hash, ctrl_by_hash
 
 
 def pair_by_index(cand, ctrl):
     """Pair on the game index `i`; a repeated `i` keeps the last line and only shared indices count."""
-    cand_best = {row["i"]: row["best"] for row in cand}
-    ctrl_best = {row["i"]: row["best"] for row in ctrl}
-    return sorted(set(cand_best) & set(ctrl_best)), cand_best, ctrl_best
+    cand_rows = {row["i"]: row for row in cand}
+    ctrl_rows = {row["i"]: row for row in ctrl}
+    return sorted(set(cand_rows) & set(ctrl_rows)), cand_rows, ctrl_rows
 
 
 def exact_mcnemar(b, c):
@@ -114,9 +142,9 @@ def main():
     ctrl = read_trace(args.control)
     try:
         if args.by == "index":
-            shared, cand_best, ctrl_best = pair_by_index(cand, ctrl)
+            shared, cand_rows, ctrl_rows = pair_by_index(cand, ctrl)
         else:
-            shared, cand_best, ctrl_best = pair_by_hash(cand, ctrl, args.candidate, args.control)
+            shared, cand_rows, ctrl_rows = pair_by_hash(cand, ctrl, args.candidate, args.control)
     except TraceMismatchError as error:
         print(f"{args.label}: {error}", file=sys.stderr)
         return 2
@@ -124,10 +152,12 @@ def main():
         print(f"{args.label}: no shared game indices between the two traces", file=sys.stderr)
         return 2
 
-    succ_c = sum(1 for key in shared if cand_best[key] >= args.target)
-    succ_k = sum(1 for key in shared if ctrl_best[key] >= args.target)
-    b = sum(1 for key in shared if cand_best[key] >= args.target and ctrl_best[key] < args.target)
-    c = sum(1 for key in shared if cand_best[key] < args.target and ctrl_best[key] >= args.target)
+    warn_start_boards(args.label, args.candidate, cand_rows, shared, args.target)
+    warn_start_boards(args.label, args.control, ctrl_rows, shared, args.target)
+    succ_c = sum(1 for key in shared if reached(cand_rows[key], args.target))
+    succ_k = sum(1 for key in shared if reached(ctrl_rows[key], args.target))
+    b = sum(1 for key in shared if reached(cand_rows[key], args.target) and not reached(ctrl_rows[key], args.target))
+    c = sum(1 for key in shared if not reached(cand_rows[key], args.target) and reached(ctrl_rows[key], args.target))
     n = len(shared)
     diff = (b - c) / n
     # Var(p_cand - p_ctrl) for paired proportions, (b + c)/n^2 - ((b - c)/n)^2 / n.

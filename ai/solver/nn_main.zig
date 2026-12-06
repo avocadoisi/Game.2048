@@ -1277,10 +1277,11 @@ fn boardHash(board: core.Board) u64 {
     return hash;
 }
 
-/// One `GAME2048_EVAL_TRACE=1` line. `h` stays last: the fields before it are parsed by position and
-/// by name in `scripts/stage-eval.sh` and `scripts/stage-stats.py`.
-fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64) []const u8 {
-    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d}", .{ i, result.max_tile, result.score, result.moves, hash }) catch unreachable;
+/// One `GAME2048_EVAL_TRACE=1` line. `h` and `sb` stay last: the fields before them are parsed by
+/// position and by name in `scripts/stage-eval.sh` and `scripts/stage-stats.py`. `sb` is the max tile of
+/// the start board, which `stage-stats.py` needs to tell a reach from a board that already had the tile.
+fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64, start_max: core.Tile) []const u8 {
+    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d} sb={d}", .{ i, result.max_tile, result.score, result.moves, hash, start_max }) catch unreachable;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -2220,7 +2221,7 @@ pub fn main(init: std.process.Init) !void {
             var buf: [128]u8 = undefined;
             for (res_all, 0..) |result, i| {
                 const board = startBoard(r.spec, rung_starts, eval_seed, i);
-                std.debug.print("{s}\n", .{traceLine(&buf, i, result, boardHash(board))});
+                std.debug.print("{s}\n", .{traceLine(&buf, i, result, boardHash(board), core.maxTile(board))});
             }
         }
         stats.rangeTotals(nn.PlayResult, Eval, r, res_all, eval_games);
@@ -3258,10 +3259,10 @@ test "clip puts the cap in the field its mode names (#315)" {
     try std.testing.expectEqual(@as(f64, 0), norm.step_clip);
 }
 
-test "the trace line carries the start board hash as its last field (#411)" {
+test "the trace line ends with the start board hash and its max tile, in that order (#411, #412)" {
     var buf: [128]u8 = undefined;
     const result = nn.PlayResult{ .score = 123_456, .max_tile = 8192, .moves = 4321 };
-    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42", traceLine(&buf, 7, result, 42));
+    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42 sb=16384", traceLine(&buf, 7, result, 42, 16384));
 }
 
 test "the start board hash is fnv1a over the 16 tiles, low byte first (#411)" {
@@ -3284,4 +3285,20 @@ test "the hashed board is the one the game started from (#411)" {
     // an expectimax row ignores the pool, so it starts from the opening its own seed produces
     try std.testing.expectEqual(opening, boardHash(startBoard(.{ .expectimax = 2 }, pool, 1000, 0)));
     try std.testing.expect(boardHash(startBoard(nn_row, null, 1000, 1)) != opening);
+}
+
+test "sb is the max tile of the board the game started from, not of the result (#412)" {
+    var buf: [128]u8 = undefined;
+    const nn_row: EvalRowSpec = .{ .nn = .{ .mode = .deep } };
+    // A rung board is any pool board at or above the rung, so a rung-8192 pool can start a game on
+    // 16384. Both games below end on 16384; only the first started there.
+    const pool: []const core.Board = &.{
+        .{ .{ 16384, 0, 0, 0 }, .{ 0, 8192, 0, 0 }, .{ 0, 0, 4, 0 }, .{ 0, 0, 0, 2 } },
+        .{ .{ 8192, 0, 0, 0 }, .{ 0, 4096, 0, 0 }, .{ 0, 0, 4, 0 }, .{ 0, 0, 0, 2 } },
+    };
+    const result = nn.PlayResult{ .score = 1, .max_tile = 16384, .moves = 1 };
+    const first = startBoard(nn_row, pool, 1000, 0);
+    const second = startBoard(nn_row, pool, 1000, 1);
+    try std.testing.expect(std.mem.endsWith(u8, traceLine(&buf, 0, result, boardHash(first), core.maxTile(first)), " sb=16384"));
+    try std.testing.expect(std.mem.endsWith(u8, traceLine(&buf, 1, result, boardHash(second), core.maxTile(second)), " sb=8192"));
 }
