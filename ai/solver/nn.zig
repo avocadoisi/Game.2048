@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const core = @import("core");
 const game_limit = @import("game_limit");
 const parallel = @import("parallel");
@@ -995,8 +994,9 @@ pub const leaf_depth: Depth = .{};
 /// shortcut: 2^16 slots (1 MiB) keyed by the board hash and the search depth; a collision drops the
 /// entry (a miss, never a wrong value), so the table only changes speed, not the chosen move.
 pub const ValueCache = struct {
-    /// The cache lives on the stack: wasm gets a smaller one (the 8K-entry version overflowed it).
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 16 else 1 << 16;
+    /// 2^16 slots (1 MiB) on every target. The 8K-entry version already overflowed the 1 MiB wasm
+    /// stack, so the wasm path takes the table from `sharedValueCache()` (thread-local) instead of a local.
+    pub const capacity = 1 << 16;
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
@@ -1229,9 +1229,9 @@ pub fn sharedValueCache() *ValueCache {
 /// one search those settings are fixed, and the key's remaining depth keeps a shallower backup from
 /// answering a deeper node (iterations may share nodes that really are at the same remaining depth).
 pub const NodeCache = struct {
-    /// The table lives in thread-local storage like `ValueCache`; wasm gets the smaller one because
-    /// the 8K-entry leaf cache already overflowed that stack.
-    pub const capacity = if (builtin.target.cpu.arch.isWasm()) 1 << 14 else 1 << 14;
+    /// 2^14 slots (768 KiB) on every target, thread-local like `ValueCache` and off the wasm stack for
+    /// the same reason: the 8K-entry leaf table already overflowed that stack.
+    pub const capacity = 1 << 14;
     /// `0xff` marks an unused slot; a real cell stores the tile's exponent plus one (1..32, 0 empty),
     /// so no board the game can produce collides with the sentinel.
     const unused_cell = 0xff;
@@ -5830,8 +5830,7 @@ test "node cache collision is a miss, never another board's value (#263)" {
 test "node cache slot is 48 bytes and the table size follows the capacity (#263)" {
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(NodeCache.Entry));
     try std.testing.expectEqual(@as(usize, NodeCache.capacity) * 48, @sizeOf(NodeCache));
-    const expected = if (builtin.target.cpu.arch.isWasm()) 512 else 16384;
-    try std.testing.expectEqual(@as(usize, expected), NodeCache.capacity);
+    try std.testing.expectEqual(@as(usize, 1 << 14), NodeCache.capacity);
 }
 
 test "node cache keeps the direct-leaf flag (#263/#260)" {
