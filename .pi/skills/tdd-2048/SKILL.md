@@ -56,7 +56,7 @@ A batch averages the 8 per-game deltas into one step, so `batch_scale` (arg 12) 
 the default is sqrt of the batch size (2.8284, #203); `8` is the linear scaling rule (fine up to 20k
 games, oversteps and loses ~26k-68k on a 100k run at lr 0.003); `-` keeps the old mean (= 1/8 the
 updates). Same-seed nets are NOT equal — compare nets on shared spawns with `pairw`, never by hash.
-`par` is refused for `mstd`, the #158 2-ply variants, `dist`/`dson`, `dump`/`ft2`/`restart` and the
+`par` is refused for `mstd`, the #158 2-ply variants, `dist`/`dson`, `dump`/`restart` and the
 priority buffer; `replay_k` does work under `par` (each game owns its buffer). `dist` under `par` was
 tried and is 30,000 points behind the serial run at every `batch_scale`, so it stays refused (#207).
 Always train with `replay_k=30` and `par`. Fine-tuning without the replay buffer is what destroys the

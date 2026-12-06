@@ -3349,15 +3349,8 @@ pub const Options = struct {
     risk_dump_record: bool = false,
     /// Deep-position buffer: written by `dump_record`, read by the variants that train from it.
     dump: ?*Dump = null,
-    /// One extra TD(0) update from a uniformly drawn deep afterstate of `dump` per self-play step, so
-    /// half the update budget stays on the self-play trajectory and half lands on the deep tail.
-    deep_mix: bool = false,
-    /// Search depth of the drawn deep half's teacher label. `.deep3` matches `tch`; a deep search costs
-    /// ~1.5 ms/sample, so `ft2` is slower than `base` per game by about that much.
+    /// Search depth of the teacher label that `tch` writes (`h4` for the endgame variant).
     deep_mode: Mode = .deep3,
-    /// One deep update every `deep_every` self-play steps. `1` is 50% deep and diverges; the stable
-    /// offline mix is 1 in 4..8, which is what the CLI passes.
-    deep_every: u32 = 1,
     /// Every game starts on a uniformly drawn deep afterstate of `dump` instead of an empty board.
     /// Requires `dump`.
     restart: bool = false,
@@ -3485,7 +3478,7 @@ fn expectedSpawnIsPlainTd1(opts: Options) bool {
         opts.teacher == null and opts.lambda <= 0 and !opts.rsym and !opts.rtgt and
         !opts.transpose_updates and opts.popart == null and opts.shape_c == 0 and opts.target_net == null and
         // policy and recording
-        opts.selfplay == .greedy1 and !opts.deep_mix and !opts.dump_record and !opts.risk_dump_record and
+        opts.selfplay == .greedy1 and !opts.dump_record and !opts.risk_dump_record and
         opts.explore == 0 and opts.warm_open == 0 and opts.sample == null and !opts.symmetry and
         !opts.sym_batch and !opts.midgame and !opts.midmix and opts.tail_alpha == 0 and
         opts.clamp == 0 and opts.grad_clip == 0 and opts.step_clip == 0 and opts.adam == null and
@@ -3510,7 +3503,7 @@ pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.shape_c == 0) return;
     if (opts.nstep > 0 or opts.backward or opts.replay_k != 0 or opts.priority != null or
         opts.target_net != null or opts.death or opts.teacher != null or
-        opts.distill != null or opts.distill_only or opts.deep_mix or opts.dump_record or opts.risk_dump_record or
+        opts.distill != null or opts.distill_only or opts.dump_record or opts.risk_dump_record or
         opts.restart or opts.risk_restart or opts.rsym or opts.rtgt or opts.transpose_updates or opts.lambda > 0 or
         opts.shallow_dump_record or opts.shallow_percent > 0 or
         opts.target != .td1 or opts.selfplay != .greedy1)
@@ -3600,21 +3593,6 @@ pub const Priority = struct {
         return std.math.pow(f64, @abs(err) + err_floor, self.alpha);
     }
 };
-
-/// One extra update on a drawn deep afterstate for `ft2`: the target is the same `deep3` teacher
-/// sample that `tch` writes offline.
-///
-/// The code used `pickMove(...).value` — the net's own 1-ply search value — as the target. On the
-/// deep domain that is a max over moves of `r + V(spawn)`, so every step pushes `V` up to the best
-/// branch's bootstrap: with stale deep boards and `replay_k` on top the net diverged to NaN within a few
-/// thousand games at every rate tried (`|w|` 4e275, eval stuck at 11,478). A bounded teacher label
-/// keeps the half stable and makes `ft2` the online twin of `tch` + `dist`, where deep3 decides the
-/// target and the drawn board only decides where the update lands.
-fn deepStep(net: *Net, rng: std.Random, buffer: *Dump, lr: f64, cache: *Cache, mode: Mode) void {
-    const board = buffer.draw(rng);
-    _ = forward(net, board, cache);
-    train(net, cache, deepSampleTarget(net, board, rng, mode), lr);
-}
 
 /// The label of one deep afterstate: one spawn from `rng`, then the value of `mode`'s search on it. `tch`
 /// (offline) and `ft2` (online) both call this, so the two teacher paths cannot drift apart.
@@ -4792,11 +4770,6 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
             }
         }
         pending = pick;
-        // `ft2` mixes one deep update into every self-play step: 50% self-play / 50% deep afterstates.
-        if (opts.deep_mix) if (opts.dump) |buffer| if (buffer.len > 0) {
-            const every = @max(opts.deep_every, 1);
-            if (moves % every == 0) deepStep(net, rng, buffer, lr, &cache, opts.deep_mode);
-        };
         //: the teacher regression only every `distill_every` steps and at its own rate, so the
         // shallow half of the game keeps the parameters it learned.
         if (opts.distill) |buffer| if (buffer.len > 0) {
