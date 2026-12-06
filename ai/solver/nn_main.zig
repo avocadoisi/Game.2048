@@ -1601,7 +1601,9 @@ fn readEvalEnv(init: std.process.Init, env: *Env, games: usize) !void {
             return envRefuse("error: cannot read rung pool {s}: {s}\n{s}", .{ pool_path, @errorName(err), usage });
         };
         const starts = try init.arena.allocator().alloc(core.Board, games);
-        const found = rung_buffer.rungBoards(rung, starts);
+        // `GAME2048_REQUIRE_POOL_HASH` (#416): refuse a pool that does not carry that weight hash, so a
+        // rung measurement cannot silently run on another generation's pool.
+        const found = rung_buffer.rungBoards(rung, starts, nn.poolRequirement(map.get("GAME2048_REQUIRE_POOL_HASH")));
         if (found == 0) return envRefuse("error: rung pool {s} holds no board with max tile {d}\n", .{ pool_path, rung });
         // Cycle the rung boards so every game has a start even when the pool is smaller than `games`.
         for (found..games) |i| starts[i] = starts[i % found];
