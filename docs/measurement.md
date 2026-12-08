@@ -47,6 +47,29 @@ is identical with the knob on or off; `.auto/measure.sh` sets it for the candida
 the control cache keys of earlier screens usable, and `.auto/checks.sh` fails when the realized
 risk/mid-depth shares are more than 2pp from `start_configured_*` (5000 games: ~3σ of the 70/30 binomial).
 
+## Pool caps as samples, not prefixes (#413)
+
+A pool cap that keeps the *first* boards keeps the first few games of a run, and the opening games come
+from the weakest policy of that run: the recorded mid-depth pool offered 245,354 boards, kept 4,096
+(1.7%) and every one of them came from the first games. `GAME2048_POOL_RESERVOIR=1` changes the rule past
+the cap: the `index`-th board replaces a slot with probability `cap / (index + 1)`, and the accept decision
+and the slot both come from `hash(board, salt)` (`GAME2048_POOL_SALT`, default the run's `train_seed`).
+Consequences worth knowing before reading a number:
+
+| fact | why it matters |
+| --- | --- |
+| the same board always maps to the same slot | two identical boards cannot both occupy the pool, and a recording replays to the same pool (test: `the mid pool keeps the first boards at the cap and samples the run with the reservoir (#413)`) |
+| the first `cap` boards keep their order | a run that never fills its cap is bit-identical with the knob on or off, and a pool that was recorded before this change stays exactly as it is |
+| the knob is off by default | every seed that reads `/tmp/game2048-risk-v2.dmp` or the shallow pool keeps the entries it had, so the knob cannot silently re-baseline an experiment |
+| the risk pool keeps per-bucket slot maps | a bucket's boards are scattered through `entries` (three buckets share one array), so the replacement needs `risk_entry[bucket][k]`; `parse` rebuilds it, and the provenance trailer re-buckets the entries, so both stay consistent |
+
+`printPoolStats` prints one block per capped pool after the dump is written (`METRIC pool_<pool>_seen`,
+`_kept`, `_replaced`, `_freeze_share`). `freeze_share` is the stream position of the last board that changed
+the pool over the boards offered: 0.041 on a first-come pool (it froze where the cap filled), 1.000 on a
+reservoir pool. A 600-game `riskdump` recording measured 428,643 / 594,473 / 154,533 offers for the three
+risk buckets with 64,787 / 72,183 / 42,646 replacements — matching `cap * ln(n / cap)` = 65k, so the
+sampling rate is what the formula says, not a hash artifact.
+
 ## Staged gates (#495): `scripts/stage-eval.sh`
 
 `2048:40` -> `4096:160` -> `8192:160` -> optional `full:320`, each an exact McNemar test between two

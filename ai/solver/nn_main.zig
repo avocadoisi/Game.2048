@@ -1395,6 +1395,10 @@ const Env = struct {
     /// the board. 0 = play every game to game over. Only the eval rows read it, so training and the
     /// paired runs still play full games.
     stop_at_tile: core.Tile = 0,
+    /// `GAME2048_POOL_RESERVOIR`: sample the capped start pools instead of keeping the first boards.
+    pool_reservoir: bool = false,
+    /// `GAME2048_POOL_SALT`: the reservoir hash salt (`null` = the run's training seed).
+    pool_salt: ?u64 = null,
 };
 
 /// A knob (or the file it names) refused: its message is already printed, so `main` stops the run
@@ -1451,6 +1455,16 @@ fn readBootEnv(init: std.process.Init, env: *Env) EnvStop!void {
     // pairs 0..i took. It cannot be reproduced out of order, so it stays available on one thread only.
     if (map.get("GAME2048_PAIR_LEGACY")) |on| {
         env.pair_legacy = !std.mem.eql(u8, on, "0");
+    }
+    // A cap that keeps the first boards keeps the first few games of a run, which is the weakest part
+    // of it (#413): the recorded shallow pool kept 1.7% of its mid-depth boards, all from the opening.
+    // Past the cap each board then replaces a slot with probability cap/n, chosen by a hash of the
+    // board and the salt, so the pool is a uniform sample and the same recording reproduces it.
+    if (map.get("GAME2048_POOL_RESERVOIR")) |on| {
+        env.pool_reservoir = !std.mem.eql(u8, on, "0");
+    }
+    if (map.get("GAME2048_POOL_SALT")) |salt| {
+        env.pool_salt = try envInt(u64, "GAME2048_POOL_SALT", "a u64 hash salt", salt, "");
     }
     if (map.get("GAME2048_BATCH_SIZE")) |size| {
         nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
@@ -1798,6 +1812,10 @@ pub fn main(init: std.process.Init) !void {
     const tail_base_path: []const u8 = if (init.environ_map.get("GAME2048_TAIL_BASE")) |path| path else default_weights_path;
     const popart_path: ?[]const u8 = if (spec.popart != .none) try std.fmt.allocPrint(init.arena.allocator(), "{s}.popart", .{weights_path}) else null;
     const train_seed: u64 = try cli.argOr(u64, args, 9, default_train_seed);
+    // A recording seeded this way reproduces its pool exactly, and a pool recorded with the reservoir
+    // off is unaffected (#413).
+    nn.pool_reservoir = env.pool_reservoir;
+    nn.pool_salt = env.pool_salt orelse train_seed;
     // Deep-position buffer. Index 10 must say "par" or "-" (see `parseParFlag`); index 11 is the
     // dump path.
     const dump_path: ?[]const u8 = if (args.len > 11) args[11] else null;
@@ -2107,10 +2125,12 @@ pub fn main(init: std.process.Init) !void {
             stampPool(&dump, &net, train_seed, variant_label, train_games);
             try dump.save(init.io, init.gpa, path);
             std.debug.print("dump: {d} deep afterstates ({d} dropped) -> {s}\n", .{ dump.len, dump.dropped, path });
+            dump.printPoolStats();
             if (opts.shallow_dump_record) if (env.shallow_path) |shallow_file| {
                 const shallow = env.shallow.?;
                 try shallow.saveShallow(init.io, init.gpa, shallow_file);
                 std.debug.print("shallow dump: {d} checkpoints ({d} dropped) -> {s}\n", .{ shallow.shallow_count, shallow.shallow_dropped, shallow_file });
+                shallow.printPoolStats();
             };
         }
         if (spec.staged) {
