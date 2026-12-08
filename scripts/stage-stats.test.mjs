@@ -29,12 +29,37 @@ const CAND_BEST = [8192, 8192, 8192, 8192, 8192, 8192, 8192, 4096];
 const EXPECTED =
   "stage target=8192 n=8 cand=0.8750 ctrl=0.1250 diff=+0.7500 se=0.1531 p=0.0312 better=6 worse=0 verdict=pass";
 
+// The two lines the script prints: the binary verdict (unchanged since #495) and the moves endpoint
+// (#410) that comes after it.
+function verdictLine(stdout) {
+  return stdout.trim().split("\n")[0];
+}
+
+function movesLineOf(stdout) {
+  return stdout.trim().split("\n")[1] ?? "";
+}
+
 // `sb` is the max tile of the board the game started from, below the 8192 target of the fixtures
-// below unless a test asks for a start that already holds it.
-function lines(best, { index = best.map((_, i) => i), boards = BOARDS, sb = best.map(() => 4096) } = {}) {
+// below unless a test asks for a start that already holds it. `r<target>=` is the move the target first
+// stood on the board, 600 moves for every doubling above it: a game that ends on a higher tile reached
+// the target earlier, and a game that started at or above the target never reached it in play.
+function lines(
+  best,
+  {
+    index = best.map((_, i) => i),
+    boards = BOARDS,
+    sb = best.map(() => 4096),
+  } = {},
+) {
+  const moves = best.map((_, k) => 5000 + k);
+  const reach = (tile, k) =>
+    tile >= 2 && best[k] >= tile && sb[k] < tile
+      ? ` r${tile}=${moves[k] - 600 * (Math.log2(best[k]) - Math.log2(tile))}`
+      : ` r${tile}=0`;
   return best.map(
     (tile, k) =>
-      `trace i=${index[k]} best=${tile} score=${tile * 100} moves=${5000 + k} h=${boards[k]} sb=${sb[k]}`,
+      `trace i=${index[k]} best=${tile} score=${tile * 100} moves=${moves[k]} h=${boards[k]} sb=${sb[k]}` +
+      [2048, 4096, 8192, 16384].map((target) => reach(target, k)).join(""),
   );
 }
 
@@ -46,7 +71,11 @@ function trace(dir, name, rows) {
 
 function run(args) {
   const result = spawnSync("python3", [script, ...args], { encoding: "utf8" });
-  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  };
 }
 
 function pair(dir, candRows, ctrlRows, extra = []) {
@@ -59,11 +88,14 @@ test("two traces with the same RANGES pair board by board and give the numbers i
   const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
   const byHash = pair(dir, lines(CAND_BEST), lines(CTRL_BEST));
   assert.equal(byHash.status, 0, byHash.stderr);
-  assert.equal(byHash.stdout.trim(), EXPECTED);
+  assert.equal(verdictLine(byHash.stdout), EXPECTED);
 
-  const byIndex = pair(dir, lines(CAND_BEST), lines(CTRL_BEST), ["--by", "index"]);
+  const byIndex = pair(dir, lines(CAND_BEST), lines(CTRL_BEST), [
+    "--by",
+    "index",
+  ]);
   assert.equal(byIndex.status, 0, byIndex.stderr);
-  assert.equal(byIndex.stdout.trim(), EXPECTED);
+  assert.equal(verdictLine(byIndex.stdout), EXPECTED);
 });
 
 test("pairing does not depend on the order of the lines in a trace", () => {
@@ -71,7 +103,7 @@ test("pairing does not depend on the order of the lines in a trace", () => {
   const reversed = lines(CAND_BEST).reverse();
   const byHash = pair(dir, reversed, lines(CTRL_BEST));
   assert.equal(byHash.status, 0, byHash.stderr);
-  assert.equal(byHash.stdout.trim(), EXPECTED);
+  assert.equal(verdictLine(byHash.stdout), EXPECTED);
 });
 
 test("a trace recorded with a different RANGES layout is refused", () => {
@@ -82,23 +114,38 @@ test("a trace recorded with a different RANGES layout is refused", () => {
   const result = pair(dir, shifted, lines(CTRL_BEST));
   assert.notEqual(result.status, 0, "expected a non-zero exit");
   assert.equal(result.stdout.trim(), "");
-  assert.match(result.stderr, /h=\d+ is game i=4 in .*cand\.trace but i=0 in .*ctrl\.trace/);
+  assert.match(
+    result.stderr,
+    /h=\d+ is game i=4 in .*cand\.trace but i=0 in .*ctrl\.trace/,
+  );
 });
 
 test("a board only one side played is refused", () => {
   const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
-  const extra = [...lines(CAND_BEST), "trace i=8 best=8192 score=819200 moves=5008 h=12345678901234567890"];
+  const extra = [
+    ...lines(CAND_BEST),
+    "trace i=8 best=8192 score=819200 moves=5008 h=12345678901234567890",
+  ];
   const result = pair(dir, extra, lines(CTRL_BEST));
   assert.notEqual(result.status, 0, "expected a non-zero exit");
-  assert.match(result.stderr, /1 start board\(s\) are on one side only.*h=12345678901234567890 is in .*cand\.trace only/);
+  assert.match(
+    result.stderr,
+    /1 start board\(s\) are on one side only.*h=12345678901234567890 is in .*cand\.trace only/,
+  );
 });
 
 test("a board played twice inside one trace is refused", () => {
   const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
-  const repeated = [...lines(CAND_BEST), "trace i=8 best=8192 score=819200 moves=5008 h=14695981039346656037"];
+  const repeated = [
+    ...lines(CAND_BEST),
+    "trace i=8 best=8192 score=819200 moves=5008 h=14695981039346656037",
+  ];
   const result = pair(dir, repeated, lines(CTRL_BEST));
   assert.notEqual(result.status, 0, "expected a non-zero exit");
-  assert.match(result.stderr, /cand\.trace: h=14695981039346656037 appears twice \(i=0 and i=8\)/);
+  assert.match(
+    result.stderr,
+    /cand\.trace: h=14695981039346656037 appears twice \(i=0 and i=8\)/,
+  );
 });
 
 test("the same board at a different game index is refused", () => {
@@ -106,18 +153,25 @@ test("the same board at a different game index is refused", () => {
   const swapped = lines(CAND_BEST, { index: [1, 0, 2, 3, 4, 5, 6, 7] });
   const result = pair(dir, swapped, lines(CTRL_BEST));
   assert.notEqual(result.status, 0, "expected a non-zero exit");
-  assert.match(result.stderr, /h=\d+ is game i=1 in .*cand\.trace but i=0 in .*ctrl\.trace/);
+  assert.match(
+    result.stderr,
+    /h=\d+ is game i=1 in .*cand\.trace but i=0 in .*ctrl\.trace/,
+  );
 });
 
 test("a trace recorded before h= existed still pairs with --by index and is refused by default", () => {
   const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
-  const legacy = (best) => best.map((tile, i) => `trace i=${i} best=${tile} score=${tile * 100} moves=${5000 + i}`);
+  const legacy = (best) =>
+    best.map(
+      (tile, i) =>
+        `trace i=${i} best=${tile} score=${tile * 100} moves=${5000 + i}`,
+    );
   const cand = trace(dir, "cand.trace", legacy(CAND_BEST));
   const ctrl = trace(dir, "ctrl.trace", legacy(CTRL_BEST));
 
   const byIndex = run(["--by", "index", "--target", "8192", cand, ctrl]);
   assert.equal(byIndex.status, 0, byIndex.stderr);
-  assert.equal(byIndex.stdout.trim(), EXPECTED);
+  assert.equal(verdictLine(byIndex.stdout), EXPECTED);
 
   const byHash = run(["--target", "8192", cand, ctrl]);
   assert.notEqual(byHash.status, 0, "expected a non-zero exit");
@@ -129,30 +183,157 @@ test("a trace recorded before h= existed still pairs with --by index and is refu
 test("a start board that already holds the target is not a reach (#412)", () => {
   const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
   const sb = [16384, 16384, 8192, 8192];
-  const cand = trace(dir, "cand.trace", lines([16384, 16384, 16384, 8192], { sb }));
-  const ctrl = trace(dir, "ctrl.trace", lines([16384, 16384, 8192, 8192], { sb }));
+  const cand = trace(
+    dir,
+    "cand.trace",
+    lines([16384, 16384, 16384, 8192], { sb }),
+  );
+  const ctrl = trace(
+    dir,
+    "ctrl.trace",
+    lines([16384, 16384, 8192, 8192], { sb }),
+  );
 
   const result = run(["--target", "16384", cand, ctrl]);
   assert.equal(result.status, 0, result.stderr);
   // The two automatic games count for neither arm, so only the third board is a reach: without `sb`
   // the candidate would be 3/4 and the control 2/4.
   assert.equal(
-    result.stdout.trim(),
+    verdictLine(result.stdout),
     "stage target=16384 n=4 cand=0.2500 ctrl=0.0000 diff=+0.2500 se=0.2165 p=1.0000 better=1 worse=0 verdict=pass",
   );
-  assert.match(result.stderr, /2 game\(s\) in .*cand\.trace started at or above target 16384/);
-  assert.match(result.stderr, /2 game\(s\) in .*ctrl\.trace started at or above target 16384/);
+  assert.match(
+    result.stderr,
+    /2 game\(s\) in .*cand\.trace started at or above target 16384/,
+  );
+  assert.match(
+    result.stderr,
+    /2 game\(s\) in .*ctrl\.trace started at or above target 16384/,
+  );
 });
 
 test("a trace without sb= still counts on best alone and says the start boards are unknown (#412)", () => {
   const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
-  const legacy = (best) => best.map((tile, i) => `trace i=${i} best=${tile} score=${tile * 100} moves=${5000 + i}`);
+  const legacy = (best) =>
+    best.map(
+      (tile, i) =>
+        `trace i=${i} best=${tile} score=${tile * 100} moves=${5000 + i}`,
+    );
   const cand = trace(dir, "cand.trace", legacy(CAND_BEST));
   const ctrl = trace(dir, "ctrl.trace", legacy(CTRL_BEST));
 
   const byIndex = run(["--by", "index", "--target", "8192", cand, ctrl]);
   assert.equal(byIndex.status, 0, byIndex.stderr);
-  assert.equal(byIndex.stdout.trim(), EXPECTED);
-  assert.match(byIndex.stderr, /8 game\(s\) in .*cand\.trace have no sb= start board max tile/);
-  assert.match(byIndex.stderr, /8 game\(s\) in .*ctrl\.trace have no sb= start board max tile/);
+  assert.equal(verdictLine(byIndex.stdout), EXPECTED);
+  assert.match(
+    byIndex.stderr,
+    /8 game\(s\) in .*cand\.trace have no sb= start board max tile/,
+  );
+  assert.match(
+    byIndex.stderr,
+    /8 game\(s\) in .*ctrl\.trace have no sb= start board max tile/,
+  );
+});
+
+// Same eight boards, every arm reaching 8192, but the candidate gets there sooner: `reach` is the move
+// the target first stood on the board, and the arms end at the same length so the whole-length reading
+// would see no difference at all.
+function reachRows(reach) {
+  return reach.map(
+    (r8192, k) =>
+      `trace i=${k} best=8192 score=819200 moves=6000 h=${BOARDS[k]} sb=4096 ` +
+      `r2048=${Math.round(r8192 / 4)} r4096=${Math.round(r8192 / 2)} r8192=${r8192} r16384=0`,
+  );
+}
+
+test("the moves endpoint compares the games both arms reached on, in moves (#410)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  const cand = reachRows([150, 180, 190, 220, 260, 300, 350, 400]);
+  const ctrl = reachRows([180, 200, 260, 300, 340, 380, 420, 500]);
+  const result = pair(dir, cand, ctrl, ["--horizons", "200,400,600"]);
+  assert.equal(result.status, 0, result.stderr);
+  // The binary verdict is what #410 was written against: every game reaches, so it says nothing.
+  assert.match(
+    verdictLine(result.stdout),
+    /cand=1\.0000 ctrl=1\.0000 .* verdict=flat$/,
+  );
+  assert.equal(
+    movesLineOf(result.stdout),
+    "stage moves-to-target=8192 pairs=8 both=8 cand_median=240 ctrl_median=320 median_diff=-75 " +
+      "faster=8 slower=0 ties=0 p=0.0078 censored=0/0 reach200=0.3750/0.2500 reach400=1.0000/0.7500 " +
+      "reach600=1.0000/1.0000",
+  );
+});
+
+test("a game that never reached the target is censored, not dropped (#410)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  // The candidate never builds 8192, so it has no reach time to pair: counting it as a long game would
+  // be a made-up number, dropping it would compare different sets of boards.
+  const result = pair(
+    dir,
+    lines([4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]),
+    lines(CAND_BEST),
+    ["--horizons", "200,400,600"],
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    movesLineOf(result.stdout),
+    "stage moves-to-target=8192 pairs=8 both=0 cand_median=- ctrl_median=- median_diff=- faster=0 " +
+      "slower=0 ties=0 p=1.0000 censored=8/1 reach200=0.0000/0.0000 reach400=0.0000/0.0000 " +
+      "reach600=0.0000/0.0000",
+  );
+});
+
+test("a trace without the reach field falls back to the game's length and says so (#410)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  const legacy = (moves) =>
+    CAND_BEST.map(
+      (tile, k) =>
+        `trace i=${k} best=${tile} score=${tile * 100} moves=${moves[k]} h=${BOARDS[k]} sb=4096`,
+    );
+  const cand = trace(
+    dir,
+    "cand.trace",
+    legacy(CAND_BEST.map((_, k) => 5000 + 2 * k)),
+  );
+  const ctrl = trace(
+    dir,
+    "ctrl.trace",
+    legacy(CAND_BEST.map((_, k) => 5400 + 2 * k)),
+  );
+  const result = run([
+    "--horizons",
+    "200,400,600",
+    "--target",
+    "8192",
+    cand,
+    ctrl,
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stderr,
+    /7 game\(s\) in .*cand\.trace have no r8192= reach field/,
+  );
+  assert.equal(
+    movesLineOf(result.stdout),
+    "stage moves-to-target=8192 pairs=8 both=7 cand_median=5006 ctrl_median=5406 median_diff=-400 " +
+      "faster=7 slower=0 ties=0 p=0.0156 censored=1/1 reach200=0.0000/0.0000 reach400=0.0000/0.0000 " +
+      "reach600=0.0000/0.0000",
+  );
+});
+
+test("the default horizons are the control's own quartiles, so the columns can separate (#410)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  // A rung-2048 stage hands out 4096 around move 900, so a fixed 200/400/600 reads 0/0 for every net.
+  // The control's quartiles (400 / 600 / 700 here) always split the distribution instead.
+  const ctrl = reachRows([200, 300, 400, 500, 600, 700, 800, 900]);
+  const cand = reachRows([100, 200, 300, 400, 500, 600, 700, 800]);
+  const result = pair(dir, cand, ctrl);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(
+    movesLineOf(result.stdout),
+    "stage moves-to-target=8192 pairs=8 both=8 cand_median=450 ctrl_median=550 median_diff=-100 " +
+      "faster=8 slower=0 ties=0 p=0.0078 censored=0/0 reach25=0.5000/0.3750 reach50=0.7500/0.6250 " +
+      "reach75=0.8750/0.7500",
+  );
 });

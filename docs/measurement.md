@@ -53,6 +53,36 @@ risk/mid-depth shares are more than 2pp from `start_configured_*` (5000 games: ~
 independent nets on the same boards, with verdicts `pass` / `fail` / `flat` (`--tolerance 0.01`,
 `--saturated 0.95`, `--floor-gap 0.05`). Cost 80 s against 437 s for the full sweep.
 
+### The same stage in moves (#410)
+
+A reach is a yes/no over 160 boards, so the grid is 2.4pp wide. The trace also records how *long* the
+target took, and `stage-stats.py` prints that as a second line:
+
+```
+4096->8192  moves-to-target=8192 pairs=160 both=140 cand_median=2980 ctrl_median=3290 median_diff=-310
+            faster=96 slower=44 ties=0 p=0.0000 censored=20/20 reach25=0.9000/0.8500 ...
+```
+
+`r<target>=` on the trace line is the moves the game had played when the target first stood on the board
+(`0` = it was already there at move 0, which `sb=` filters out of the reach counting; a target the game
+never reached also keeps `0`, so read that slot next to `best=`). A game that never reached is
+**censored**, not dropped and not counted as a long game: `both=` is how many games both arms reached
+on, and `cand_median` / `ctrl_median` / `median_diff` / `faster` / `slower` / `p` (exact two-sided sign
+test) are over those games only. `reach<N>=cand/ctrl` is the share of *all* `n` games that had the target
+by N moves - the survival view the censored games cannot distort.
+
+Those columns are the **control's own quartiles** (`--horizons auto`, the default) rather than fixed move
+counts, because a fixed N only separates the arms when it sits near the reach times the stage produces: a
+rung-2048 game builds 4096 around move 912 (32 games, shipped net), so `--horizons 200,400,600` would
+print `0.0000/0.0000` in all three columns for every net. `--horizons 200,400,600` is still there for a
+fixed grid.
+
+This line never decides anything: the verdict above it is still the binary one. The point is the case the
+binary test cannot see - both arms reach on every board (`verdict=flat`) while the candidate gets there
+hundreds of moves sooner, which is the fixture in `scripts/stage-stats.test.mjs` (a `flat` verdict beside
+`faster=8 slower=0 median_diff=-75`). A trace recorded before `r<target>=` existed still works: the moves
+columns fall back to the whole game's length and say so on stderr.
+
 ## Chained rungs (#454): `scripts/rung-chain.sh`
 
 `P(4096) = 0.997 · c(2048->4096)`, `P(8192) = P(4096) · c(4096->8192)`, `P(16384) = P(8192) · c(8192->16384)`,
