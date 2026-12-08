@@ -667,7 +667,7 @@ test "nstep > 1 keeps a start mix, stays finite and is deterministic (#438)" {
     var risky: Board = @splat(@splat(2));
     risky[0][0] = 2048;
     risky[core.BoardSize - 1][core.BoardSize - 1] = 0;
-    buffer.offerRisk(risky);
+    buffer.offerRisk(risky, 0);
     const one: Net = std.mem.zeroes(Net);
     const opts: Options = .{ .restart_percent = 40, .risk_restart = true, .dump = &buffer, .nstep = 4 };
     var prng = std.Random.DefaultPrng.init(11);

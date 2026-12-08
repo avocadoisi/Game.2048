@@ -214,6 +214,36 @@ def moves_line(label, target, arms, shared, horizons):
     )
 
 
+def scored(row):
+    """The whole game's score: `total=` when the trace has it, else the tail `score=` (#409)."""
+    return int(row.get("total", row["score"]))
+
+
+def score_line(label, target, arms, shared):
+    """The score line: paired mean/median difference on the whole game, not only the reaches (#409).
+
+    A rung game counts only its tail in `score=`, so its number is not comparable with a full game until the
+    banked score of the start board is added back; `total=` is that sum, and this line is the paired test the
+    binary reach verdict cannot give.
+    """
+    cand_rows, ctrl_rows = arms
+    diffs = [scored(cand_rows[key]) - scored(ctrl_rows[key]) for key in shared]
+    better = sum(1 for diff in diffs if diff > 0)
+    worse = sum(1 for diff in diffs if diff < 0)
+    ties = len(diffs) - better - worse
+    cand_mean = statistics.fmean(scored(cand_rows[key]) for key in shared) if shared else 0.0
+    ctrl_mean = statistics.fmean(scored(ctrl_rows[key]) for key in shared) if shared else 0.0
+    mean_diff = cand_mean - ctrl_mean
+    pct = 100.0 * mean_diff / ctrl_mean if ctrl_mean else 0.0
+    median_diff = statistics.median(diffs) if diffs else 0.0
+    return (
+        f"{label} score-to-target={target} pairs={len(shared)} cand_mean={cand_mean:.1f} "
+        f"ctrl_mean={ctrl_mean:.1f} mean_diff={mean_diff:+.1f} diff_pct={pct:+.2f}% "
+        f"median_diff={median_diff:+.1f} better={better} worse={worse} ties={ties} "
+        f"p={exact_mcnemar(better, worse):.4f}"
+    )
+
+
 def by_horizon(times, keys, horizon):
     """Share of all paired games that had the target by `horizon` moves (censored games never do)."""
     if not keys:
@@ -311,6 +341,7 @@ def main():
     warn_reach_field("candidate", args.candidate, cand_rows, shared, args.target)
     warn_reach_field("control", args.control, ctrl_rows, shared, args.target)
     print(moves_line(args.label, args.target, (cand_rows, ctrl_rows), shared, args.horizons))
+    print(score_line(args.label, args.target, (cand_rows, ctrl_rows), shared))
     return 0
 
 
