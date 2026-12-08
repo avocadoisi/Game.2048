@@ -3715,6 +3715,57 @@ pub const shallow_magic = "2048-SHW";
 /// `u32` mid count in front of the entries and a `u64` dropped counter after them.
 const mid_trailer_len = 4 + 8;
 
+/// (#413) Reservoir sampling for the capped pools below. A cap that keeps the *first* `cap` boards
+/// keeps the first few games of a run, which is the weakest part of it: the recorded shallow pool
+/// dropped 240,262 mid-depth boards and kept 1.7%, all from the opening games. With `pool_reservoir`
+/// the `index`-th board past a cap replaces a slot with probability `cap / (index + 1)`, chosen by a
+/// hash of the board and `pool_salt`, so the pool becomes a uniform sample of the run's boards and the
+/// same recording always produces the same pool. Off by default: every existing pool and every seed
+/// that reads one keeps its exact entries.
+pub var pool_reservoir: bool = false;
+/// Salt of that hash. The recorder sets it from its training seed, so two recordings with the same seed
+/// keep the same pool, and `GAME2048_POOL_SALT` can make them differ without changing anything else.
+pub var pool_salt: u64 = 0;
+
+/// (#413) How one capped pool was filled. `last_seen / seen` is the share of the recording that the
+/// kept boards span: the first-come pool froze it at `cap`, the reservoir keeps it near 1.
+pub const ReservoirTrace = struct {
+    seen: u64 = 0,
+    replaced: u64 = 0,
+    last_seen: u64 = 0,
+};
+
+/// splitmix64's finalizer: a board that differs in one cell lands in an unrelated slot and gets an
+/// unrelated accept decision, so near-identical boards do not cluster (#413).
+fn mixHash(x: u64) u64 {
+    var z = x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+/// FNV-1a over the tiles, salted, then mixed (#413).
+fn boardHashSalt(board: Board, salt: u64) u64 {
+    var h: u64 = 0xcbf29ce484222325 ^ salt;
+    for (board) |row| {
+        for (row) |tile| h = (h ^ tile) *% 0x100000001b3;
+    }
+    return mixHash(h);
+}
+
+/// (#413) The slot the `index`-th board of a capped pool takes, or null when the board is discarded.
+/// The first `cap` boards keep their order, so a pool that never fills — and every pool recorded with
+/// `pool_reservoir` off — is bit-identical to the first-come pool.
+fn reservoirSlot(index: u64, cap: usize, board: Board) ?usize {
+    if (index < cap) return @intCast(index);
+    if (!pool_reservoir) return null;
+    const h = boardHashSalt(board, pool_salt);
+    const keep = @as(f64, @floatFromInt(cap)) / @as(f64, @floatFromInt(index + 1));
+    const unit = @as(f64, @floatFromInt(h >> 11)) * (1.0 / 9007199254740992.0);
+    if (!(unit < keep)) return null;
+    return @intCast(mixHash(h ^ 0xa5a5a5a5a5a5a5a5) % @as(u64, cap));
+}
+
 fn isMidStart(board: Board) bool {
     const max = core.maxTile(board);
     if (max < shallow_min_tile or max > mid_max_tile) return false;
@@ -3871,6 +3922,14 @@ pub const Dump = struct {
     mid_entries: [mid_cap][dump_entry_len]u8 = undefined,
     mid_count: usize = 0,
     mid_dropped: u64 = 0,
+    /// (#413) Reservoir bookkeeping per capped pool, plus where each risk-bucket board sits in
+    /// `entries`: the reservoir replaces the k-th board of a bucket, and `risk_counts` alone does not
+    /// say which slots those are. Not part of the file; `parse` rebuilds `risk_entry`.
+    deep_trace: ReservoirTrace = .{},
+    shallow_trace: ReservoirTrace = .{},
+    mid_trace: ReservoirTrace = .{},
+    risk_trace: [risk_bucket_count]ReservoirTrace = .{ .{}, .{}, .{} },
+    risk_entry: [risk_bucket_count][risk_bucket_cap]u16 = undefined,
     /// Deep afterstates drawn for training (`ft2`, `restart`). Not part of the file.
     draws: std.atomic.Value(u64) = .init(0),
     /// The record a v2 file carried; null for a v1 file. Not part of the entries.
@@ -3881,43 +3940,97 @@ pub const Dump = struct {
     /// Record `board` when its max tile reached `dump_min_tile`; shallower boards are ignored.
     pub fn offer(self: *Dump, board: Board) void {
         if (core.maxTile(board) < dump_min_tile) return;
-        if (self.len == dump_cap) {
-            self.dropped += 1;
+        self.deep_trace.seen += 1;
+        const position = self.deep_trace.seen - 1;
+        if (self.len < dump_cap) {
+            self.append(board);
+            self.deep_trace.last_seen = position;
             return;
         }
-        self.append(board);
+        self.dropped += 1;
+        const slot = reservoirSlot(position, dump_cap, board) orelse return;
+        self.entries[slot] = encodeBoard(board);
+        self.deep_trace.replaced += 1;
+        self.deep_trace.last_seen = position;
     }
 
     /// Keep low-space 2048 / 4096 / 8192+ states under a fixed per-stage cap.
     pub fn offerRisk(self: *Dump, board: Board) void {
         const bucket = riskBucket(board) orelse return;
-        if (self.risk_counts[bucket] == risk_bucket_cap) {
-            self.dropped += 1;
+        const trace = &self.risk_trace[bucket];
+        trace.seen += 1;
+        const position = trace.seen - 1;
+        if (self.risk_counts[bucket] < risk_bucket_cap) {
+            self.risk_entry[bucket][self.risk_counts[bucket]] = @intCast(self.len);
+            self.append(board);
+            self.risk_counts[bucket] += 1;
+            trace.last_seen = position;
             return;
         }
-        self.append(board);
-        self.risk_counts[bucket] += 1;
+        self.dropped += 1;
+        const slot = reservoirSlot(position, risk_bucket_cap, board) orelse return;
+        self.entries[self.risk_entry[bucket][slot]] = encodeBoard(board);
+        trace.replaced += 1;
+        trace.last_seen = position;
     }
 
     /// Keep one mid-depth checkpoint per board of that class, to a fixed cap, in a separate array.
     /// Both halves of the band go through here; each has its own slots.
     pub fn offerShallow(self: *Dump, board: Board) void {
         if (isMidStart(board)) {
-            if (self.mid_count == mid_cap) {
-                self.mid_dropped += 1;
+            self.mid_trace.seen += 1;
+            const position = self.mid_trace.seen - 1;
+            if (self.mid_count < mid_cap) {
+                self.mid_entries[self.mid_count] = encodeBoard(board);
+                self.mid_count += 1;
+                self.mid_trace.last_seen = position;
                 return;
             }
-            self.mid_entries[self.mid_count] = encodeBoard(board);
-            self.mid_count += 1;
+            self.mid_dropped += 1;
+            const slot = reservoirSlot(position, mid_cap, board) orelse return;
+            self.mid_entries[slot] = encodeBoard(board);
+            self.mid_trace.replaced += 1;
+            self.mid_trace.last_seen = position;
             return;
         }
         if (!isShallowStart(board)) return;
-        if (self.shallow_count == shallow_cap) {
-            self.shallow_dropped += 1;
+        self.shallow_trace.seen += 1;
+        const position = self.shallow_trace.seen - 1;
+        if (self.shallow_count < shallow_cap) {
+            self.shallow_entries[self.shallow_count] = encodeBoard(board);
+            self.shallow_count += 1;
+            self.shallow_trace.last_seen = position;
             return;
         }
-        self.shallow_entries[self.shallow_count] = encodeBoard(board);
-        self.shallow_count += 1;
+        self.shallow_dropped += 1;
+        const slot = reservoirSlot(position, shallow_cap, board) orelse return;
+        self.shallow_entries[slot] = encodeBoard(board);
+        self.shallow_trace.replaced += 1;
+        self.shallow_trace.last_seen = position;
+    }
+
+    /// (#413) One `METRIC` line per capped pool: how many boards the run offered, how many of them
+    /// replaced a slot, and where the last change happened in the stream. `*_freeze_share` near 0 with
+    /// `*_replaced` at 0 is the first-come pool; the reservoir keeps the share near 1.
+    pub fn printPoolStats(self: *const Dump) void {
+        self.printPoolTrace("deep", self.deep_trace, self.len);
+        self.printPoolTrace("shallow", self.shallow_trace, self.shallow_count);
+        self.printPoolTrace("mid", self.mid_trace, self.mid_count);
+        for (self.risk_trace, 0..) |trace, bucket| {
+            var name: [8]u8 = undefined;
+            const label = std.fmt.bufPrint(&name, "risk{d}", .{bucket}) catch unreachable;
+            self.printPoolTrace(label, trace, @min(self.risk_counts[bucket], risk_bucket_cap));
+        }
+    }
+
+    fn printPoolTrace(self: *const Dump, name: []const u8, trace: ReservoirTrace, kept: usize) void {
+        _ = self;
+        if (trace.seen == 0) return;
+        const share = @as(f64, @floatFromInt(trace.last_seen)) / @as(f64, @floatFromInt(trace.seen));
+        std.debug.print("METRIC pool_{s}_seen={d}\n", .{ name, trace.seen });
+        std.debug.print("METRIC pool_{s}_kept={d}\n", .{ name, kept });
+        std.debug.print("METRIC pool_{s}_replaced={d}\n", .{ name, trace.replaced });
+        std.debug.print("METRIC pool_{s}_freeze_share={d:.3}\n", .{ name, share });
     }
 
     pub fn append(self: *Dump, board: Board) void {
@@ -4102,6 +4215,10 @@ pub const Dump = struct {
         self.shallow_dropped = 0;
         self.mid_count = 0;
         self.mid_dropped = 0;
+        // a loaded pool was recorded by another process, so its reservoir counters do not describe
+        // this one (#413)
+        self.shallow_trace = .{};
+        self.mid_trace = .{};
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(shallow_magic.len), shallow_magic)) return error.BadDumpMagic;
@@ -4179,6 +4296,8 @@ pub const Dump = struct {
         self.len = 0;
         self.dropped = 0;
         self.risk_counts = .{ 0, 0, 0 };
+        self.deep_trace = .{};
+        self.risk_trace = .{ .{}, .{}, .{} };
         self.draws.store(0, .monotonic);
         self.provenance = null;
         if (bytes.len < dump_header_len) return error.DumpTooShort;
@@ -4192,8 +4311,13 @@ pub const Dump = struct {
         if (bytes.len != v1_len and bytes.len != v1_len + provenance_len) return error.WrongDumpFileSize;
         try r.raw(std.mem.sliceAsBytes(self.entries[0..count]));
         self.len = count;
+        var bucket_seen: [risk_bucket_count]usize = @splat(0);
         for (0..count) |i| if (riskBucket(self.boardAt(i))) |bucket| {
             self.risk_counts[bucket] += 1;
+            if (bucket_seen[bucket] < risk_bucket_cap) {
+                self.risk_entry[bucket][bucket_seen[bucket]] = @intCast(i);
+                bucket_seen[bucket] += 1;
+            }
         };
         if (bytes.len == v1_len) return;
         self.provenance = try decodeProvenance(bytes[v1_len..]);
@@ -7733,6 +7857,117 @@ fn shallowFixture(empties: usize, max: core.Tile) Board {
     for (0..empties) |cell| board[cell / core.BoardSize][cell % core.BoardSize] = 0;
     board[core.BoardSize - 1][core.BoardSize - 1] = max;
     return board;
+}
+
+test "the mid pool keeps the first boards at the cap and samples the run with the reservoir (#413)" {
+    const feed = struct {
+        /// `count` boards of the mid band: `first` while the cap has room, then the cycling `late`
+        /// boards, which is what a real recording does (the band keeps producing boards past the cap).
+        fn run(buffer: *Dump, count: usize, first: Board) void {
+            for (0..count) |i| {
+                if (i < mid_cap) {
+                    buffer.offerShallow(first);
+                } else {
+                    // overwrite occupied cells, so the board stays in the mid band (7 empties)
+                    var late = first;
+                    late[3][0] = @as(core.Tile, 4) << @intCast(i % 4);
+                    late[3][1] = @as(core.Tile, 4) << @intCast((i / 4) % 4);
+                    buffer.offerShallow(late);
+                }
+            }
+        }
+    };
+    const opening = shallowFixture(7, 2048);
+    try std.testing.expect(isMidStart(opening));
+    const offers = 5 * mid_cap;
+
+    // ~1.2 MB each, so the buffers live on the heap rather than in this test's frame
+    const capped = try std.testing.allocator.create(Dump);
+    defer std.testing.allocator.destroy(capped);
+    capped.* = .{};
+    const sampled = try std.testing.allocator.create(Dump);
+    defer std.testing.allocator.destroy(sampled);
+    sampled.* = .{};
+
+    pool_reservoir = false;
+    defer pool_reservoir = false;
+    feed.run(capped, offers, opening);
+    try std.testing.expectEqual(mid_cap, capped.mid_count);
+    try std.testing.expectEqual(@as(u64, 0), capped.mid_trace.replaced);
+    // the pool froze where the cap filled: the last position it changed was the cap's own board
+    try std.testing.expectEqual(@as(u64, mid_cap - 1), capped.mid_trace.last_seen);
+    try std.testing.expectEqual(@as(u64, offers - mid_cap), capped.mid_dropped);
+    var late_kept: usize = 0;
+    for (capped.mid_entries[0..capped.mid_count]) |entry| {
+        if (!std.mem.eql(u8, &entry, &encodeBoard(opening))) late_kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), late_kept);
+
+    pool_reservoir = true;
+    feed.run(sampled, offers, opening);
+    try std.testing.expectEqual(mid_cap, sampled.mid_count);
+    try std.testing.expect(sampled.mid_trace.replaced > 0);
+    // the pool kept changing to the end of the recording instead of freezing at the cap
+    try std.testing.expectEqual(@as(u64, offers - 1), sampled.mid_trace.last_seen);
+    late_kept = 0;
+    for (sampled.mid_entries[0..sampled.mid_count]) |entry| {
+        if (!std.mem.eql(u8, &entry, &encodeBoard(opening))) late_kept += 1;
+    }
+    // Boards from past the cap reach the pool. A given board always maps to the same slot, so the 16
+    // cycling boards can only take 16 slots — which is the point: the decision is the board's, not the
+    // order it arrived in.
+    try std.testing.expect(late_kept > 0 and late_kept <= 16);
+
+    // the same recording reproduces the same pool, which is what lets a seed mean something
+    const first_bytes = try std.testing.allocator.dupe(u8, std.mem.sliceAsBytes(sampled.mid_entries[0..sampled.mid_count]));
+    defer std.testing.allocator.free(first_bytes);
+    sampled.* = .{};
+    feed.run(sampled, offers, opening);
+    try std.testing.expectEqualSlices(u8, first_bytes, std.mem.sliceAsBytes(sampled.mid_entries[0..sampled.mid_count]));
+
+    // a pool that never fills is bit-identical with the option on or off
+    const short_on = try std.testing.allocator.create(Dump);
+    defer std.testing.allocator.destroy(short_on);
+    short_on.* = .{};
+    feed.run(short_on, 8, opening);
+    pool_reservoir = false;
+    const short_off = try std.testing.allocator.create(Dump);
+    defer std.testing.allocator.destroy(short_off);
+    short_off.* = .{};
+    feed.run(short_off, 8, opening);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(short_on.mid_entries[0..short_on.mid_count]), std.mem.sliceAsBytes(short_off.mid_entries[0..short_off.mid_count]));
+}
+
+test "the risk reservoir points every bucket slot at its own entry (#413)" {
+    pool_reservoir = true;
+    defer pool_reservoir = false;
+    const buffer = try std.testing.allocator.create(Dump);
+    defer std.testing.allocator.destroy(buffer);
+    buffer.* = .{};
+    // 5 empties and max tile 4096: the middle bucket, and distinct boards once the cap is past
+    for (0..risk_bucket_cap + 500) |i| {
+        var board: Board = @splat(@splat(2));
+        board[3][0] = 0;
+        board[3][1] = 0;
+        board[3][2] = 0;
+        board[3][3] = 0;
+        board[2][3] = 0;
+        board[0][0] = 4096;
+        board[1][2] = @as(core.Tile, 2) << @intCast(i % 10);
+        buffer.offerRisk(board);
+    }
+    try std.testing.expectEqual(risk_bucket_cap, buffer.risk_counts[1]);
+    try std.testing.expect(buffer.risk_trace[1].replaced > 0);
+    try std.testing.expectEqual(@as(u64, 0), buffer.risk_trace[0].seen);
+    // every slot of the bucket holds a board of that bucket, and no two slots share an entry
+    var taken: [risk_bucket_cap]bool = @splat(false);
+    for (buffer.risk_entry[1][0..risk_bucket_cap]) |entry| {
+        try std.testing.expect(!taken[entry]);
+        taken[entry] = true;
+        try std.testing.expectEqual(@as(?usize, 1), riskBucket(buffer.boardAt(entry)));
+    }
+    // the trailer is built by re-bucketing the entries, so it has to agree with the replaced pool
+    try std.testing.expectEqual(@as(u32, risk_bucket_cap), buffer.entryBuckets()[1]);
 }
 
 test "shallow class is max tile 512..1024 with 9..=13 empties" {
