@@ -2780,6 +2780,10 @@ pub const PlayResult = struct {
     board: Board = std.mem.zeroes(Board),
     /// (#336) Stopped at the caller's time budget. Partial score/tile/moves are diagnostics only.
     timed_out: bool = false,
+    /// (#418) Ended at the move that first brought `Options.stop_at_tile` onto the board, so `score`
+    /// and `moves` are partial. Only set when the caller asked for that; a game that never reached
+    /// the tile plays to game over and leaves this false.
+    stopped_early: bool = false,
 };
 
 /// (#410) The moves each target first stood on the board at, plus the 8192 bookkeeping the post-8192
@@ -2791,6 +2795,9 @@ const ReachTracker = struct {
     reached_8192: bool = false,
     score_at_8192: u32 = 0,
     moves_at_8192: u32 = 0,
+    /// (#418) The caller's `Options.stop_at_tile` ended the game, so `score` and `moves` are the
+    /// values at that move. The reach slots are complete: every target below it was stamped first.
+    stopped: bool = false,
 
     fn observe(self: *ReachTracker, board: core.Board, score: u32, played: u32) void {
         while (self.next < reach_slot_count and core.maxTile(board) >= reach_targets[self.next]) {
@@ -2845,6 +2852,15 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
             break;
         }
         reach.observe(state.board, state.score, moves);
+        // (#418) An arc eval asks whether the target arrived, not what happened after it did: once
+        // the board holds `stop_at_tile`, the rest of the game costs wall time and cannot change the
+        // reach decision, so the caller can end it here. `moves` counts the moves played, which is
+        // the same number `ReachTracker` just stamped, so `reach_moves` and `moves=` agree with a
+        // game that played on.
+        if (opts.stop_at_tile != 0 and core.maxTile(state.board) >= opts.stop_at_tile) {
+            reach.stopped = true;
+            break;
+        }
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
@@ -2859,7 +2875,7 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
         _ = state.move(dir, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reach.reached_8192) state.score - reach.score_at_8192 else 0, .post_8192_moves = if (reach.reached_8192) moves - reach.moves_at_8192 else 0, .reach_moves = reach.moves, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reach.reached_8192) state.score - reach.score_at_8192 else 0, .post_8192_moves = if (reach.reached_8192) moves - reach.moves_at_8192 else 0, .reach_moves = reach.moves, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out, .stopped_early = reach.stopped };
 }
 
 /// One spawn of a game: a board-independent random pick and which of the two values the tile had.
@@ -3017,6 +3033,15 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
             break;
         }
         reach.observe(state.board, state.score, moves);
+        // (#418) An arc eval asks whether the target arrived, not what happened after it did: once
+        // the board holds `stop_at_tile`, the rest of the game costs wall time and cannot change the
+        // reach decision, so the caller can end it here. `moves` counts the moves played, which is
+        // the same number `ReachTracker` just stamped, so `reach_moves` and `moves=` agree with a
+        // game that played on.
+        if (opts.stop_at_tile != 0 and core.maxTile(state.board) >= opts.stop_at_tile) {
+            reach.stopped = true;
+            break;
+        }
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
@@ -3032,7 +3057,7 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reach.reached_8192) state.score - reach.score_at_8192 else 0, .post_8192_moves = if (reach.reached_8192) moves - reach.moves_at_8192 else 0, .reach_moves = reach.moves, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reach.reached_8192) state.score - reach.score_at_8192 else 0, .post_8192_moves = if (reach.reached_8192) moves - reach.moves_at_8192 else 0, .reach_moves = reach.moves, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out, .stopped_early = reach.stopped };
 }
 
 /// Move agreement of two values on the exact board states visited by policy A. The same state is
@@ -3243,6 +3268,12 @@ pub const Options = struct {
     popart: ?*PopArtState = null,
     /// (#336) One game's wall-clock budget; null leaves library calls unlimited. The CLI sets it.
     game_time_limit_ns: ?u64 = null,
+    /// (#418) End the game at the move that first leaves this tile or a larger one on the board;
+    /// 0 = play to game over. Only the arc evals set it (`scripts/stage-eval.sh`): they ask whether
+    /// the target arrived, and once it has, the rest of the game costs wall time without moving that
+    /// answer. The game's `score` and `moves` are then partial, so `PlayResult.stopped_early` marks
+    /// it and nothing that needs an end-of-game score may read such a result.
+    stop_at_tile: core.Tile = 0,
     /// Candidate (#321): TD(0) whose target is the expectation over every spawn outcome of the pending
     /// afterstate instead of the one tile the game actually drew. Each empty cell is equally likely and
     /// the tile is 2 with p = 0.9 and 4 with p = 0.1, so the weights sum to 1; every branch is priced
@@ -10337,6 +10368,52 @@ test "the play result records the move each target first stood on the board (#41
         const slot_8192 = std.mem.indexOfScalar(core.Tile, &reach_targets, 8192).?;
         try std.testing.expectEqual(result.moves - result.reach_moves[slot_8192], result.post_8192_moves);
     }
+}
+
+test "the stop-at-tile option ends the game at its target and keeps the reach slots (#418)" {
+    var net: Net = std.mem.zeroes(Net);
+    var full_prng = std.Random.DefaultPrng.init(11);
+    const full = playValueOpts(.{ .single = &net }, full_prng.random(), .greedy, .{});
+    try std.testing.expect(!full.stopped_early);
+    // Stop at the tile this very game ended on: the same seed replays the same game, so the run has
+    // to end at the first move whose board held it.
+    var stopped_prng = std.Random.DefaultPrng.init(11);
+    const stopped = playValueOpts(.{ .single = &net }, stopped_prng.random(), .greedy, .{ .stop_at_tile = full.max_tile });
+    try std.testing.expect(stopped.stopped_early);
+    try std.testing.expect(stopped.max_tile >= full.max_tile);
+    try std.testing.expect(stopped.moves <= full.moves);
+    try std.testing.expectEqual(core.maxTile(stopped.board), stopped.max_tile);
+    // The option breaks the loop at the top, before that move draws anything, so the reaches below the
+    // catch tile are the full game's reaches: a stopped trace can be paired with a complete one.
+    for (reach_targets, 0..) |target, slot| {
+        if (full.max_tile < target) continue;
+        try std.testing.expectEqual(full.reach_moves[slot], stopped.reach_moves[slot]);
+    }
+    // A stop that lands before the game over is strictly shorter, otherwise it caught the last move.
+    if (std.mem.indexOfScalar(core.Tile, &reach_targets, full.max_tile)) |slot| {
+        if (full.moves > full.reach_moves[slot]) try std.testing.expect(stopped.moves < full.moves);
+    } else {
+        try std.testing.expect(stopped.moves < full.moves);
+    }
+}
+
+test "a start board that already holds the stop tile ends at move 0 (#418)" {
+    var net: Net = std.mem.zeroes(Net);
+    // #412/#410: a rung board already holds its rung, so the first `observe` files every target up to
+    // it at move 0 and the stop fires before any move - the same "0 means already there" the trace's
+    // `sb=` disambiguates.
+    const board: Board = .{
+        .{ 4096, 2, 0, 0 },
+        .{ 2, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    var prng = std.Random.DefaultPrng.init(5);
+    const result = playValueOpts(.{ .single = &net }, prng.random(), .greedy, .{ .start_board = board, .stop_at_tile = 4096 });
+    try std.testing.expect(result.stopped_early);
+    try std.testing.expectEqual(@as(u32, 0), result.moves);
+    try std.testing.expectEqual(@as(u32, 0), result.reach_moves[0]);
+    try std.testing.expectEqual(@as(u32, 0), result.reach_moves[1]);
 }
 
 test "a start board that already holds the target records move 0, not a reach in play (#410)" {

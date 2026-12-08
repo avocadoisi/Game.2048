@@ -49,6 +49,7 @@ function lines(
     index = best.map((_, i) => i),
     boards = BOARDS,
     sb = best.map(() => 4096),
+    stop = best.map(() => 0),
   } = {},
 ) {
   const moves = best.map((_, k) => 5000 + k);
@@ -59,7 +60,8 @@ function lines(
   return best.map(
     (tile, k) =>
       `trace i=${index[k]} best=${tile} score=${tile * 100} moves=${moves[k]} h=${boards[k]} sb=${sb[k]}` +
-      [2048, 4096, 8192, 16384].map((target) => reach(target, k)).join(""),
+      [2048, 4096, 8192, 16384].map((target) => reach(target, k)).join("") +
+      ` stop=${stop[k]}`,
   );
 }
 
@@ -336,4 +338,35 @@ test("the default horizons are the control's own quartiles, so the columns can s
       "faster=8 slower=0 ties=0 p=0.0078 censored=0/0 reach25=0.5000/0.3750 reach50=0.7500/0.6250 " +
       "reach75=0.8750/0.7500",
   );
+});
+
+test("a trace whose games end at the target says so, and the verdict does not move (#418)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  // `scripts/stage-eval.sh` now sets GAME2048_STOP_AT_TILE, so a current trace has stop=1 on every
+  // game that reached the target. The reach fields and the pairs are unchanged, nothing else is.
+  const stopped = pair(
+    dir,
+    lines(CAND_BEST, { stop: CAND_BEST.map((tile) => (tile >= 8192 ? 1 : 0)) }),
+    lines(CTRL_BEST, { stop: CTRL_BEST.map((tile) => (tile >= 8192 ? 1 : 0)) }),
+  );
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(verdictLine(stopped.stdout), EXPECTED);
+  assert.match(
+    stopped.stderr,
+    /candidate: 7 of 8 game\(s\) .* ended at the target \(stop=1\)/,
+  );
+  assert.match(
+    stopped.stderr,
+    /control: 1 of 8 game\(s\) .* ended at the target \(stop=1\)/,
+  );
+});
+
+test("a trace with no stop= field is read as a complete game (#418)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  const noField = (best) =>
+    lines(best).map((line) => line.replace(/ stop=\d+$/, ""));
+  const result = pair(dir, noField(CAND_BEST), noField(CTRL_BEST));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(verdictLine(result.stdout), EXPECTED);
+  assert.doesNotMatch(result.stderr, /stop=1/);
 });

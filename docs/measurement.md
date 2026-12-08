@@ -83,6 +83,38 @@ hundreds of moves sooner, which is the fixture in `scripts/stage-stats.test.mjs`
 `faster=8 slower=0 median_diff=-75`). A trace recorded before `r<target>=` existed still works: the moves
 columns fall back to the whole game's length and say so on stderr.
 
+### Games end at the target (#418)
+
+A stage asks one question — did the rung's next tile arrive — and answers it on the move it arrives. The
+rest of that game (rung 4096 -> 8192: on average 2,400 more moves) cannot change the verdict, so
+`scripts/stage-eval.sh` now sets `GAME2048_STOP_AT_TILE=<target>` and the play loop ends the game on the
+first board that holds the target or more. `Options.stop_at_tile` is the library side of that; nothing but
+the eval rows in `nn_main` reads it, so training, the paired runs (`pairw` / `pairrow`) and full-game
+measurements still play every game to game over.
+
+The trace marks those games with `stop=1` (`stop=0` = a complete game). A stopped game's `score=` and
+`moves=` are the values **at the target**, so anything that averages a score over a trace has to skip
+them; `stage-stats.py` says so on stderr (`36 of 40 game(s) ... ended at the target`). The fields a stage
+reads are unaffected: `best=` is still ≥ the target, and `r<target>=` is the same move it always was, since
+the loop breaks at the top *before* the move that would follow the reach. A game that never reaches the
+target plays to game over, so a censored game keeps its whole length and the `reach<N>=` horizons stay
+comparable. `sb=` keeps filtering a start board that already held the target: with the stop on, such a
+game ends at move 0 with `stop=1`.
+
+Same pool, seeds and weights, rung 4096 -> 8192, 160 games per arm, `SEED=29960`, `RANGES=8`
+(`STOP=0` vs the default `STOP=1` on `scripts/stage-eval.sh`):
+
+| | reach | better/worse | median moves to 8192 | wall | total moves | leaves |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| `STOP=0` (full games) | 0.8875 / 0.9000 | 14 / 16, p=0.8555 | 1705 / 1708.5 | 113 s | 645,838 | 482,495,479 |
+| `STOP=1` (default) | 0.8875 / 0.9000 | 14 / 16, p=0.8555 | 1705 / 1708.5 | 48 s | 269,668 | 210,705,585 |
+
+The verdict, the discordant pairs, the p-value and both moves endpoints are identical; wall drops 2.3×
+and leaves 2.3×. The 40-game short check (`STAGES=4096:40`) gave the same picture: 26 s -> 12 s with
+`cand=0.9000 ctrl=0.8750 better=5 worse=4` in both. The saving is bounded by how far past the target the
+games play; at rung 2048 -> 4096, where every game reaches, it is 2.2× and at rung 8192 -> 16384, where
+almost none do, it is small.
+
 ## Chained rungs (#454): `scripts/rung-chain.sh`
 
 `P(4096) = 0.997 · c(2048->4096)`, `P(8192) = P(4096) · c(4096->8192)`, `P(16384) = P(8192) · c(8192->16384)`,

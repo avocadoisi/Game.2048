@@ -12,7 +12,8 @@
 #
 # Every stage runs both nets over the same rung boards with `GAME2048_EVAL_TRACE=1`, so
 # `scripts/stage-stats.py` can pair board by board and report an exact McNemar difference. A stage whose
-# control reaches the target on every board is `flat` and is skipped with a note: start deeper instead.
+# control reaches the target on every board is `flat` and is skipped with a note: start deeper instead. Each eval game ends at the target
+# (`GAME2048_STOP_AT_TILE`, #418), which cannot change a reach verdict; `STOP=0` turns that off.
 #
 # The control arm plays the same games for the same weights, pool, seed and executable, so a second
 # candidate measured on the same conditions reuses its eval log from the content-addressed store of
@@ -55,6 +56,12 @@ eval_cmd() { # rung games weights
   eval_argv=(zig build nn -Doptimize=ReleaseFast -- 0 "$((games / ranges))" "$seed" 0 "$ranges" riskmix 30 "$weights" 1 - "$pool" 40 2)
   if [ -n "$rung" ]; then
     eval_env=(GAME2048_EVAL_RUNG="$rung" GAME2048_EVAL_POOL="$pool" "${eval_env[@]}")
+    # (#418) A stage asks whether the rung's next tile arrived; the moves after it cannot change that
+    # verdict, so the eval ends each game there. `stop=` in the trace marks those games, and `STOP=0`
+    # plays them to game over for a before/after measurement.
+    if [ "${STOP:-1}" = 1 ]; then
+      eval_env=(GAME2048_STOP_AT_TILE="$((rung * 2))" "${eval_env[@]}")
+    fi
   fi
 }
 
