@@ -70,6 +70,23 @@ reservoir pool. A 600-game `riskdump` recording measured 428,643 / 594,473 / 154
 risk buckets with 64,787 / 72,183 / 42,646 replacements — matching `cap * ln(n / cap)` = 65k, so the
 sampling rate is what the formula says, not a hash artifact.
 
+## Rung score with the banked score (#409)
+
+A rung game starts from a board the policy already built, so its `score=` is the *tail* only: the score the
+board had banked when it was recorded is not in it. That is why the score axis used to fall back to a
+320-game full run. Three pieces now put the banked score back:
+
+| piece | what it does |
+| --- | --- |
+| `<pool>.banked` sidecar | `Dump.offer` / `offerRisk` / `offerShallow` take the score at record time and `save` writes it beside the dump (magic `2048-BNK`). The entry stays 16 bytes, and a pool recorded before this change loads with every score 0. |
+| `start_score` option | the rung eval copies the start board's banked score into `Options.start_score` and `PlayResult.banked`. The game still counts its own moves from zero, so training and `tail_score_320` are untouched. |
+| trace `banked=` / `total=` | `total = banked + score` is the whole game's score; `scripts/stage-stats.py` prints a paired `score-to-target=` line (mean and median difference, win/loss counts, exact sign test) beside the reach verdict and the moves line. |
+
+Read `total=` with the pool's provenance: a pool without the sidecar reports `banked=0`, and then
+`total=` is the tail again — the number is only a whole-game score when the pool was recorded with scores.
+`GAME2048_EVAL_RUNG` needs a pool anyway, so a rung comparison is paired on the same boards by
+construction; the score line uses exactly the rows the reach verdict uses.
+
 ## Staged gates (#495): `scripts/stage-eval.sh`
 
 `2048:40` -> `4096:160` -> `8192:160` -> optional `full:320`, each an exact McNemar test between two

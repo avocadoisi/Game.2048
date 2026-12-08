@@ -39,6 +39,12 @@ function movesLineOf(stdout) {
   return stdout.trim().split("\n")[1] ?? "";
 }
 
+// The third line is the score endpoint (#409): `total=` paired across boards, so a rung's tail score
+// is compared with the banked score of its start board added back.
+function scoreLineOf(stdout) {
+  return stdout.trim().split("\n")[2] ?? "";
+}
+
 // `sb` is the max tile of the board the game started from, below the 8192 target of the fixtures
 // below unless a test asks for a start that already holds it. `r<target>=` is the move the target first
 // stood on the board, 600 moves for every doubling above it: a game that ends on a higher tile reached
@@ -50,6 +56,7 @@ function lines(
     boards = BOARDS,
     sb = best.map(() => 4096),
     stop = best.map(() => 0),
+    banked = best.map(() => 100000),
   } = {},
 ) {
   const moves = best.map((_, k) => 5000 + k);
@@ -61,7 +68,7 @@ function lines(
     (tile, k) =>
       `trace i=${index[k]} best=${tile} score=${tile * 100} moves=${moves[k]} h=${boards[k]} sb=${sb[k]}` +
       [2048, 4096, 8192, 16384].map((target) => reach(target, k)).join("") +
-      ` stop=${stop[k]}`,
+      ` stop=${stop[k]} banked=${banked[k]} total=${banked[k] + best[k] * 100}`,
   );
 }
 
@@ -369,4 +376,31 @@ test("a trace with no stop= field is read as a complete game (#418)", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(verdictLine(result.stdout), EXPECTED);
   assert.doesNotMatch(result.stderr, /stop=1/);
+});
+
+test("the score endpoint pairs the whole game, banked score included (#409)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  // Same tiles both sides: only the score moves, so the reach verdict stays flat while the score line
+  // separates. The banked score is what a rung game cannot count for itself.
+  const ctrl = lines(CTRL_BEST, { banked: CTRL_BEST.map(() => 100000) });
+  const cand = lines(CTRL_BEST, { banked: CTRL_BEST.map(() => 103000) });
+  const result = pair(dir, cand, ctrl);
+  assert.equal(result.status, 0);
+  // Neither arm gains a board here (the tiles are identical), so the reach verdict cannot move.
+  assert.match(verdictLine(result.stdout), /cand=0\.1250 ctrl=0\.1250 diff=\+0\.0000/);
+  const score = scoreLineOf(result.stdout);
+  assert.match(score, /score-to-target=8192 pairs=8 cand_mean=563800\.0 ctrl_mean=560800\.0/);
+  assert.match(score, /mean_diff=\+3000\.0 diff_pct=\+0\.53% median_diff=\+3000\.0 better=8 worse=0 ties=0 p=0\.0078/);
+});
+
+test("a trace without total= falls back to the tail score, and says nothing it cannot know (#409)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stage-stats-"));
+  const strip = (rows) => rows.map((row) => row.replace(/ banked=\d+ total=\d+/, ""));
+  const ctrl = strip(lines(CTRL_BEST));
+  const cand = strip(lines(CTRL_BEST, { index: CTRL_BEST.map((_, i) => i) }));
+  const result = pair(dir, cand, ctrl);
+  assert.equal(result.status, 0);
+  // No banked score in either trace: the tail is compared with the tail, which a rung cannot read as
+  // a whole game's score, so the line still prints and the difference is 0 rather than a guess.
+  assert.match(scoreLineOf(result.stdout), /pairs=8 .*mean_diff=\+0\.0 diff_pct=\+0\.00%/);
 });

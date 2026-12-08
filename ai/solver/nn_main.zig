@@ -1363,7 +1363,7 @@ fn boardHash(board: core.Board) u64 {
 /// end of a game. `sb` is the max tile of the start board, which
 /// `stage-stats.py` needs to tell a reach from a board that already had the tile.
 fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64, start_max: core.Tile) []const u8 {
-    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d} sb={d} r2048={d} r4096={d} r8192={d} r16384={d} stop={d}", .{ i, result.max_tile, result.score, result.moves, hash, start_max, result.reach_moves[0], result.reach_moves[1], result.reach_moves[2], result.reach_moves[3], @intFromBool(result.stopped_early) }) catch unreachable;
+    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d} sb={d} r2048={d} r4096={d} r8192={d} r16384={d} stop={d} banked={d} total={d}", .{ i, result.max_tile, result.score, result.moves, hash, start_max, result.reach_moves[0], result.reach_moves[1], result.reach_moves[2], result.reach_moves[3], @intFromBool(result.stopped_early), result.banked, result.banked + result.score }) catch unreachable;
 }
 
 /// Every env knob's parsed value. The knobs are read in stages, at the points of the run that use
@@ -1387,6 +1387,8 @@ const Env = struct {
     search_sync: bool = false,
     /// `GAME2048_EVAL_RUNG`: the pool boards every eval game starts from.
     rung_starts: ?[]const core.Board = null,
+    /// (#409) The score each rung start already banked, so the trace can print `total=`.
+    rung_banked: ?[]const u32 = null,
     /// `GAME2048_PAIR_THREADS`: workers for the `pairw` / `pairrow` pairs (0 = `GAME2048_THREADS`).
     pair_threads: usize = 0,
     /// `GAME2048_PAIR_LEGACY`: draw the pair seeds from the pre-#423 single stream, on one thread.
@@ -1644,11 +1646,16 @@ fn readEvalEnv(init: std.process.Init, env: *Env, games: usize) !void {
         const starts = try init.arena.allocator().alloc(core.Board, games);
         // `GAME2048_REQUIRE_POOL_HASH` (#416): refuse a pool that does not carry that weight hash, so a
         // rung measurement cannot silently run on another generation's pool.
-        const found = rung_buffer.rungBoards(rung, starts, nn.poolRequirement(map.get("GAME2048_REQUIRE_POOL_HASH")));
+        const banked = try init.arena.allocator().alloc(u32, games);
+        const found = rung_buffer.rungBoards(rung, starts, banked, nn.poolRequirement(map.get("GAME2048_REQUIRE_POOL_HASH")));
         if (found == 0) return envRefuse("error: rung pool {s} holds no board with max tile {d}\n", .{ pool_path, rung });
         // Cycle the rung boards so every game has a start even when the pool is smaller than `games`.
-        for (found..games) |i| starts[i] = starts[i % found];
+        for (found..games) |i| {
+            starts[i] = starts[i % found];
+            banked[i] = banked[i % found];
+        }
         env.rung_starts = starts;
+        env.rung_banked = banked;
         std.debug.print("eval rung: tile={d} distinct_starts={d} pool={s}\n", .{ rung, found, pool_path });
     }
     // Staged evaluation (#495): one line per game so the runner can pair two nets on the same board
@@ -2170,6 +2177,7 @@ pub fn main(init: std.process.Init) !void {
     const games = eval_games * seed_ranges;
     readEvalEnv(init, &env, games) catch |err| if (err == error.EnvStop) return else return err;
     const rung_starts: ?[]const core.Board = env.rung_starts;
+    const rung_banked: ?[]const u32 = env.rung_banked;
     // One search per core already: splitting each move over four threads as well only oversubscribes
     // the box (#92), so the root pool is for the single-game path. An explicit
     // `GAME2048_ROOT_THREADS=1` still wins, so a measurement can turn the pool off for one game.
@@ -2375,7 +2383,7 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
-    const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options, starts: ?[]const core.Board, stop_at_tile: core.Tile };
+    const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options, starts: ?[]const core.Board, banked: ?[]const u32, stop_at_tile: core.Tile };
     // Game i uses seed eval_seed + i (= eval_seed + range*eval_games + g); games run in parallel.
     const playGame = struct {
         fn f(c: EvalCtx, i: usize) nn.PlayResult {
@@ -2390,6 +2398,7 @@ pub fn main(init: std.process.Init) !void {
                     row_opts.game_time_limit_ns = c.opts.game_time_limit_ns;
                     row_opts.stop_at_tile = c.stop_at_tile;
                     if (c.starts) |starts| row_opts.start_board = starts[i];
+                    if (c.banked) |scores| row_opts.start_score = scores[i];
                     // `leaf` is eval-only: rows 2 and 4 take its omit-leaf option, and row 4
                     // keeps its TT-off baseline from the table.
                     if (row.leaf_override) row_opts.omit_leaf_reward = c.opts.omit_leaf_reward;
@@ -2402,7 +2411,7 @@ pub fn main(init: std.process.Init) !void {
         r.range_scores = try init.arena.allocator().alloc(f64, seed_ranges);
         const res_all = try init.arena.allocator().alloc(nn.PlayResult, games);
         const start = std.Io.Clock.awake.now(init.io);
-        parallel.map(nn.PlayResult, res_all, EvalCtx{ .vfn = eval_value, .spec = r.spec, .eval_seed = eval_seed, .opts = opts, .starts = rung_starts, .stop_at_tile = env.stop_at_tile }, playGame);
+        parallel.map(nn.PlayResult, res_all, EvalCtx{ .vfn = eval_value, .spec = r.spec, .eval_seed = eval_seed, .opts = opts, .starts = rung_starts, .banked = rung_banked, .stop_at_tile = env.stop_at_tile }, playGame);
         var allow_extension = !extended_time;
         var has_timeout = false;
         for (res_all) |result| {
@@ -2419,7 +2428,7 @@ pub fn main(init: std.process.Init) !void {
             if (stopped > 0) std.debug.print("eval stop: {d}/{d} games ended when the board held {d} or more, so their score= and moves= are the values at that move (#418)\n", .{ stopped, res_all.len, env.stop_at_tile });
         }
         if (nn.trace_eval) {
-            var buf: [192]u8 = undefined;
+            var buf: [224]u8 = undefined;
             for (res_all, 0..) |result, i| {
                 const board = startBoard(r.spec, rung_starts, eval_seed, i);
                 std.debug.print("{s}\n", .{traceLine(&buf, i, result, boardHash(board), core.maxTile(board))});
@@ -2899,7 +2908,7 @@ test "a pool nn_main records reads back with the run that wrote it (#416)" {
     board[0][0] = 4096;
     board[3][3] = 0;
     var dump: nn.Dump = .{};
-    dump.offer(board);
+    dump.offer(board, 0);
 
     var prng = std.Random.DefaultPrng.init(11);
     const net = nn.Net.init(prng.random());
@@ -3563,12 +3572,15 @@ test "clip puts the cap in the field its mode names (#315)" {
 }
 
 test "the trace line ends with the start board hash, its max tile and the reach moves (#411, #412, #410)" {
-    var buf: [192]u8 = undefined;
+    var buf: [256]u8 = undefined;
     var result = nn.PlayResult{ .score = 123_456, .max_tile = 8192, .moves = 4321, .reach_moves = .{ 900, 2980, 0, 0 } };
-    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42 sb=16384 r2048=900 r4096=2980 r8192=0 r16384=0 stop=0", traceLine(&buf, 7, result, 42, 16384));
+    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42 sb=16384 r2048=900 r4096=2980 r8192=0 r16384=0 stop=0 banked=0 total=123456", traceLine(&buf, 7, result, 42, 16384));
+    // (#409) `total=` is the whole game: the start board's banked score plus the tail this game played.
+    result.banked = 150_000;
+    try std.testing.expect(std.mem.endsWith(u8, traceLine(&buf, 7, result, 42, 16384), " banked=150000 total=273456"));
     // (#418) `stop=1` says the rest of the line is the state at the target, not at game over.
     result.stopped_early = true;
-    try std.testing.expect(std.mem.endsWith(u8, traceLine(&buf, 7, result, 42, 16384), " stop=1"));
+    try std.testing.expect(std.mem.indexOf(u8, traceLine(&buf, 7, result, 42, 16384), " stop=1 ") != null);
 }
 
 test "the start board hash is fnv1a over the 16 tiles, low byte first (#411)" {
