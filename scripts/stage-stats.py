@@ -89,6 +89,22 @@ def warn_reach_field(label, path, rows, keys, target):
         )
 
 
+def warn_stopped(label, path, rows, keys):
+    """Say when the trace ends games at the target, so `score=`/`moves=` are values at that move.
+
+    `#418` makes that opt-in for the arc evals. The reach counts and the `r<target>=` fields are
+    unaffected (a stopped game ends on the move it reached), but anything that averages `score=` or
+    `moves=` over these rows would mix a partial game with a complete one.
+    """
+    stopped = sum(1 for key in keys if rows[key].get("stop", 0) == 1)
+    if stopped:
+        print(
+            f"warning: {label}: {stopped} of {len(keys)} game(s) in {path} ended at the target "
+            "(stop=1), so their score= and moves= are values at that move",
+            file=sys.stderr,
+        )
+
+
 def warn_start_boards(label, path, rows, keys, target):
     """Warn about the games whose start board makes a reach automatic or unknowable."""
     above = sum(1 for key in keys if rows[key].get("sb", 0) >= target)
@@ -290,6 +306,8 @@ def main():
         f"{args.label} target={args.target} n={n} cand={succ_c / n:.4f} ctrl={succ_k / n:.4f} "
         f"diff={diff:+.4f} se={se:.4f} p={p:.4f} better={b} worse={c} verdict={verdict}"
     )
+    warn_stopped("candidate", args.candidate, cand_rows, shared)
+    warn_stopped("control", args.control, ctrl_rows, shared)
     warn_reach_field("candidate", args.candidate, cand_rows, shared, args.target)
     warn_reach_field("control", args.control, ctrl_rows, shared, args.target)
     print(moves_line(args.label, args.target, (cand_rows, ctrl_rows), shared, args.horizons))

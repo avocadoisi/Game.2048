@@ -1358,10 +1358,12 @@ fn boardHash(board: core.Board) u64 {
 
 /// One `GAME2048_EVAL_TRACE=1` line. `h` and `sb` keep their place after the original four fields, and the
 /// `r<target>=` reach fields come last (#410): they were added after a reader existed, so anything that
-/// still reads the older line by position keeps working. `sb` is the max tile of the start board, which
+/// still reads the older line by position keeps working. `stop=` closes the line (#418): 1 says the game ended
+/// at the move that reached the target, so `score=` and `moves=` are values at that move, not at the
+/// end of a game. `sb` is the max tile of the start board, which
 /// `stage-stats.py` needs to tell a reach from a board that already had the tile.
 fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64, start_max: core.Tile) []const u8 {
-    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d} sb={d} r2048={d} r4096={d} r8192={d} r16384={d}", .{ i, result.max_tile, result.score, result.moves, hash, start_max, result.reach_moves[0], result.reach_moves[1], result.reach_moves[2], result.reach_moves[3] }) catch unreachable;
+    return std.fmt.bufPrint(buf, "trace i={d} best={d} score={d} moves={d} h={d} sb={d} r2048={d} r4096={d} r8192={d} r16384={d} stop={d}", .{ i, result.max_tile, result.score, result.moves, hash, start_max, result.reach_moves[0], result.reach_moves[1], result.reach_moves[2], result.reach_moves[3], @intFromBool(result.stopped_early) }) catch unreachable;
 }
 
 /// Every env knob's parsed value. The knobs are read in stages, at the points of the run that use
@@ -1389,6 +1391,10 @@ const Env = struct {
     pair_threads: usize = 0,
     /// `GAME2048_PAIR_LEGACY`: draw the pair seeds from the pre-#423 single stream, on one thread.
     pair_legacy: bool = false,
+    /// `GAME2048_STOP_AT_TILE` (#418): end an eval game at the move that first leaves this tile on
+    /// the board. 0 = play every game to game over. Only the eval rows read it, so training and the
+    /// paired runs still play full games.
+    stop_at_tile: core.Tile = 0,
 };
 
 /// A knob (or the file it names) refused: its message is already printed, so `main` stops the run
@@ -1635,6 +1641,12 @@ fn readEvalEnv(init: std.process.Init, env: *Env, games: usize) !void {
     // and test the difference exactly, not just compare two aggregate reach counts.
     if (map.get("GAME2048_EVAL_TRACE")) |trace_text| {
         nn.trace_eval = !std.mem.eql(u8, trace_text, "0");
+    }
+    // Arc evals stop at the target (#418): `scripts/stage-eval.sh` asks only whether a rung's next
+    // tile arrived, and a game that reached it would otherwise keep playing to game over, spending
+    // most of the run's wall on moves that cannot change the verdict.
+    if (map.get("GAME2048_STOP_AT_TILE")) |stop_text| {
+        env.stop_at_tile = try envInt(core.Tile, "GAME2048_STOP_AT_TILE", "a tile (2048, 4096, 8192)", stop_text, "");
     }
 }
 
@@ -2343,7 +2355,7 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
-    const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options, starts: ?[]const core.Board };
+    const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options, starts: ?[]const core.Board, stop_at_tile: core.Tile };
     // Game i uses seed eval_seed + i (= eval_seed + range*eval_games + g); games run in parallel.
     const playGame = struct {
         fn f(c: EvalCtx, i: usize) nn.PlayResult {
@@ -2356,6 +2368,7 @@ pub fn main(init: std.process.Init) !void {
                 .nn => |row| blk: {
                     var row_opts = evaluationOptions(row.opts, false);
                     row_opts.game_time_limit_ns = c.opts.game_time_limit_ns;
+                    row_opts.stop_at_tile = c.stop_at_tile;
                     if (c.starts) |starts| row_opts.start_board = starts[i];
                     // `leaf` is eval-only: rows 2 and 4 take its omit-leaf option, and row 4
                     // keeps its TT-off baseline from the table.
@@ -2369,7 +2382,7 @@ pub fn main(init: std.process.Init) !void {
         r.range_scores = try init.arena.allocator().alloc(f64, seed_ranges);
         const res_all = try init.arena.allocator().alloc(nn.PlayResult, games);
         const start = std.Io.Clock.awake.now(init.io);
-        parallel.map(nn.PlayResult, res_all, EvalCtx{ .vfn = eval_value, .spec = r.spec, .eval_seed = eval_seed, .opts = opts, .starts = rung_starts }, playGame);
+        parallel.map(nn.PlayResult, res_all, EvalCtx{ .vfn = eval_value, .spec = r.spec, .eval_seed = eval_seed, .opts = opts, .starts = rung_starts, .stop_at_tile = env.stop_at_tile }, playGame);
         var allow_extension = !extended_time;
         var has_timeout = false;
         for (res_all) |result| {
@@ -2378,6 +2391,13 @@ pub fn main(init: std.process.Init) !void {
             allow_extension = allow_extension and promisingTimeout(result.score, result.max_tile, extended_time);
         }
         if (has_timeout) return evalTimeLimitResults(r.name, res_all, opts.game_time_limit_ns.?, allow_extension, extended_time);
+        if (env.stop_at_tile != 0) {
+            var stopped: usize = 0;
+            for (res_all) |result| {
+                if (result.stopped_early) stopped += 1;
+            }
+            if (stopped > 0) std.debug.print("eval stop: {d}/{d} games ended when the board held {d} or more, so their score= and moves= are the values at that move (#418)\n", .{ stopped, res_all.len, env.stop_at_tile });
+        }
         if (nn.trace_eval) {
             var buf: [192]u8 = undefined;
             for (res_all, 0..) |result, i| {
@@ -3524,8 +3544,11 @@ test "clip puts the cap in the field its mode names (#315)" {
 
 test "the trace line ends with the start board hash, its max tile and the reach moves (#411, #412, #410)" {
     var buf: [192]u8 = undefined;
-    const result = nn.PlayResult{ .score = 123_456, .max_tile = 8192, .moves = 4321, .reach_moves = .{ 900, 2980, 0, 0 } };
-    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42 sb=16384 r2048=900 r4096=2980 r8192=0 r16384=0", traceLine(&buf, 7, result, 42, 16384));
+    var result = nn.PlayResult{ .score = 123_456, .max_tile = 8192, .moves = 4321, .reach_moves = .{ 900, 2980, 0, 0 } };
+    try std.testing.expectEqualStrings("trace i=7 best=8192 score=123456 moves=4321 h=42 sb=16384 r2048=900 r4096=2980 r8192=0 r16384=0 stop=0", traceLine(&buf, 7, result, 42, 16384));
+    // (#418) `stop=1` says the rest of the line is the state at the target, not at game over.
+    result.stopped_early = true;
+    try std.testing.expect(std.mem.endsWith(u8, traceLine(&buf, 7, result, 42, 16384), " stop=1"));
 }
 
 test "the start board hash is fnv1a over the 16 tiles, low byte first (#411)" {
