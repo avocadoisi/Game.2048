@@ -1385,6 +1385,10 @@ const Env = struct {
     search_sync: bool = false,
     /// `GAME2048_EVAL_RUNG`: the pool boards every eval game starts from.
     rung_starts: ?[]const core.Board = null,
+    /// `GAME2048_PAIR_THREADS`: workers for the `pairw` / `pairrow` pairs (0 = `GAME2048_THREADS`).
+    pair_threads: usize = 0,
+    /// `GAME2048_PAIR_LEGACY`: draw the pair seeds from the pre-#423 single stream, on one thread.
+    pair_legacy: bool = false,
 };
 
 /// A knob (or the file it names) refused: its message is already printed, so `main` stops the run
@@ -1431,6 +1435,16 @@ fn readBootEnv(init: std.process.Init, env: *Env) EnvStop!void {
     // box at eight busy threads instead of thirty-two (#159).
     if (map.get("GAME2048_THREADS")) |threads| {
         parallel.thread_limit = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
+    }
+    // The pairs of `pairw` / `pairrow` are independent games, so they run on their own workers now
+    // (#423). This knob exists to measure that against one thread on the same command line.
+    if (map.get("GAME2048_PAIR_THREADS")) |threads| {
+        env.pair_threads = @max(1, std.fmt.parseInt(usize, threads, 10) catch parallel.max_threads);
+    }
+    // The pre-#423 seeds came from one stream drawn in pair order, so pair i depended on how many moves
+    // pairs 0..i took. It cannot be reproduced out of order, so it stays available on one thread only.
+    if (map.get("GAME2048_PAIR_LEGACY")) |on| {
+        env.pair_legacy = !std.mem.eql(u8, on, "0");
     }
     if (map.get("GAME2048_BATCH_SIZE")) |size| {
         nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
@@ -1672,6 +1686,51 @@ fn pairSide(ctx: PairCtx, which: PairSide, game: usize, tape: *nn.Tape, rng: std
     }
     return .{ .play = play, .ns = ns };
 }
+
+/// One side's seed. It depends only on `(eval_seed, pair, side)`, so a pair can run on any worker and
+/// the result is the same for any thread count (#423). Before this the two seeds came from one stream
+/// drawn in pair order, so pair i was seeded by however many moves pairs 0..i happened to take.
+fn pairSeed(eval_seed: u64, pair: usize, side: u8) u64 {
+    // The golden gamma is added before the finalizer (splitmix64's step) so `pairSeed(0, 0, 0)` is not
+    // 0: a zero-seeded stream would be the one the training and eval rows already use.
+    var z = (eval_seed ^ (@as(u64, @intCast(pair)) *% 0x9e37_79b9_7f4a_7c15) ^ (@as(u64, side) *% 0xc2b2_ae3d_27d4_eb4f)) +% 0x9e37_79b9_7f4a_7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return z ^ (z >> 31);
+}
+
+const PairRun = struct { a: PairSideResult, b: PairSideResult };
+
+/// A pair either produced both sides or stopped on a time limit. The error travels in the slot instead
+/// of through `try`, because a worker cannot unwind the run: the pair that failed is reported in pair
+/// order after every worker has joined, so the message does not depend on which thread saw it first.
+const PairOutcome = union(enum) { ok: PairRun, failed: anyerror };
+
+/// A records the spawns on `tape_buf` and B replays them, inside one worker, so the two sides of a pair
+/// stay coupled while the pairs themselves do not.
+fn runPair(sides: PairCtx, pair: usize, tape_buf: []nn.Spawn, a_rng: std.Random, b_rng: std.Random) PairOutcome {
+    var tape = nn.Tape.initRecord(tape_buf);
+    const a = pairSide(sides, .a, pair, &tape, a_rng) catch |err| return .{ .failed = err };
+    var replay = nn.Tape.initReplay(tape_buf[0..tape.len]);
+    const b = pairSide(sides, .b, pair, &replay, b_rng) catch |err| return .{ .failed = err };
+    return .{ .ok = .{ .a = a, .b = b } };
+}
+
+/// The pair loop as `parallel.map` wants it: `spawns` is `pairs * cap` so every pair records into its
+/// own slice, and the seeds come from `pairSeed`, never from a shared stream.
+const PairWork = struct {
+    sides: PairCtx,
+    eval_seed: u64,
+    spawns: []nn.Spawn,
+    cap: usize,
+
+    fn run(self: PairWork, pair: usize) PairOutcome {
+        const buf = self.spawns[pair * self.cap ..][0..self.cap];
+        var a_prng = std.Random.DefaultPrng.init(pairSeed(self.eval_seed, pair, 0));
+        var b_prng = std.Random.DefaultPrng.init(pairSeed(self.eval_seed, pair, 1));
+        return runPair(self.sides, pair, buf, a_prng.random(), b_prng.random());
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -2170,8 +2229,13 @@ pub fn main(init: std.process.Init) !void {
     }
     if (spec.pair) |pair_kind| {
         const pair_games = eval_games * seed_ranges;
-        const spawns = try init.gpa.alloc(nn.Spawn, 20_000);
+        // One tape per pair, not one shared buffer: a worker must be able to record without another
+        // worker rewriting the spawns under it (#423).
+        const tape_cap = 20_000;
+        const spawns = try init.gpa.alloc(nn.Spawn, tape_cap * pair_games);
         defer init.gpa.free(spawns);
+        const outcomes = try init.gpa.alloc(PairOutcome, pair_games);
+        defer init.gpa.free(outcomes);
         const diffs = try init.gpa.alloc(f64, pair_games);
         defer init.gpa.free(diffs);
         var pair_rng = std.Random.DefaultPrng.init(eval_seed);
@@ -2209,11 +2273,27 @@ pub fn main(init: std.process.Init) !void {
             .extended_time = extended_time,
             .io = init.io,
         };
-        for (0..pair_games) |i| {
-            var tape = nn.Tape.initRecord(spawns);
-            const a = try pairSide(sides, .a, i, &tape, pair_rng.random());
-            var replay = nn.Tape.initReplay(spawns[0..tape.len]);
-            const b = try pairSide(sides, .b, i, &replay, pair_rng.random());
+        // The pair phase is the only parallel phase running now, so the workers can be set for it.
+        if (env.pair_legacy) {
+            std.debug.print("pair seeds: legacy single stream, one thread (#423 opt-in)\n", .{});
+            for (0..pair_games) |i| {
+                outcomes[i] = runPair(sides, i, spawns[0..tape_cap], pair_rng.random(), pair_rng.random());
+            }
+        } else {
+            const saved_threads = parallel.thread_limit;
+            const workers = @min(if (env.pair_threads != 0) env.pair_threads else saved_threads, pair_games);
+            if (env.pair_threads != 0) parallel.thread_limit = env.pair_threads;
+            parallel.map(PairOutcome, outcomes, PairWork{ .sides = sides, .eval_seed = eval_seed, .spawns = spawns, .cap = tape_cap }, PairWork.run);
+            parallel.thread_limit = saved_threads;
+            std.debug.print("pair seeds: per pair from (seed, pair index), {d} thread(s)\n", .{workers});
+        }
+        for (outcomes, 0..) |outcome, i| {
+            const run = switch (outcome) {
+                .ok => |r| r,
+                .failed => |err| return err,
+            };
+            const a = run.a;
+            const b = run.b;
             diffs[i] = @as(f64, @floatFromInt(b.play.score)) - @as(f64, @floatFromInt(a.play.score));
             a_ns += a.ns;
             b_ns += b.ns;
@@ -2331,6 +2411,18 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print(" nodeTT probes={d} hits={d} hit_rate={d:.1}%\n", .{ r.node_probes, r.node_hits, 100 * @as(f64, @floatFromInt(r.node_hits)) / probes });
         }
     }
+}
+
+test "a pair's seed depends on the seed and the pair index, not on a shared stream (#423)" {
+    // The pre-#423 loop drew both seeds from one RNG in pair order, so pair i could only start after
+    // pairs 0..i had finished: that is what kept `pairw` on one core.
+    try std.testing.expectEqual(pairSeed(7, 3, 0), pairSeed(7, 3, 0));
+    try std.testing.expect(pairSeed(7, 3, 0) != pairSeed(7, 4, 0));
+    try std.testing.expect(pairSeed(7, 3, 0) != pairSeed(8, 3, 0));
+    // B replays A's spawns, so its stream only seeds B's search and must still be a different one.
+    try std.testing.expect(pairSeed(7, 3, 0) != pairSeed(7, 3, 1));
+    // Pair 0 must not reuse the bare eval seed: it is also the training / eval stream.
+    try std.testing.expect(pairSeed(0, 0, 0) != 0);
 }
 
 test "pairrow reads two eval row indices and maps row 17 to deep4 (#267)" {

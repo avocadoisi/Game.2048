@@ -4609,3 +4609,38 @@ ReLU は正の同次性があるので `0.5*(w·h) + 0.5*(w·h) == w·h`、つ�
   2 stint で −0.7%）と同じ「データとレシピが律速」という結論。
 - 展開コードは残した（既定は無効、`GAME2048_WIDEN_FROM` 未設定なら従来どおり厳密一致のロード）。
   容量の軸はここで閉じる: 幅を上げても点数は 123.3-123.4k で頭打ち。
+
+## `pairw` / `pairrow` のペアを並列化する（#423）
+
+`pairw` は 20 ペアを 1 スレッドで回していた。各ペアは「A が spawn tape を記録 → B が同じ tape を
+replay」で閉じているので、ペア同士を並列化できる。邪魔していたのは 2 つだけで、どちらも共有状態:
+
+1. `pair_rng` 1 本。A の消費量が手数で変わるので、ペア i の seed は 0..i-1 を回し終えないと決まらない。
+2. `spawns` の共有 buffer（20,000 件）を全ペアが使い回していた。
+
+seed は `pairSeed(eval_seed, pair, side)` = splitmix64 に `(seed, ペア index, 側)` を入れたものへ変え、
+ペアごとに tape 用の slice（`pairs * 20,000`）と結果 slot を持たせた。A→B の依存は 1 ワーカー内で
+完結する。集計は index 順に後から行うので、stderr の並びもスレッド数に依存しない。
+
+旧 stream は順序依存なので `GAME2048_PAIR_LEGACY=1` のときだけ 1 スレッドで再現する（旧 trace の追試用）。
+`GAME2048_PAIR_THREADS` は 1 コマンドラインで 1 本 / 8 本を測るためのノブで、既定は
+`GAME2048_THREADS`（未設定なら 8）。
+
+短検証（rung 2048、`/tmp/game2048-risk-v2.dmp`）:
+
+| ケース | 1 thread | 8 threads | 結果 |
+|---|---|---|---|
+| `pairw` 4 ペア（`0 2 29960 0 2 pairw ... /tmp/es-a.bin`） | 19.1 s | 6.2 s | ペア行・集計とも byte 一致 |
+| `pairw` 8 ペア（`0 4 ...`） | 36 s | 8.3 s | byte 一致、wall **0.23 倍** |
+| `pairrow` 4 ペア（`... - 0 2`） | 10 s | 2.9 s | スコア・moves・到達数が一致（ms/move は計時なので除く） |
+| `GAME2048_PAIR_LEGACY=1` vs 変更前の main | 17.7 s | 17.9 s | **ペア行が完全一致**（旧 seed stream の再現を確認） |
+
+`pairrow` の node TT は `threadlocal` なのでペアごとに別の表になり、値は表の内容に依存しない
+（memo の当たり外れだけが変わる）ので安全だった。判断は「行を絞る」ではなく「ペア単位に割る」で足りた。
+
+再現:
+
+```sh
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp GAME2048_PAIR_THREADS=8 \
+  zig build nn -Doptimize=ReleaseFast -- 0 4 29960 0 2 pairw 30 ai/solver/nn_weights.bin 1 - /tmp/es-a.bin
+```
