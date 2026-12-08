@@ -2746,6 +2746,11 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     };
 }
 
+/// The tiles a staged eval measures a reach of (`GAME2048_EVAL_TRACE`, #410), ascending. A rung stage
+/// targets twice its rung, so these are exactly the targets `scripts/stage-eval.sh` asks for.
+pub const reach_targets = [_]core.Tile{ 2048, 4096, 8192, 16384 };
+pub const reach_slot_count = reach_targets.len;
+
 pub const PlayResult = struct {
     score: u32,
     max_tile: core.Tile,
@@ -2753,6 +2758,10 @@ pub const PlayResult = struct {
     /// Score and moves after the move that first brought 8192 onto the board (0 if not reached).
     post_8192_score: u32 = 0,
     post_8192_moves: u32 = 0,
+    /// (#410) How many moves the game had played when each of `reach_targets` first stood on the board,
+    /// in `reach_targets` order. 0 means "already there after move 0", not "never": a game that does not
+    /// reach a target keeps 0 in that slot, so read it with `max_tile` / the trace's `best=`.
+    reach_moves: [reach_slot_count]u32 = @splat(0),
     /// Near-tie reranks checked by the active foreign evaluator, and how many changed the move.
     rerank_checks: u64 = 0,
     rerank_changes: u64 = 0,
@@ -2771,6 +2780,29 @@ pub const PlayResult = struct {
     board: Board = std.mem.zeroes(Board),
     /// (#336) Stopped at the caller's time budget. Partial score/tile/moves are diagnostics only.
     timed_out: bool = false,
+};
+
+/// (#410) The moves each target first stood on the board at, plus the 8192 bookkeeping the post-8192
+/// score and move split needs. `observe` is called at the top of every play loop, before the move, so a
+/// target counts as reached by the moves *played so far* - the same convention `moves_at_8192` had.
+const ReachTracker = struct {
+    moves: [reach_slot_count]u32 = @splat(0),
+    next: usize = 0,
+    reached_8192: bool = false,
+    score_at_8192: u32 = 0,
+    moves_at_8192: u32 = 0,
+
+    fn observe(self: *ReachTracker, board: core.Board, score: u32, played: u32) void {
+        while (self.next < reach_slot_count and core.maxTile(board) >= reach_targets[self.next]) {
+            if (reach_targets[self.next] == 8192) {
+                self.reached_8192 = true;
+                self.score_at_8192 = score;
+                self.moves_at_8192 = played;
+            }
+            self.moves[self.next] = played;
+            self.next += 1;
+        }
+    }
 };
 
 /// Play one game to game over with the network policy.
@@ -2804,9 +2836,7 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
     var state = if (opts.start_board) |board| GameState{ .board = board, .score = 0 } else GameState.gameStart(rng);
     var moves: u32 = 0;
     var timed_out = false;
-    var reached_8192 = false;
-    var score_at_8192: u32 = 0;
-    var moves_at_8192: u32 = 0;
+    var reach: ReachTracker = .{};
     var move_stats: Stats = .{};
     var cache: ValueCache = .{}; // one workspace for the whole game (issue #88)
     while (true) {
@@ -2814,11 +2844,7 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
             timed_out = true;
             break;
         }
-        if (!reached_8192 and core.maxTile(state.board) >= 8192) {
-            reached_8192 = true;
-            score_at_8192 = state.score;
-            moves_at_8192 = moves;
-        }
+        reach.observe(state.board, state.score, moves);
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
@@ -2833,7 +2859,7 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
         _ = state.move(dir, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reached_8192) state.score - score_at_8192 else 0, .post_8192_moves = if (reached_8192) moves - moves_at_8192 else 0, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reach.reached_8192) state.score - reach.score_at_8192 else 0, .post_8192_moves = if (reach.reached_8192) moves - reach.moves_at_8192 else 0, .reach_moves = reach.moves, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// One spawn of a game: a board-independent random pick and which of the two values the tile had.
@@ -2982,9 +3008,7 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
     _ = tape.spawn(&state, rng);
     var moves: u32 = 0;
     var timed_out = false;
-    var reached_8192 = false;
-    var score_at_8192: u32 = 0;
-    var moves_at_8192: u32 = 0;
+    var reach: ReachTracker = .{};
     var move_stats: Stats = .{};
     var cache: ValueCache = .{};
     while (true) {
@@ -2992,11 +3016,7 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
             timed_out = true;
             break;
         }
-        if (!reached_8192 and core.maxTile(state.board) >= 8192) {
-            reached_8192 = true;
-            score_at_8192 = state.score;
-            moves_at_8192 = moves;
-        }
+        reach.observe(state.board, state.score, moves);
         move_stats = .{};
         const dir = bestMoveWithCacheValueOpts(vfn, state, mode, &move_stats, &cache, opts) orelse break;
         stats.leaves += move_stats.leaves;
@@ -3012,7 +3032,7 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
         if (result.changed) _ = tape.spawn(&state, rng);
         moves += 1;
     }
-    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reached_8192) state.score - score_at_8192 else 0, .post_8192_moves = if (reached_8192) moves - moves_at_8192 else 0, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
+    return .{ .score = state.score, .max_tile = core.maxTile(state.board), .moves = moves, .post_8192_score = if (reach.reached_8192) state.score - reach.score_at_8192 else 0, .post_8192_moves = if (reach.reached_8192) moves - reach.moves_at_8192 else 0, .reach_moves = reach.moves, .rerank_checks = stats.rerank_checks, .rerank_changes = stats.rerank_changes, .leaves = stats.leaves, .node_probes = stats.node_probes, .node_hits = stats.node_hits, .value_nodes = stats.value_nodes, .chance_nodes = stats.chance_nodes, .branches = stats.branches, .board = state.board, .timed_out = timed_out };
 }
 
 /// Move agreement of two values on the exact board states visited by policy A. The same state is
@@ -10295,6 +10315,46 @@ test "start_board plays from that board instead of the opening (#494)" {
     try std.testing.expect(res.moves < full.moves);
     try std.testing.expect(res.moves > 0);
     try std.testing.expect(core.maxTile(res.board) >= 2);
+}
+
+test "the play result records the move each target first stood on the board (#410)" {
+    var net: Net = std.mem.zeroes(Net);
+    var prng = std.Random.DefaultPrng.init(11);
+    const result = playValueOpts(.{ .single = &net }, prng.random(), .greedy, .{});
+    // A game's reaches are a prefix: it cannot hold 8192 without having held 4096 first. The slots that
+    // are inside `max_tile` are therefore the reached ones, and they are ascending and inside the game.
+    var reached = std.mem.zeroes([reach_slot_count]bool);
+    for (reach_targets, 0..) |target, slot| reached[slot] = result.max_tile >= target;
+    var previous: u32 = 0;
+    for (reached, 0..) |hit, slot| {
+        if (!hit) continue;
+        try std.testing.expect(result.reach_moves[slot] >= previous);
+        try std.testing.expect(result.reach_moves[slot] <= result.moves);
+        previous = result.reach_moves[slot];
+    }
+    // 8192 is the slot the post-8192 split is built on, so the two must name the same move.
+    if (result.max_tile >= 8192) {
+        const slot_8192 = std.mem.indexOfScalar(core.Tile, &reach_targets, 8192).?;
+        try std.testing.expectEqual(result.moves - result.reach_moves[slot_8192], result.post_8192_moves);
+    }
+}
+
+test "a start board that already holds the target records move 0, not a reach in play (#410)" {
+    var net: Net = std.mem.zeroes(Net);
+    // A rung board already holds its rung, so `observe` sees 4096 at move 0 and files both lower targets
+    // there. That is why a trace also carries `best=` and `sb=`: 0 alone cannot say "never reached".
+    const board: Board = .{
+        .{ 4096, 2, 0, 0 },
+        .{ 2, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    var prng = std.Random.DefaultPrng.init(5);
+    const result = playValueOpts(.{ .single = &net }, prng.random(), .greedy, .{ .start_board = board });
+    try std.testing.expectEqual(@as(u32, 0), result.reach_moves[0]);
+    try std.testing.expectEqual(@as(u32, 0), result.reach_moves[1]);
+    // 8192 is never handed out at move 0 here, so when the game did build it the slot is a real move.
+    if (result.max_tile >= 8192) try std.testing.expect(result.reach_moves[2] > 0);
 }
 
 test "a parallel batch of runs matches the serial loop with the root pool on (#432)" {

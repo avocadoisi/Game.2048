@@ -14,6 +14,19 @@ Prints one machine-readable line:
 
     target=8192 n=160 cand=0.9250 ctrl=0.8313 diff=+0.0938 se=0.0257 p=0.0004 verdict=pass
 
+and, on a second line, the same comparison in moves rather than yes/no (#410):
+
+    moves-to-target=8192 pairs=160 both=140 cand_median=2980 ctrl_median=3290 median_diff=-310 \
+        faster=96 slower=44 ties=0 p=0.0000 censored=20/20 reach200=0.0100/0.0000 ...
+
+`moves-to-target` reads the `r<target>=` field a trace records: the moves the game had played when the
+target first stood on the board ("move 0" means the start board already held it, which `sb` filters
+out). A game that never reached the target is censored - not dropped and not counted as a huge move
+count - so `both` is the number of games both arms reached on, `cand_median`/`ctrl_median`/`median_diff`
+are over those games, and `faster`/`slower` feed an exact two-sided sign test. `reach<N>` is the share of
+all `n` games that had the target by N moves. A trace recorded before `r<target>=` existed falls back to
+the game's whole length and says so on stderr.
+
 Boards are paired on `h`, the hash of the board a game started from, so a run recorded with a different
 RANGES or EVAL_GAMES is refused instead of being paired on a game index that now names another board.
 `--by index` restores the pairing on `i`, which is what a trace recorded before `h=` needs.
@@ -26,6 +39,7 @@ candidate matched it, so the stage carries no information: start deeper.
 
 import argparse
 import math
+import statistics
 import sys
 from pathlib import Path
 
@@ -51,6 +65,28 @@ def reached(row, target):
     it; `warn_start_boards` says how many games that covers.
     """
     return row["best"] >= target and row.get("sb", 0) < target
+
+
+def reach_moves(row, target):
+    """The moves the game had played when the target first stood on the board, or None (censored).
+
+    `moves` is the whole game's length, not the move the target fell on, so a trace without the
+    `r<target>=` field can only be read as an upper bound; `main` warns when that fallback is used.
+    """
+    if not reached(row, target):
+        return None
+    return row.get(f"r{target}", row["moves"])
+
+
+def warn_reach_field(label, path, rows, keys, target):
+    """Warn about the games counted on their whole length because the trace has no `r<target>=`."""
+    missing = sum(1 for key in keys if reached(rows[key], target) and f"r{target}" not in rows[key])
+    if missing:
+        print(
+            f"warning: {label}: {missing} game(s) in {path} have no r{target}= reach field; "
+            "counted on the whole game's moves",
+            file=sys.stderr,
+        )
 
 
 def warn_start_boards(label, path, rows, keys, target):
@@ -126,6 +162,70 @@ def exact_mcnemar(b, c):
     return min(1.0, 2 * tail)
 
 
+def fmt_value(value):
+    """A median or a difference as an int when it is one, one decimal otherwise, `-` when there is none."""
+    if value is None:
+        return "-"
+    return f"{value:.0f}" if float(value).is_integer() else f"{value:.1f}"
+
+
+def moves_line(label, target, arms, shared, horizons):
+    """The moves-to-target line: paired median difference on the games both arms reached (#410)."""
+    cand_rows, ctrl_rows = arms
+    cand = {key: reach_moves(cand_rows[key], target) for key in shared}
+    ctrl = {key: reach_moves(ctrl_rows[key], target) for key in shared}
+    both = [key for key in shared if cand[key] is not None and ctrl[key] is not None]
+    diffs = [cand[key] - ctrl[key] for key in both]
+    faster = sum(1 for diff in diffs if diff < 0)
+    slower = sum(1 for diff in diffs if diff > 0)
+    ties = len(diffs) - faster - slower
+    medians = " ".join(
+        f"{name}={fmt_value(statistics.median([times[key] for key in both]) if both else None)}"
+        for name, times in (("cand_median", cand), ("ctrl_median", ctrl))
+    )
+    n = len(shared)
+    reach = " ".join(
+        f"reach{name}={by_horizon(cand, shared, moves):.4f}/{by_horizon(ctrl, shared, moves):.4f}"
+        for name, moves in horizon_columns(horizons, ctrl)
+    )
+    censored_cand = sum(1 for key in shared if cand[key] is None)
+    censored_ctrl = sum(1 for key in shared if ctrl[key] is None)
+    return (
+        f"{label} moves-to-target={target} pairs={n} both={len(both)} {medians} "
+        f"median_diff={fmt_value(statistics.median(diffs) if diffs else None)} "
+        f"faster={faster} slower={slower} ties={ties} p={exact_mcnemar(faster, slower):.4f} "
+        f"censored={censored_cand}/{censored_ctrl} {reach}"
+    )
+
+
+def by_horizon(times, keys, horizon):
+    """Share of all paired games that had the target by `horizon` moves (censored games never do)."""
+    if not keys:
+        return 0.0
+    return sum(1 for key in keys if times[key] is not None and times[key] <= horizon) / len(keys)
+
+
+def horizon_columns(horizons, ctrl):
+    """(name, move count) pairs for the `reach<name>=` columns.
+
+    A fixed horizon only separates the arms when it sits near the reach times the stage actually produces:
+    a rung-2048 game hands out 4096 around move 900, so `reach200` would read 0/0 for every net. `auto`
+    - the default - takes the control's own quartiles instead, which always splits the distribution, and
+    names them `reach25` / `reach50` / `reach75`. Pass `--horizons 200,400,600` for fixed move counts.
+    """
+    if isinstance(horizons, list):
+        return [(str(horizon), horizon) for horizon in horizons]
+    times = sorted(time for time in ctrl.values() if time is not None)
+    if not times:
+        return []
+    return [(f"{percent}", nearest_rank(times, percent / 100)) for percent in (25, 50, 75)]
+
+
+def nearest_rank(sorted_values, fraction):
+    """Nearest-rank quantile: exact for the handful of games a stage has (`statistics.quantiles` is not)."""
+    return sorted_values[min(len(sorted_values) - 1, max(0, round(fraction * (len(sorted_values) - 1))))]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=int, required=True)
@@ -134,9 +234,17 @@ def main():
     parser.add_argument("--floor-gap", type=float, default=0.05)
     parser.add_argument("--label", default="stage")
     parser.add_argument("--by", choices=["hash", "index"], default="hash")
+    parser.add_argument(
+        "--horizons",
+        default="auto",
+        help="`auto` (the control's quartiles) or comma separated move counts for the reach<N> columns",
+    )
     parser.add_argument("candidate")
     parser.add_argument("control")
     args = parser.parse_args()
+    args.horizons = (
+        "auto" if args.horizons.strip() == "auto" else [int(value) for value in args.horizons.split(",") if value]
+    )
 
     cand = read_trace(args.candidate)
     ctrl = read_trace(args.control)
@@ -182,6 +290,9 @@ def main():
         f"{args.label} target={args.target} n={n} cand={succ_c / n:.4f} ctrl={succ_k / n:.4f} "
         f"diff={diff:+.4f} se={se:.4f} p={p:.4f} better={b} worse={c} verdict={verdict}"
     )
+    warn_reach_field("candidate", args.candidate, cand_rows, shared, args.target)
+    warn_reach_field("control", args.control, ctrl_rows, shared, args.target)
+    print(moves_line(args.label, args.target, (cand_rows, ctrl_rows), shared, args.horizons))
     return 0
 
 
