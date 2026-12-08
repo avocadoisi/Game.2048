@@ -3746,42 +3746,28 @@ pub fn parsePoolHash(text: []const u8) ?u64 {
     return std.fmt.parseInt(u64, hex, 16) catch null;
 }
 
-const PoolHashRequirement = struct {
-    /// The demanded hash; null when the variable is unset.
+pub const PoolHashRequirement = struct {
+    /// The demanded hash; null when the caller demands none.
     hash: ?u64 = null,
-    /// The variable is set but unusable: not a hash, or the environment could not be read.
+    /// The caller read a value it cannot honour, so no pool can satisfy it.
     invalid: bool = false,
 };
 
-fn requirementOf(text: []const u8) PoolHashRequirement {
-    const hash = parsePoolHash(text) orelse return .{ .invalid = true };
+/// `GAME2048_REQUIRE_POOL_HASH` as a requirement. The library never reads the environment itself
+/// (Zig 0.17 has no accessor a library can call; `std.process.Init` owns it), so the caller passes
+/// the value in.
+pub fn poolRequirement(text: ?[]const u8) PoolHashRequirement {
+    const value = text orelse return .{};
+    const hash = parsePoolHash(value) orelse return .{ .invalid = true };
     return .{ .hash = hash };
 }
 
-/// The weight-file hash a caller demands from the pool it loads. Zig 0.17 has no environment
-/// accessor a library can call — `std.process.Init` owns it, and `std.c` does not compile in this
-/// repo's non-libc Linux build — so the process environment is read from the platform's own source.
-fn poolHashRequirement(io: std.Io, gpa: std.mem.Allocator) PoolHashRequirement {
-    const name = "GAME2048_REQUIRE_POOL_HASH";
-    if (comptime @import("builtin").os.tag.isDarwin()) {
-        const raw = std.c.environ;
-        var count: usize = 0;
-        while (raw[count] != null) : (count += 1) {}
-        const environ: std.process.Environ = .{ .block = .{ .slice = raw[0..count :null] } };
-        const text = environ.getPosix(name) orelse return .{};
-        return requirementOf(text);
-    }
-    if (comptime @import("builtin").os.tag == .linux) {
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, "/proc/self/environ", gpa, .limited(1 << 22)) catch return .{ .invalid = true };
-        defer gpa.free(raw);
-        var entries = std.mem.splitScalar(u8, raw, 0);
-        while (entries.next()) |entry| {
-            if (entry.len <= name.len or !std.mem.startsWith(u8, entry, name) or entry[name.len] != '=') continue;
-            return requirementOf(entry[name.len + 1 ..]);
-        }
-        return .{};
-    }
-    return .{};
+/// Whether a pool whose record is `record` may be used under `required`. An unusable requirement
+/// refuses every pool: reading it as "no requirement" would run the eval on any generation's pool.
+pub fn poolRefused(record: ?Provenance, required: PoolHashRequirement) bool {
+    if (required.invalid) return true;
+    const expected = required.hash orelse return false;
+    return !poolHashAccepted(record, expected);
 }
 
 fn decodeProvenance(bytes: []const u8) !Provenance {
@@ -3840,10 +3826,6 @@ pub const Dump = struct {
     provenance: ?Provenance = null,
     /// Set by whoever records the pool: without it `save` writes a v1 file.
     recorder: ?Recorder = null,
-    /// `GAME2048_REQUIRE_POOL_HASH` as `load` resolved it; `rungBoards` refuses a pool that fails it.
-    required_hash: ?u64 = null,
-    /// That variable is set but unusable, so `rungBoards` cannot honour it.
-    required_hash_invalid: bool = false,
 
     /// Record `board` when its max tile reached `dump_min_tile`; shallower boards are ignored.
     pub fn offer(self: *Dump, board: Board) void {
@@ -3901,8 +3883,8 @@ pub const Dump = struct {
     /// Every stored board whose max tile is the ladder rung `rung`, copied into `out` in pool order.
     /// Rungs 1024 / 2048 / 4096 need an exact max tile; `8192` means "8192 or deeper", because the deep
     /// pool's third bucket holds every board above 4096 (#494). Returns how many were written.
-    pub fn rungBoards(self: *const Dump, rung: core.Tile, out: []Board) usize {
-        self.reportProvenance();
+    pub fn rungBoards(self: *const Dump, rung: core.Tile, out: []Board, required: PoolHashRequirement) usize {
+        self.reportProvenance(required);
         var n: usize = 0;
         for (self.shallow_entries[0..self.shallow_count]) |*entry| n = self.pushRung(rung, decodeBoard(entry), out, n);
         for (self.mid_entries[0..self.mid_count]) |*entry| n = self.pushRung(rung, decodeBoard(entry), out, n);
@@ -3911,10 +3893,11 @@ pub const Dump = struct {
     }
 
     /// One line on the pool an eval is about to start from, and the refusal when the pool does not
-    /// meet `GAME2048_REQUIRE_POOL_HASH`. The refusal ends the process: the eval path that calls
-    /// this only prints an error and returns 0, so a pool from another generation has to stop here.
+    /// meet the hash the caller demanded (`GAME2048_REQUIRE_POOL_HASH`). The refusal ends the process:
+    /// the eval path that calls this only prints an error and returns 0, so a pool from another
+    /// generation has to stop here.
     /// A test build says nothing, because `zig build` fails a test step whose binary writes to stderr.
-    fn reportProvenance(self: *const Dump) void {
+    fn reportProvenance(self: *const Dump, required: PoolHashRequirement) void {
         if (@import("builtin").is_test) return;
         if (self.provenance) |record| {
             std.debug.print("pool provenance: v{d} entry={d} weights={x:0>16} seed={d} variant={s} games={d} min_tile={d} risk_min_tile={d} risk_max_empties={d} buckets={d}/{d}/{d} dropped={d}\n", .{
@@ -3935,12 +3918,12 @@ pub const Dump = struct {
         } else {
             std.debug.print("pool provenance: v1 none\n", .{});
         }
-        if (self.required_hash_invalid) {
-            std.debug.print("error: GAME2048_REQUIRE_POOL_HASH is not a 64-bit hex hash (or the environment could not be read); refusing the pool\n", .{});
+        if (!poolRefused(self.provenance, required)) return;
+        if (required.invalid) {
+            std.debug.print("error: GAME2048_REQUIRE_POOL_HASH is not a 64-bit hex hash; refusing the pool\n", .{});
             std.process.exit(1);
         }
-        const expected = self.required_hash orelse return;
-        if (poolHashAccepted(self.provenance, expected)) return;
+        const expected = required.hash.?;
         if (self.provenance) |record| {
             std.debug.print("error: pool weights={x:0>16} is not the required GAME2048_REQUIRE_POOL_HASH={x:0>16}; refusing the pool\n", .{ record.weights_hash, expected });
         } else {
@@ -4131,8 +4114,6 @@ pub const Dump = struct {
         self.risk_counts = .{ 0, 0, 0 };
         self.draws.store(0, .monotonic);
         self.provenance = null;
-        self.required_hash = null;
-        self.required_hash_invalid = false;
         if (bytes.len < dump_header_len) return error.DumpTooShort;
         var r = blob.Reader.init(bytes);
         if (!std.mem.eql(u8, try r.take(dump_magic.len), dump_magic)) return error.BadDumpMagic;
@@ -4155,9 +4136,6 @@ pub const Dump = struct {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(dump_header_len + dump_cap * dump_entry_len + provenance_len + 1));
         defer gpa.free(bytes);
         try self.parse(bytes);
-        const requirement = poolHashRequirement(io, gpa);
-        self.required_hash = requirement.hash;
-        self.required_hash_invalid = requirement.invalid;
     }
 };
 
@@ -7983,6 +7961,33 @@ test "the pool hash check accepts the expected hash and refuses another one" {
     try std.testing.expectEqual(@as(?u64, null), parsePoolHash("game2048"));
 }
 
+test "the caller's requirement decides which pools may be used (#416)" {
+    var record: Provenance = std.mem.zeroes(Provenance);
+    record.weights_hash = 0xdeadbeefcafe1234;
+
+    const unset = poolRequirement(null);
+    try std.testing.expect(unset.hash == null and !unset.invalid);
+    try std.testing.expect(!poolRefused(record, unset));
+    try std.testing.expect(!poolRefused(null, unset));
+
+    const demanded = poolRequirement("0xDEADBEEFCAFE1234");
+    try std.testing.expectEqual(@as(?u64, 0xdeadbeefcafe1234), demanded.hash);
+    try std.testing.expect(!demanded.invalid);
+    try std.testing.expect(!poolRefused(record, demanded));
+    // A v1 pool shows no hash, so a demanded one is never met.
+    try std.testing.expect(poolRefused(null, demanded));
+    try std.testing.expect(poolRefused(record, poolRequirement("deadbeefcafe1235")));
+
+    // A value that is not a hash can never be met, so it refuses every pool instead of reading as
+    // "no requirement".
+    for ([_][]const u8{ "", "0x", "game2048" }) |text| {
+        const unusable = poolRequirement(text);
+        try std.testing.expect(unusable.hash == null and unusable.invalid);
+        try std.testing.expect(poolRefused(record, unusable));
+        try std.testing.expect(poolRefused(null, unusable));
+    }
+}
+
 test "the weights hash is fnv1a over the encoded weight file" {
     try std.testing.expectEqual(@as(u64, 0xcbf29ce484222325), fnv1a64(""));
     try std.testing.expectEqual(@as(u64, 0xaf63dc4c8601ec8c), fnv1a64("a"));
@@ -10052,14 +10057,14 @@ test "rungBoards picks one rung out of every pool class (#494)" {
     buffer.offerRisk(over);
 
     var out: [8]Board = undefined;
-    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(1024, &out));
-    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(2048, &out));
-    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(4096, &out));
-    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(8192, &out));
-    try std.testing.expectEqual(@as(usize, 0), buffer.rungBoards(512, &out));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(1024, &out, .{}));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(2048, &out, .{}));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(4096, &out, .{}));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(8192, &out, .{}));
+    try std.testing.expectEqual(@as(usize, 0), buffer.rungBoards(512, &out, .{}));
     // Exact tile only: the 4096 board is not a rung-8192 start, the 16384 board is a rung-16384 one.
     try std.testing.expectEqual(@as(core.Tile, 8192), core.maxTile(out[0]));
-    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(16384, &out));
+    try std.testing.expectEqual(@as(usize, 1), buffer.rungBoards(16384, &out, .{}));
     try std.testing.expectEqual(@as(core.Tile, 16384), core.maxTile(out[0]));
 }
 
