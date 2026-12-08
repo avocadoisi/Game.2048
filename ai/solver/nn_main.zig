@@ -1765,6 +1765,209 @@ const PairWork = struct {
     }
 };
 
+const PairPhase = struct {
+    init: std.process.Init,
+    args: []const [:0]const u8,
+    spec: VariantSpec,
+    kind: PairKind,
+    variant: []const u8,
+    games: usize,
+    eval_seed: u64,
+    eval_value: nn.Value,
+    net: *const nn.Net,
+    net32: *const nn.Net32,
+    opts: nn.Options,
+    leaf_mode: nn.Mode,
+    extended_time: bool,
+    pair_legacy: bool,
+    pair_threads: usize,
+};
+
+/// The `pair` / `pairw` / `pairleaf` / `pairesn` / `pairrow` phase, lifted out of `main` (#444).
+/// Everything it touches comes in through `PairPhase`, so `main` keeps read -> build -> run.
+fn runPairPhase(p: PairPhase) !void {
+
+    // Paired comparison: play one game with A (`deep`), then replay the same spawns with B
+    // (`deep3`), so both see identical tiles. The per-game difference has much less noise than two
+    // independent runs. Opt-in with p.variant `pair` (train_games 0, eval as usual).
+    // A second p.net.*, so `pairw` can put a candidate file against the reference on the same spawns.
+    var net_b: nn.Net = undefined;
+    var net32_b: nn.Net32 = undefined;
+    var pair_ens: nn.Pair = undefined;
+    var pair_ens32: nn.Pair32 = undefined;
+    const pair_b_value: nn.Value = if (p.spec.pair == .weights or p.spec.pair == .ens) blk: {
+        // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
+        if (p.args.len <= 11) {
+            std.debug.print("{s} needs the second weights path after the `-` par slot\n{s}", .{ p.variant, usage });
+            return;
+        }
+        try nn.load(&net_b, p.init.io, p.init.gpa, p.args[11]);
+        if (comptime nn.f32_weights) {
+            net32_b = nn.toF32(&net_b);
+            if (p.spec.pair == .ens) {
+                pair_ens32 = .{ .a = if (p.eval_value == .f32) p.eval_value.f32 else &net32_b, .b = &net32_b };
+                break :blk .{ .pair32 = &pair_ens32 };
+            }
+            break :blk .{ .f32 = &net32_b };
+        }
+        if (p.spec.pair == .ens) {
+            pair_ens = .{ .a = if (p.eval_value == .single) p.eval_value.single else &p.net.*, .b = &net_b };
+            break :blk .{ .pair = &pair_ens };
+        }
+        break :blk .{ .single = &net_b };
+    } else p.eval_value;
+    var pair_spec_a: ?NnEvalRow = null;
+    var pair_spec_b: ?NnEvalRow = null;
+    var pair_name_a: []const u8 = "";
+    var pair_name_b: []const u8 = "";
+    if (p.spec.pair == .rows) {
+        if (p.args.len <= 12) {
+            std.debug.print("pairrow needs two eval row indices after the `-` par slot (e.g. `- 15 17`)\n{s}", .{usage});
+            return;
+        }
+        const row_a = parsePairRow(p.args[11]) orelse {
+            std.debug.print("pairrow row A must be an eval row index, got `{s}`\n{s}", .{ p.args[11], usage });
+            return;
+        };
+        const row_b = parsePairRow(p.args[12]) orelse {
+            std.debug.print("pairrow row B must be an eval row index, got `{s}`\n{s}", .{ p.args[12], usage });
+            return;
+        };
+        if (row_a >= all_rows.len or row_b >= all_rows.len) {
+            std.debug.print("pairrow rows must be 0..{d}, got {d} and {d}\n{s}", .{ all_rows.len - 1, row_a, row_b, usage });
+            return;
+        }
+        pair_name_a = all_rows[row_a].name;
+        pair_name_b = all_rows[row_b].name;
+        pair_spec_a = switch (all_rows[row_a].spec) {
+            .nn => |nn_spec| nn_spec,
+            .expectimax => {
+                std.debug.print("pairrow row {d} ({s}) is not an NN search row\n{s}", .{ row_a, pair_name_a, usage });
+                return;
+            },
+        };
+        pair_spec_b = switch (all_rows[row_b].spec) {
+            .nn => |nn_spec| nn_spec,
+            .expectimax => {
+                std.debug.print("pairrow row {d} ({s}) is not an NN search row\n{s}", .{ row_b, pair_name_b, usage });
+                return;
+            },
+        };
+    }
+    // One tape per pair, not one shared buffer: a worker must be able to record without another
+    // worker rewriting the spawns under it (#423).
+    const tape_cap = 20_000;
+    const spawns = try p.init.gpa.alloc(nn.Spawn, tape_cap * p.games);
+    defer p.init.gpa.free(spawns);
+    const outcomes = try p.init.gpa.alloc(PairOutcome, p.games);
+    defer p.init.gpa.free(outcomes);
+    const diffs = try p.init.gpa.alloc(f64, p.games);
+    defer p.init.gpa.free(diffs);
+    var pair_rng = std.Random.DefaultPrng.init(p.eval_seed);
+    var a_reach_16384: usize = 0;
+    var b_reach_16384: usize = 0;
+    var a_post_score: u64 = 0;
+    var b_post_score: u64 = 0;
+    var a_post_moves: u64 = 0;
+    var b_post_moves: u64 = 0;
+    var a_rerank_checks: u64 = 0;
+    var b_rerank_checks: u64 = 0;
+    var a_rerank_changes: u64 = 0;
+    var b_rerank_changes: u64 = 0;
+    const start_pair = std.Io.Clock.awake.now(p.init.io);
+    var a_ns: u64 = 0;
+    var b_ns: u64 = 0;
+    var a_moves: u64 = 0;
+    var b_moves: u64 = 0;
+    var a_score: u64 = 0;
+    var b_score: u64 = 0;
+    var a_leaves: u64 = 0;
+    var b_leaves: u64 = 0;
+    var a_reach_8192: usize = 0;
+    var b_reach_8192: usize = 0;
+    const sides = PairCtx{
+        .kind = p.kind,
+        .value = p.eval_value,
+        .b_value = pair_b_value,
+        .opts = p.opts,
+        .leaf_mode = p.leaf_mode,
+        .row_a = pair_spec_a,
+        .row_b = pair_spec_b,
+        .name_a = pair_name_a,
+        .name_b = pair_name_b,
+        .extended_time = p.extended_time,
+        .io = p.init.io,
+    };
+    // The pair phase is the only parallel phase running now, so the workers can be set for it.
+    if (p.pair_legacy) {
+        std.debug.print("pair seeds: legacy single stream, one thread (#423 opt-in)\n", .{});
+        for (0..p.games) |i| {
+            outcomes[i] = runPair(sides, i, spawns[0..tape_cap], pair_rng.random(), pair_rng.random());
+        }
+    } else {
+        const saved_threads = parallel.thread_limit;
+        const workers = @min(if (p.pair_threads != 0) p.pair_threads else saved_threads, p.games);
+        if (p.pair_threads != 0) parallel.thread_limit = p.pair_threads;
+        parallel.map(PairOutcome, outcomes, PairWork{ .sides = sides, .eval_seed = p.eval_seed, .spawns = spawns, .cap = tape_cap }, PairWork.run);
+        parallel.thread_limit = saved_threads;
+        std.debug.print("pair seeds: per pair from (seed, pair index), {d} thread(s)\n", .{workers});
+    }
+    for (outcomes, 0..) |outcome, i| {
+        const run = switch (outcome) {
+            .ok => |r| r,
+            .failed => |err| return err,
+        };
+        const a = run.a;
+        const b = run.b;
+        diffs[i] = @as(f64, @floatFromInt(b.play.score)) - @as(f64, @floatFromInt(a.play.score));
+        a_ns += a.ns;
+        b_ns += b.ns;
+        a_moves += a.play.moves;
+        b_moves += b.play.moves;
+        a_score += a.play.score;
+        b_score += b.play.score;
+        a_leaves += a.play.leaves;
+        b_leaves += b.play.leaves;
+        if (a.play.max_tile >= 8192) a_reach_8192 += 1;
+        if (b.play.max_tile >= 8192) b_reach_8192 += 1;
+        if (a.play.max_tile >= 16384) a_reach_16384 += 1;
+        if (b.play.max_tile >= 16384) b_reach_16384 += 1;
+        a_post_score += a.play.post_8192_score;
+        b_post_score += b.play.post_8192_score;
+        a_post_moves += a.play.post_8192_moves;
+        b_post_moves += b.play.post_8192_moves;
+        a_rerank_checks += a.play.rerank_checks;
+        b_rerank_checks += b.play.rerank_checks;
+        a_rerank_changes += a.play.rerank_changes;
+        b_rerank_changes += b.play.rerank_changes;
+        if (p.kind == .rows) {
+            const a_ms = @as(f64, @floatFromInt(a.ns)) / 1e6 / @as(f64, @floatFromInt(a.play.moves));
+            const b_ms = @as(f64, @floatFromInt(b.ns)) / 1e6 / @as(f64, @floatFromInt(b.play.moves));
+            std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0} A={d:.2} ms/move B={d:.2} ms/move\n", .{ i, a.play.score, a.play.moves, b.play.score, b.play.moves, diffs[i], a_ms, b_ms });
+        } else {
+            std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0}\n", .{ i, a.play.score, a.play.moves, b.play.score, b.play.moves, diffs[i] });
+        }
+    }
+    const st = nn.pairStats(diffs);
+    const elapsed = start_pair.durationTo(std.Io.Clock.awake.now(p.init.io)).toNanoseconds();
+    std.debug.print("pair A vs B: games={d} mean diff={d:.1} ± {d:.1} (stderr) better={d} worse={d} elapsed={d:.1} s\n", .{ st.games, st.mean, st.stderr, st.better, st.worse, @as(f64, @floatFromInt(elapsed)) / 1e9 });
+    if (p.kind == .rows) {
+        const n: f64 = @floatFromInt(p.games);
+        const a_ms = @as(f64, @floatFromInt(a_ns)) / 1e6 / @as(f64, @floatFromInt(a_moves));
+        const b_ms = @as(f64, @floatFromInt(b_ns)) / 1e6 / @as(f64, @floatFromInt(b_moves));
+        const a_lpm = @as(f64, @floatFromInt(a_leaves)) / @as(f64, @floatFromInt(a_moves));
+        const b_lpm = @as(f64, @floatFromInt(b_leaves)) / @as(f64, @floatFromInt(b_moves));
+        const a_reachers: f64 = @floatFromInt(a_reach_8192);
+        const b_reachers: f64 = @floatFromInt(b_reach_8192);
+        const a_post_score_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_score)) / a_reachers;
+        const b_post_score_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_score)) / b_reachers;
+        const a_post_moves_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_moves)) / a_reachers;
+        const b_post_moves_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_moves)) / b_reachers;
+        std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, p.games, a_reach_16384, p.games, a_post_score_avg, a_post_moves_avg, a_rerank_changes, a_rerank_checks, a_lpm, a_ms });
+        std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, p.games, b_reach_16384, p.games, b_post_score_avg, b_post_moves_avg, b_rerank_changes, b_rerank_checks, b_lpm, b_ms });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     // `zig build nn` without `--` used to run the defaults (2000 games, write weights_path = the shipped
@@ -2199,188 +2402,24 @@ pub fn main(init: std.process.Init) !void {
         net32 = nn.toF32(&net);
         break :blk .{ .f32 = &net32 };
     } else .{ .single = &net };
-
-    // Paired comparison: play one game with A (`deep`), then replay the same spawns with B
-    // (`deep3`), so both see identical tiles. The per-game difference has much less noise than two
-    // independent runs. Opt-in with variant `pair` (train_games 0, eval as usual).
-    // A second net, so `pairw` can put a candidate file against the reference on the same spawns.
-    var net_b: nn.Net = undefined;
-    var net32_b: nn.Net32 = undefined;
-    var pair_ens: nn.Pair = undefined;
-    var pair_ens32: nn.Pair32 = undefined;
-    const pair_b_value: nn.Value = if (spec.pair == .weights or spec.pair == .ens) blk: {
-        // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
-        if (args.len <= 11) {
-            std.debug.print("{s} needs the second weights path after the `-` par slot\n{s}", .{ variant, usage });
-            return;
-        }
-        try nn.load(&net_b, init.io, init.gpa, args[11]);
-        if (comptime nn.f32_weights) {
-            net32_b = nn.toF32(&net_b);
-            if (spec.pair == .ens) {
-                pair_ens32 = .{ .a = if (eval_value == .f32) eval_value.f32 else &net32_b, .b = &net32_b };
-                break :blk .{ .pair32 = &pair_ens32 };
-            }
-            break :blk .{ .f32 = &net32_b };
-        }
-        if (spec.pair == .ens) {
-            pair_ens = .{ .a = if (eval_value == .single) eval_value.single else &net, .b = &net_b };
-            break :blk .{ .pair = &pair_ens };
-        }
-        break :blk .{ .single = &net_b };
-    } else eval_value;
-    var pair_spec_a: ?NnEvalRow = null;
-    var pair_spec_b: ?NnEvalRow = null;
-    var pair_name_a: []const u8 = "";
-    var pair_name_b: []const u8 = "";
-    if (spec.pair == .rows) {
-        if (args.len <= 12) {
-            std.debug.print("pairrow needs two eval row indices after the `-` par slot (e.g. `- 15 17`)\n{s}", .{usage});
-            return;
-        }
-        const row_a = parsePairRow(args[11]) orelse {
-            std.debug.print("pairrow row A must be an eval row index, got `{s}`\n{s}", .{ args[11], usage });
-            return;
-        };
-        const row_b = parsePairRow(args[12]) orelse {
-            std.debug.print("pairrow row B must be an eval row index, got `{s}`\n{s}", .{ args[12], usage });
-            return;
-        };
-        if (row_a >= all_rows.len or row_b >= all_rows.len) {
-            std.debug.print("pairrow rows must be 0..{d}, got {d} and {d}\n{s}", .{ all_rows.len - 1, row_a, row_b, usage });
-            return;
-        }
-        pair_name_a = all_rows[row_a].name;
-        pair_name_b = all_rows[row_b].name;
-        pair_spec_a = switch (all_rows[row_a].spec) {
-            .nn => |nn_spec| nn_spec,
-            .expectimax => {
-                std.debug.print("pairrow row {d} ({s}) is not an NN search row\n{s}", .{ row_a, pair_name_a, usage });
-                return;
-            },
-        };
-        pair_spec_b = switch (all_rows[row_b].spec) {
-            .nn => |nn_spec| nn_spec,
-            .expectimax => {
-                std.debug.print("pairrow row {d} ({s}) is not an NN search row\n{s}", .{ row_b, pair_name_b, usage });
-                return;
-            },
-        };
-    }
     if (spec.pair) |pair_kind| {
-        const pair_games = eval_games * seed_ranges;
-        // One tape per pair, not one shared buffer: a worker must be able to record without another
-        // worker rewriting the spawns under it (#423).
-        const tape_cap = 20_000;
-        const spawns = try init.gpa.alloc(nn.Spawn, tape_cap * pair_games);
-        defer init.gpa.free(spawns);
-        const outcomes = try init.gpa.alloc(PairOutcome, pair_games);
-        defer init.gpa.free(outcomes);
-        const diffs = try init.gpa.alloc(f64, pair_games);
-        defer init.gpa.free(diffs);
-        var pair_rng = std.Random.DefaultPrng.init(eval_seed);
-        var a_reach_16384: usize = 0;
-        var b_reach_16384: usize = 0;
-        var a_post_score: u64 = 0;
-        var b_post_score: u64 = 0;
-        var a_post_moves: u64 = 0;
-        var b_post_moves: u64 = 0;
-        var a_rerank_checks: u64 = 0;
-        var b_rerank_checks: u64 = 0;
-        var a_rerank_changes: u64 = 0;
-        var b_rerank_changes: u64 = 0;
-        const start_pair = std.Io.Clock.awake.now(init.io);
-        var a_ns: u64 = 0;
-        var b_ns: u64 = 0;
-        var a_moves: u64 = 0;
-        var b_moves: u64 = 0;
-        var a_score: u64 = 0;
-        var b_score: u64 = 0;
-        var a_leaves: u64 = 0;
-        var b_leaves: u64 = 0;
-        var a_reach_8192: usize = 0;
-        var b_reach_8192: usize = 0;
-        const sides = PairCtx{
+        try runPairPhase(.{
+            .init = init,
+            .args = args,
+            .spec = spec,
             .kind = pair_kind,
-            .value = eval_value,
-            .b_value = pair_b_value,
+            .variant = variant,
+            .games = eval_games * seed_ranges,
+            .eval_seed = eval_seed,
+            .eval_value = eval_value,
+            .net = &net,
+            .net32 = if (comptime nn.f32_weights) &net32 else undefined,
             .opts = opts,
             .leaf_mode = leaf_mode,
-            .row_a = pair_spec_a,
-            .row_b = pair_spec_b,
-            .name_a = pair_name_a,
-            .name_b = pair_name_b,
             .extended_time = extended_time,
-            .io = init.io,
-        };
-        // The pair phase is the only parallel phase running now, so the workers can be set for it.
-        if (env.pair_legacy) {
-            std.debug.print("pair seeds: legacy single stream, one thread (#423 opt-in)\n", .{});
-            for (0..pair_games) |i| {
-                outcomes[i] = runPair(sides, i, spawns[0..tape_cap], pair_rng.random(), pair_rng.random());
-            }
-        } else {
-            const saved_threads = parallel.thread_limit;
-            const workers = @min(if (env.pair_threads != 0) env.pair_threads else saved_threads, pair_games);
-            if (env.pair_threads != 0) parallel.thread_limit = env.pair_threads;
-            parallel.map(PairOutcome, outcomes, PairWork{ .sides = sides, .eval_seed = eval_seed, .spawns = spawns, .cap = tape_cap }, PairWork.run);
-            parallel.thread_limit = saved_threads;
-            std.debug.print("pair seeds: per pair from (seed, pair index), {d} thread(s)\n", .{workers});
-        }
-        for (outcomes, 0..) |outcome, i| {
-            const run = switch (outcome) {
-                .ok => |r| r,
-                .failed => |err| return err,
-            };
-            const a = run.a;
-            const b = run.b;
-            diffs[i] = @as(f64, @floatFromInt(b.play.score)) - @as(f64, @floatFromInt(a.play.score));
-            a_ns += a.ns;
-            b_ns += b.ns;
-            a_moves += a.play.moves;
-            b_moves += b.play.moves;
-            a_score += a.play.score;
-            b_score += b.play.score;
-            a_leaves += a.play.leaves;
-            b_leaves += b.play.leaves;
-            if (a.play.max_tile >= 8192) a_reach_8192 += 1;
-            if (b.play.max_tile >= 8192) b_reach_8192 += 1;
-            if (a.play.max_tile >= 16384) a_reach_16384 += 1;
-            if (b.play.max_tile >= 16384) b_reach_16384 += 1;
-            a_post_score += a.play.post_8192_score;
-            b_post_score += b.play.post_8192_score;
-            a_post_moves += a.play.post_8192_moves;
-            b_post_moves += b.play.post_8192_moves;
-            a_rerank_checks += a.play.rerank_checks;
-            b_rerank_checks += b.play.rerank_checks;
-            a_rerank_changes += a.play.rerank_changes;
-            b_rerank_changes += b.play.rerank_changes;
-            if (pair_kind == .rows) {
-                const a_ms = @as(f64, @floatFromInt(a.ns)) / 1e6 / @as(f64, @floatFromInt(a.play.moves));
-                const b_ms = @as(f64, @floatFromInt(b.ns)) / 1e6 / @as(f64, @floatFromInt(b.play.moves));
-                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0} A={d:.2} ms/move B={d:.2} ms/move\n", .{ i, a.play.score, a.play.moves, b.play.score, b.play.moves, diffs[i], a_ms, b_ms });
-            } else {
-                std.debug.print("pair {d}: A={d} ({d}) B={d} ({d}) diff={d:.0}\n", .{ i, a.play.score, a.play.moves, b.play.score, b.play.moves, diffs[i] });
-            }
-        }
-        const st = nn.pairStats(diffs);
-        const elapsed = start_pair.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
-        std.debug.print("pair A vs B: games={d} mean diff={d:.1} ± {d:.1} (stderr) better={d} worse={d} elapsed={d:.1} s\n", .{ st.games, st.mean, st.stderr, st.better, st.worse, @as(f64, @floatFromInt(elapsed)) / 1e9 });
-        if (pair_kind == .rows) {
-            const n: f64 = @floatFromInt(pair_games);
-            const a_ms = @as(f64, @floatFromInt(a_ns)) / 1e6 / @as(f64, @floatFromInt(a_moves));
-            const b_ms = @as(f64, @floatFromInt(b_ns)) / 1e6 / @as(f64, @floatFromInt(b_moves));
-            const a_lpm = @as(f64, @floatFromInt(a_leaves)) / @as(f64, @floatFromInt(a_moves));
-            const b_lpm = @as(f64, @floatFromInt(b_leaves)) / @as(f64, @floatFromInt(b_moves));
-            const a_reachers: f64 = @floatFromInt(a_reach_8192);
-            const b_reachers: f64 = @floatFromInt(b_reach_8192);
-            const a_post_score_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_score)) / a_reachers;
-            const b_post_score_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_score)) / b_reachers;
-            const a_post_moves_avg = if (a_reach_8192 == 0) 0 else @as(f64, @floatFromInt(a_post_moves)) / a_reachers;
-            const b_post_moves_avg = if (b_reach_8192 == 0) 0 else @as(f64, @floatFromInt(b_post_moves)) / b_reachers;
-            std.debug.print("pairrow A={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_a, @as(f64, @floatFromInt(a_score)) / n, a_reach_8192, pair_games, a_reach_16384, pair_games, a_post_score_avg, a_post_moves_avg, a_rerank_changes, a_rerank_checks, a_lpm, a_ms });
-            std.debug.print("pairrow B={s}: avg={d:.1} reach8192={d}/{d} reach16384={d}/{d} post8192={d:.1} score/{d:.1} moves rerank={d}/{d} leaves/move={d:.1} ms/move={d:.2}\n", .{ pair_name_b, @as(f64, @floatFromInt(b_score)) / n, b_reach_8192, pair_games, b_reach_16384, pair_games, b_post_score_avg, b_post_moves_avg, b_rerank_changes, b_rerank_checks, b_lpm, b_ms });
-        }
+            .pair_legacy = env.pair_legacy,
+            .pair_threads = env.pair_threads,
+        });
         return;
     }
     const EvalCtx = struct { vfn: nn.Value, spec: EvalRowSpec, eval_seed: u64, opts: nn.Options, starts: ?[]const core.Board, banked: ?[]const u32, stop_at_tile: core.Tile };
