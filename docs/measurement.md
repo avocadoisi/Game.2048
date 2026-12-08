@@ -24,6 +24,29 @@ The reported number is the *tail* score: the mean score accumulated after the se
 Two traps: `GAME2048_EVAL_RUNG=0` is an error (leave the env unset for a full game), and `nn`'s arg 12 is
 an eval-row filter, not a training knob.
 
+## Start census (#414): what the 70/30 recipe actually starts from
+
+`GAME2048_START_STATS=1` counts every realized training start into a `(band, max tile, empty cells)`
+histogram and prints it after the run. The bands are the recipe's own classes — `risk` (deep pool,
+2048/4096/8192+ and 1..6 empty cells), `mid` (1024..2048, 7..8), `shallow` (512..1024, 9..13) and
+`opening` — and the tile slot is log2 of the start board's max tile.
+
+| line | meaning |
+| --- | --- |
+| `METRIC start_band_<band>=n` | starts of that class |
+| `METRIC start_share_<band>=f` | its share of every start, 0..1 |
+| `METRIC start_configured_risk/shallow=f` | the shares the options asked for |
+| `METRIC start_risk_draws/redraws/fallbacks=n` | deep draws, extra draws they needed, draws that gave up |
+| `METRIC start_<band>_<tile>_<empties>=n` | one cell of the histogram |
+
+The point is `risk` and the deep pool's tile mix: a start share of 70% is only 70% of *games*, and the
+pool is thin at 8192, so `GAME2048_RISK_MIN_TILE` can redraw up to `risk_min_tries` times and then fall
+back to any deep board. The counters separate "the draw needed a second look" from "the pool had nothing
+at that tile", which a bare share cannot. The census draws nothing from any rng, so a seed's start stream
+is identical with the knob on or off; `.auto/measure.sh` sets it for the candidate arm only, which keeps
+the control cache keys of earlier screens usable, and `.auto/checks.sh` fails when the realized
+risk/mid-depth shares are more than 2pp from `start_configured_*` (5000 games: ~3σ of the 70/30 binomial).
+
 ## Staged gates (#495): `scripts/stage-eval.sh`
 
 `2048:40` -> `4096:160` -> `8192:160` -> optional `full:320`, each an exact McNemar test between two

@@ -3973,13 +3973,29 @@ pub const Dump = struct {
     /// instead of looping; with `risk_min_tile == 0` no extra draw happens and every older seed is
     /// bit-identical.
     pub fn drawRisk(self: *Dump, rng: std.Random) Board {
-        if (risk_min_tile == 0) return self.drawRiskOnce(rng);
+        const counted = start_stats;
+        if (risk_min_tile == 0) {
+            const board = self.drawRiskOnce(rng);
+            if (counted) _ = start_risk_draws.fetchAdd(1, .monotonic);
+            return board;
+        }
         var fallback: Board = undefined;
         var tries: usize = 0;
         while (tries < risk_min_tries) : (tries += 1) {
             const board = self.drawRiskOnce(rng);
             fallback = board;
-            if (core.maxTile(board) >= risk_min_tile) return board;
+            if (core.maxTile(board) >= risk_min_tile) {
+                if (counted) {
+                    _ = start_risk_draws.fetchAdd(1, .monotonic);
+                    _ = start_risk_redraws.fetchAdd(tries, .monotonic);
+                }
+                return board;
+            }
+        }
+        if (counted) {
+            _ = start_risk_draws.fetchAdd(1, .monotonic);
+            _ = start_risk_redraws.fetchAdd(risk_min_tries, .monotonic);
+            _ = start_risk_fallbacks.fetchAdd(1, .monotonic);
         }
         return fallback;
     }
@@ -4660,6 +4676,115 @@ fn tdTerminalUpdate(net: *Net, cache: *Cache, p: Pick, spawned: GameState, lr: f
     return target;
 }
 
+/// Opt-in census of the boards the start mix actually starts from (#414), enabled by
+/// `GAME2048_START_STATS=1`. The recipe names shares (70% deep, 30% mid-depth), but the boards the net
+/// learns from are what the pool realized: the deep pool is thin at 8192 and `drawRisk` may redraw or
+/// fall back. Counting draws nothing from any rng, so every seed's start stream stays bit-identical.
+pub var start_stats: bool = false;
+
+/// The four classes a training start comes from, in the order the mix draws them.
+pub const StartBand = enum { opening, shallow, mid, risk };
+pub const start_band_count = std.enums.values(StartBand).len;
+/// Max-tile slots hold log2(tile): 1 for a 2 up to 16 for a 65536, and 0 for a board with no tile.
+pub const start_tile_slots = 17;
+const start_empties_slots = core.BoardCellCount;
+
+/// `[band][log2(max tile)][empty cells]`, atomic because `par` starts the games on worker threads.
+pub var start_counts: [start_band_count][start_tile_slots][start_empties_slots]std.atomic.Value(u64) = @splat(@splat(@splat(std.atomic.Value(u64).init(0))));
+/// Deep-start draws, how many extra draws they needed, and how many ended in `drawRisk`'s fallback.
+pub var start_risk_draws: std.atomic.Value(u64) = .init(0);
+pub var start_risk_redraws: std.atomic.Value(u64) = .init(0);
+pub var start_risk_fallbacks: std.atomic.Value(u64) = .init(0);
+
+/// One realized start. `band` is the class the draw asked for; the histogram counts the board the run
+/// plays, so a drawn mid-depth board whose spawn leaves 6 empty cells is still filed under `mid`: the
+/// label answers "what did the recipe hand the trainer", not "which pool would hold it".
+fn recordStart(board: Board, band: StartBand) void {
+    if (!start_stats) return;
+    const max = core.maxTile(board);
+    const tile: usize = if (max == 0) 0 else @min(@as(usize, std.math.log2_int(core.Tile, max)), start_tile_slots - 1);
+    const empties: usize = @min(countEmpty(board), start_empties_slots - 1);
+    _ = start_counts[@backingInt(band)][tile][empties].fetchAdd(1, .monotonic);
+}
+
+/// Counters reset for a test that asserts a census; the process-wide counters are otherwise written once.
+pub fn resetStartStats() void {
+    for (&start_counts) |*band| for (band) |*tile| for (tile) |*slot| slot.store(0, .monotonic);
+    start_risk_draws.store(0, .monotonic);
+    start_risk_redraws.store(0, .monotonic);
+    start_risk_fallbacks.store(0, .monotonic);
+}
+
+pub fn startBandTotal(band: StartBand) u64 {
+    var total: u64 = 0;
+    for (start_counts[@backingInt(band)]) |tile| for (tile) |slot| {
+        total += slot.load(.monotonic);
+    };
+    return total;
+}
+
+/// Every recorded start, over every band.
+pub fn startTotal() u64 {
+    var total: u64 = 0;
+    for (std.enums.values(StartBand)) |band| total += startBandTotal(band);
+    return total;
+}
+
+/// How many starts of `band` held exactly `tile` and `empties` empty cells.
+pub fn startCellCount(band: StartBand, tile: core.Tile, empties: usize) u64 {
+    const level: usize = if (tile == 0) 0 else @min(@as(usize, std.math.log2_int(core.Tile, tile)), start_tile_slots - 1);
+    if (empties >= start_empties_slots) return 0;
+    return start_counts[@backingInt(band)][level][empties].load(.monotonic);
+}
+
+/// The census as the lines a screen reads: one share per band, the shares the recipe asked for, the
+/// deep-draw counters, and one `METRIC start_<band>_<tile>_<empties>=<n>` per non-empty cell.
+pub fn printStartStats(opts: Options) void {
+    if (!start_stats) return;
+    const total = startTotal();
+    if (total == 0) return;
+    const slice = @as(f64, @floatFromInt(total));
+    const share = struct {
+        fn of(count: u64, all: f64) f64 {
+            return @as(f64, @floatFromInt(count)) / all;
+        }
+    }.of;
+    std.debug.print("start census: {d} starts, risk {d} ({d:.1}%), mid {d} ({d:.1}%), shallow {d} ({d:.1}%), opening {d} ({d:.1}%)\n", .{
+        total,
+        startBandTotal(.risk),
+        100 * share(startBandTotal(.risk), slice),
+        startBandTotal(.mid),
+        100 * share(startBandTotal(.mid), slice),
+        startBandTotal(.shallow),
+        100 * share(startBandTotal(.shallow), slice),
+        startBandTotal(.opening),
+        100 * share(startBandTotal(.opening), slice),
+    });
+    inline for (std.enums.values(StartBand)) |band| {
+        std.debug.print("METRIC start_band_{s}={d}\nMETRIC start_share_{s}={d:.4}\n", .{
+            @tagName(band), startBandTotal(band), @tagName(band), share(startBandTotal(band), slice),
+        });
+    }
+    // What the recipe asked for, so a check compares the realization to the setting instead of to a
+    // number baked into the script. `restart` is the old all-deep family and asks for no mid-depth start.
+    const configured_risk: f64 = if (opts.restart) 1 else @as(f64, @floatFromInt(opts.restart_percent)) / 100;
+    const configured_shallow: f64 = if (opts.restart) 0 else @as(f64, @floatFromInt(opts.shallow_percent)) / 100;
+    std.debug.print("METRIC start_configured_risk={d:.2}\nMETRIC start_configured_shallow={d:.2}\n", .{ configured_risk, configured_shallow });
+    std.debug.print("METRIC start_risk_draws={d}\nMETRIC start_risk_redraws={d}\nMETRIC start_risk_fallbacks={d}\n", .{
+        start_risk_draws.load(.monotonic), start_risk_redraws.load(.monotonic), start_risk_fallbacks.load(.monotonic),
+    });
+    inline for (std.enums.values(StartBand)) |band| {
+        for (0..start_tile_slots) |level| {
+            for (0..start_empties_slots) |empties| {
+                const count = start_counts[@backingInt(band)][level][empties].load(.monotonic);
+                if (count == 0) continue;
+                const tile: core.Tile = if (level == 0) 0 else @as(core.Tile, 1) << @intCast(level);
+                std.debug.print("METRIC start_{s}_{d}_{d}={d}\n", .{ @tagName(band), tile, empties, count });
+            }
+        }
+    }
+}
+
 /// The start-mix families (`restart`/`restart_percent`/`shallow_percent`) own their own trainer, so an
 /// `nstep` must be applied *there* (see `trainGamePerMove`) instead of on the plain `trainGameNStep`
 /// path, which always starts from an empty board (#438).
@@ -4672,7 +4797,11 @@ fn shouldRestart(percent: u8, draw: u8) bool {
 }
 
 fn shallowStartState(rng: std.Random, buffer: *Dump) GameState {
-    var state = GameState{ .board = buffer.drawShallow(rng), .score = 0 };
+    const board = buffer.drawShallow(rng);
+    // The band is the drawn board's half, before the spawn: a shallow board with 9 empty cells would
+    // otherwise look like the mid band's 7..8 once the spawn removes one.
+    recordStart(board, if (isMidStart(board)) .mid else .shallow);
+    var state = GameState{ .board = board, .score = 0 };
     _ = state.spawnRandomTile(rng);
     return state;
 }
@@ -4682,9 +4811,15 @@ fn shallowStartState(rng: std.Random, buffer: *Dump) GameState {
 /// shallow_percent)` shallow, the rest an ordinary opening.
 fn mixedStartState(rng: std.Random, opts: Options) GameState {
     const draw: u8 = @intCast(rng.uintLessThan(u8, 100));
-    if (opts.restart or shouldRestart(opts.restart_percent, draw)) return restartState(rng, opts.dump.?, opts.risk_restart);
+    if (opts.restart or shouldRestart(opts.restart_percent, draw)) {
+        const state = restartState(rng, opts.dump.?, opts.risk_restart);
+        recordStart(state.board, .risk);
+        return state;
+    }
     if (@as(u16, draw) < @as(u16, opts.restart_percent) + opts.shallow_percent) return shallowStartState(rng, opts.shallow_dump.?);
-    return GameState.gameStart(rng);
+    const state = GameState.gameStart(rng);
+    recordStart(state.board, .opening);
+    return state;
 }
 
 fn trainingStartState(rng: std.Random, opts: Options) GameState {
@@ -4692,8 +4827,14 @@ fn trainingStartState(rng: std.Random, opts: Options) GameState {
     if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
         opts.restart_percent,
         if (opts.restart_percent >= 100) 0 else @intCast(rng.uintLessThan(u8, 100)),
-    ))) return restartState(rng, opts.dump.?, opts.risk_restart);
-    return GameState.gameStart(rng);
+    ))) {
+        const state = restartState(rng, opts.dump.?, opts.risk_restart);
+        recordStart(state.board, .risk);
+        return state;
+    }
+    const state = GameState.gameStart(rng);
+    recordStart(state.board, .opening);
+    return state;
 }
 
 fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Options) GameResult {
@@ -7763,6 +7904,78 @@ test "mixed starts split one draw into risk then shallow then opening" {
     try std.testing.expect(@abs(@as(i64, @intCast(risk)) - 1600) < 120);
     try std.testing.expect(@abs(@as(i64, @intCast(shallow)) - 800) < 120);
     try std.testing.expect(@abs(@as(i64, @intCast(opening)) - 1600) < 120);
+}
+
+test "the start census files each start by band, max tile and empty cells (#414)" {
+    start_stats = true;
+    defer {
+        start_stats = false;
+        resetStartStats();
+    }
+    resetStartStats();
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 4096;
+    board[core.BoardSize - 1] = @splat(0);
+    recordStart(board, .risk);
+    recordStart(board, .risk);
+    try std.testing.expectEqual(@as(u64, 2), startCellCount(.risk, 4096, core.BoardSize));
+    try std.testing.expectEqual(@as(u64, 0), startCellCount(.risk, 4096, core.BoardSize - 1));
+    try std.testing.expectEqual(@as(u64, 0), startCellCount(.risk, 8192, core.BoardSize));
+    try std.testing.expectEqual(@as(u64, 2), startBandTotal(.risk));
+    try std.testing.expectEqual(@as(u64, 2), startTotal());
+    // A start the mix did not ask for is not counted at all.
+    start_stats = false;
+    recordStart(board, .opening);
+    try std.testing.expectEqual(@as(u64, 0), startBandTotal(.opening));
+}
+
+test "the start census does not move the start stream (#414)" {
+    var buffer: Dump = .{};
+    var risk_board: Board = @splat(@splat(2));
+    risk_board[0][0] = 2048;
+    risk_board[core.BoardSize - 1][0] = 0;
+    buffer.offerRisk(risk_board);
+    buffer.offerShallow(shallowFixture(12, 1024));
+    const opts: Options = .{ .dump = &buffer, .risk_restart = true, .restart_percent = 70, .shallow_dump = &buffer, .shallow_percent = 30 };
+    var expected: [64]Board = undefined;
+    var quiet = std.Random.DefaultPrng.init(99);
+    start_stats = false;
+    for (&expected) |*board| board.* = trainingStartState(quiet.random(), opts).board;
+    start_stats = true;
+    defer {
+        start_stats = false;
+        resetStartStats();
+    }
+    resetStartStats();
+    var counted = std.Random.DefaultPrng.init(99);
+    for (expected) |board| try std.testing.expectEqual(board, trainingStartState(counted.random(), opts).board);
+    try std.testing.expectEqual(@as(u64, 64), startTotal());
+    // The 70/30 split files into the three non-opening bands and nothing is left uncounted.
+    try std.testing.expectEqual(@as(u64, 0), startBandTotal(.opening));
+    try std.testing.expect(startBandTotal(.shallow) + startBandTotal(.mid) > 0);
+}
+
+test "the deep-draw counters separate a redraw from the fallback (#414)" {
+    var buffer: Dump = .{};
+    var low: Board = @splat(@splat(2));
+    low[0][0] = 2048;
+    low[core.BoardSize - 1] = @splat(0);
+    buffer.offerRisk(low);
+    start_stats = true;
+    defer {
+        start_stats = false;
+        risk_min_tile = 0;
+        resetStartStats();
+    }
+    resetStartStats();
+    risk_min_tile = 4096;
+    var prng = std.Random.DefaultPrng.init(5);
+    // The pool holds no board above 2048, so every draw exhausts the tries and falls back: one start,
+    // eight redraws, one fallback, and the run still begins instead of looping.
+    _ = buffer.drawRisk(prng.random());
+    try std.testing.expectEqual(@as(u64, 1), start_risk_draws.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, risk_min_tries), start_risk_redraws.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), start_risk_fallbacks.load(.monotonic));
 }
 
 test "Dump writes the header and log2 cells, and load reads them back byte for byte" {

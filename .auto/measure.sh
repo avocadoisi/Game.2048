@@ -94,6 +94,10 @@ arm_run() { # arm variant
   fi
   local arm_seeds
   if [[ "$arm" == control ]]; then arm_seeds=${CONTROL_SEEDS:-}; else arm_seeds=${CANDIDATE_SEEDS:-}; fi
+  # The start census (#414) rides on the candidate only: it counts, draws nothing, and leaving it out of
+  # the control's env keeps every stored control entry reusable under its old key.
+  local -a census_env=()
+  if [[ "$arm" == candidate ]]; then census_env=(GAME2048_START_STATS=1); fi
   [[ -f "$dump" && -f "$shallow" ]]
   local tapes=${EVAL_SEEDS:-$eseed} eval_rung=${EVAL_RUNG:-2048}
   local train_log=/tmp/game2048-mix-$arm.log
@@ -151,7 +155,7 @@ arm_run() { # arm variant
       local pass pass_dump=$dump
       local pass_shallow=$shallow
       for ((pass = 1; pass <= passes; pass++)); do
-        cmd_env=(${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share")
+        cmd_env=("${census_env[@]}" ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share")
         cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart")
         if [[ $phase == record ]]; then
           cc_material_add train_env "${cmd_env[@]}"
@@ -168,7 +172,7 @@ arm_run() { # arm variant
           arm_dump=$dump
           pass_shallow=/tmp/game2048-twopass-$arm-shallow.dmp
           if [[ $phase == run ]]; then rm -f "$pass_shallow" "/tmp/game2048-twopass-$arm-deep.dmp"; fi
-          cmd_env=(${SPLIT_ENV:-} ${arm_env:-} GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT="$arm_share")
+          cmd_env=("${census_env[@]}" ${SPLIT_ENV:-} ${arm_env:-} GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT="$arm_share")
           cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 0 1 dump "$arm_replay" "$target.pass1" "$seed" - "/tmp/game2048-twopass-$arm-deep.dmp")
           if [[ $phase == record ]]; then
             cc_material_add train_env "${cmd_env[@]}"

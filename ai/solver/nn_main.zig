@@ -1487,6 +1487,12 @@ fn readBootEnv(init: std.process.Init, env: *Env) EnvStop!void {
         try envRange("GAME2048_SHALLOW_HALF weights are 0..8 and not both zero, got `{s}`\n", first <= 8 and second <= 8 and !(first == 0 and second == 0), .{half});
         nn.shallow_half_weights = .{ first, second };
     }
+    // `GAME2048_START_STATS=1` (#414): count the realized training starts into a (band, max tile,
+    // empty cells) census and print it after the run, so "70% deep / 30% mid" can be checked against
+    // what the pools actually drew. Counting draws nothing from any rng, so seeds are unchanged.
+    if (map.get("GAME2048_START_STATS")) |on| {
+        nn.start_stats = !std.mem.eql(u8, on, "0");
+    }
     if (map.get("GAME2048_ALLOW_SHIPPED_WRITE")) |on| {
         env.allow_shipped_write = !std.mem.eql(u8, on, "0");
     }
@@ -2001,6 +2007,9 @@ pub fn main(init: std.process.Init) !void {
             train_seed,
             variant_label,
         });
+        // The start census (#414): silent unless `GAME2048_START_STATS=1`, and it names the shares the
+        // recipe asked for, so a check compares the realization to the setting.
+        nn.printStartStats(opts);
         if (spec.popart != .none) std.debug.print("PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
             popart_state.mu,
             popart_state.variance(),
