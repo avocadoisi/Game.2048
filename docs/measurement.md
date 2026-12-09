@@ -155,6 +155,22 @@ and leaves 2.3×. The 40-game short check (`STAGES=4096:40`) gave the same pictu
 games play; at rung 2048 -> 4096, where every game reaches, it is 2.2× and at rung 8192 -> 16384, where
 almost none do, it is small.
 
+### Which split `parallel.map` uses (#424)
+
+`parallel.map` hands games out either as a fixed contiguous chunk per worker (`.static`) or one index at
+a time from an atomic counter (`.dynamic`). `GAME2048_MAP_MODE=dynamic` switches it for one process, so
+one command line can time both splits on the same corpus:
+
+```
+GAME2048_MAP_MODE=dynamic GAME2048_THREADS=8 zig build nn -- 0 160 1000 0 1 nn 30 ai/solver/nn_weights.bin 1 - 
+```
+
+`.static` stays the default until a measurement shows the hand-out wins; the knob exists so that
+measurement can happen without editing code. Both splits write `out[i]` for the same `i` and seed every
+game from its index, so the content is the same — on a 2-game rung-2048 run the trace lines, the scores
+and all nine eval rows were byte-identical between the modes and only `elapsed=` moved. Record `wall` and
+`CPU time` (`/usr/bin/time -l`), and the §noise law applies to any wall difference you claim.
+
 ## Chained rungs (#454): `scripts/rung-chain.sh`
 
 `P(4096) = 0.997 · c(2048->4096)`, `P(8192) = P(4096) · c(4096->8192)`, `P(16384) = P(8192) · c(8192->16384)`,

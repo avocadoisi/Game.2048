@@ -1401,6 +1401,9 @@ const Env = struct {
     pool_reservoir: bool = false,
     /// `GAME2048_POOL_SALT`: the reservoir hash salt (`null` = the run's training seed).
     pool_salt: ?u64 = null,
+    /// `GAME2048_MAP_MODE` (#424): `static` (the fixed contiguous split) or `dynamic` (one index at
+    /// a time from an atomic counter). Only a measurement sets this; `.static` stays the default.
+    map_mode: parallel.Mode = .static,
 };
 
 /// A knob (or the file it names) refused: its message is already printed, so `main` stops the run
@@ -1414,6 +1417,11 @@ fn envRefuse(comptime msg: []const u8, args: anytype) EnvStop {
 
 /// One knob's typed parse. `what` is the phrase its message names the value by, and `tail` is the
 /// text a knob appends after the message (the usage, or `""` for the knobs that print none).
+/// `GAME2048_MAP_MODE` (#424): which split `parallel.map` uses. `null` is "neither name".
+fn parseMapMode(text: []const u8) ?parallel.Mode {
+    return std.meta.stringToEnum(parallel.Mode, text);
+}
+
 fn envInt(comptime T: type, comptime name: []const u8, comptime what: []const u8, text: []const u8, tail: []const u8) EnvStop!T {
     return std.fmt.parseInt(T, text, 10) catch {
         return envRefuse("{s} must be {s}, got `{s}`\n{s}", .{ name, what, text, tail });
@@ -1467,6 +1475,13 @@ fn readBootEnv(init: std.process.Init, env: *Env) EnvStop!void {
     }
     if (map.get("GAME2048_POOL_SALT")) |salt| {
         env.pool_salt = try envInt(u64, "GAME2048_POOL_SALT", "a u64 hash salt", salt, "");
+    }
+    // #424's measuring port: the split is chosen per process so one command line can time both.
+    if (map.get("GAME2048_MAP_MODE")) |mode| {
+        env.map_mode = parseMapMode(mode) orelse
+            return envRefuse("GAME2048_MAP_MODE must be `static` or `dynamic`, got `{s}`\n", .{mode});
+        parallel.mode = env.map_mode;
+        if (env.map_mode == .dynamic) std.debug.print("map mode: dynamic hand-out (one index at a time)\n", .{});
     }
     if (map.get("GAME2048_BATCH_SIZE")) |size| {
         nn.train_batch_size_limit = @max(1, std.fmt.parseInt(usize, size, 10) catch 8);
@@ -3608,6 +3623,13 @@ test "clip puts the cap in the field its mode names (#315)" {
     const norm = try buildClip(&norm_ctx);
     try std.testing.expectEqual(@as(f64, 0.25), norm.grad_clip);
     try std.testing.expectEqual(@as(f64, 0), norm.step_clip);
+}
+
+test "the map-mode knob accepts the two splits and nothing else (#424)" {
+    try std.testing.expectEqual(parallel.Mode.static, parseMapMode("static").?);
+    try std.testing.expectEqual(parallel.Mode.dynamic, parseMapMode("dynamic").?);
+    try std.testing.expect(parseMapMode("dyn") == null);
+    try std.testing.expect(parseMapMode("") == null);
 }
 
 test "the trace line ends with the start board hash, its max tile and the reach moves (#411, #412, #410)" {
