@@ -186,6 +186,41 @@ game from its index, so the content is the same — on a 2-game rung-2048 run th
 and all nine eval rows were byte-identical between the modes and only `elapsed=` moved. Record `wall` and
 `CPU time` (`/usr/bin/time -l`), and the §noise law applies to any wall difference you claim.
 
+## The control arm is cached (#440)
+
+A screen trains and evaluates the control arm even when only the candidate changed, and the control is
+deterministic for a fixed recipe, code and pool. `.auto/measure.sh` therefore keys the control's weights
+and both tape logs by content — the build inputs behind `zig build nn`, the ambient env, the SHA-256 of
+`arm_start` / the deep pool / the shallow pool, and every word of the train and eval argv and env — and
+reuses the entry:
+
+```
+control cache: miss <key> (train_argv differs)
+control cache: hit <key> (training and evaluation skipped)
+```
+
+`CACHE=0` runs the control fresh and stores nothing; the miss line names the element that changed, so a
+stale hit is impossible by construction (an entry whose artifacts no longer hash to what it recorded is a
+miss and is never restored). `bash .auto/control-cache.sh selftest` exercises the store on synthetic
+files and trains nothing.
+
+**Short check (40 games, `ARM=control EVAL_RANGES=1`, pools v9/v7).** Fresh 61 s and a second fresh 61 s
+gave the same `control_score=131226.9`; the first cached run stored it (miss, 61 s) and the next two runs
+hit and printed the same score in 32 s; changing the deep pool turned the same key into
+`miss … (train_argv differs)` and changing nothing else left it a hit.
+
+**Three consecutive real screens (5,000 games, 320-game holdout, pools v9/v7).**
+
+| screen | control | wall | control_score | control arc |
+|---|---|---|---|---|
+| 1 | miss | 12 m 20 s | 124398.0 | 64 s |
+| 2 | hit | 9 m 01 s | 124398.0 | 33 s |
+| 3 | hit | 9 m 02 s | 124398.0 | 33 s |
+
+Every number the screen reports is identical across the three; the wall drops 739 s → 541 s, **27 %**, and
+that is the control's share of the run (57 s train + 302 s eval). Later screens in a campaign keep paying
+that, so a campaign of N screens with one fresh control saves `(N-1) · 198 s`.
+
 ## Chained rungs (#454): `scripts/rung-chain.sh`
 
 `P(4096) = 0.997 · c(2048->4096)`, `P(8192) = P(4096) · c(4096->8192)`, `P(16384) = P(8192) · c(8192->16384)`,
