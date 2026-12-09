@@ -186,6 +186,29 @@ game from its index, so the content is the same — on a 2-game rung-2048 run th
 and all nine eval rows were byte-identical between the modes and only `elapsed=` moved. Record `wall` and
 `CPU time` (`/usr/bin/time -l`), and the §noise law applies to any wall difference you claim.
 
+## Row 9 as the screen's eval row (#442)
+
+The screen evaluates on row 2 (`nn 2-ply (deep)`, two tapes per arm). Row 9 is the same tree with the
+5 % mass cutoff, and #373 measured it at −26 % leaves/move on 60 paired games. The question here was
+whether the screen could take that and finish sooner.
+
+**320 games, rung 2048, spawn seed 29000, `GAME2048_EVAL_POOL=/tmp/game2048-risk-v9.dmp`:**
+
+| row | wall | `avg_score` | `avg_moves` | `leaves/move` | `ms/move` | `reach8192` |
+|---|---|---|---|---|---|---|
+| 2 `nn 2-ply (deep)` | 237.9 s | 122714.1 | 4918.7 | 798.5 | 0.15 | 288/320 |
+| 9 `nn 2-ply + mass cutoff (#182)` | 242.9 s | 124029.6 | 4971.5 | 589.2 | 0.15 | 287/320 |
+
+The leaves drop (798.5 → 589.2, −26 %) but the wall does not: 237.9 s against 242.9 s. An 80-game pair
+of the same two rows ran the other way (107.7 s against 78.4 s, −27 %), which is what makes this a
+"not reproducible" rather than a "slower": the per-move cost is dominated by something the cutoff does
+not touch, and a 320-game screen is not long enough to average that away. **The screen stays on row 2.**
+
+The issue's cross-net half — does row 9 keep a known gap between two nets — could not be run: the two
+nets it names (`/tmp/kept-150k.bin` and `ai/solver/nn_weights.bin`) are byte-identical on this machine
+(`fc7655f5…`), so the +12.8k gap it quotes no longer exists to preserve, and the other nets on disk are
+transitive-layer nets that row 2 and row 9 refuse (`nn transitive failure`).
+
 ## A batch and the root pool (#432)
 
 `nn.deepMove` can split one root over three pool workers plus the caller. A batch of runs already puts
