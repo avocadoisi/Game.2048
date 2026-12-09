@@ -37,6 +37,8 @@ const specs = [_]BoardSpec{
     .{ .name = "flex", .layout = .flex },
     .{ .name = "block2", .layout = .block2 },
     .{ .name = "snake anchor 7", .layout = .snake, .anchor = 7 },
+    .{ .name = "two_row", .layout = .two_row },
+    .{ .name = "two_row anchor 7", .layout = .two_row, .anchor = 7 },
     // worst case: the large tiles are scattered, so no path shape holds them in order
     .{ .name = "scrambled", .board = .{
         .{ 2048, 0, 512, 0 },
@@ -46,7 +48,7 @@ const specs = [_]BoardSpec{
     } },
 };
 
-const max_boards = 8;
+const max_boards = 9;
 comptime {
     if (specs.len > max_boards) @compileError("raise max_boards");
 }
