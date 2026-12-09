@@ -133,6 +133,21 @@ pub fn printEvalRow(name: []const u8, stderr: f64, ranges: u32, s: Summary, tota
     });
 }
 
+/// Whether a batch lets `nn` split a root over its four-thread pool (#432). On: `parallel.map` puts
+/// one search on every core and the pool hands its three workers to whichever search claims it, so a
+/// batch of runs on a box with spare cores finishes sooner than the serial fallback — 438 s against
+/// 534 s for `ranking -- 8 5 1000 nn2` on a 10-core box, with identical scores. `GAME2048_BATCH_ROOT_POOL=0`
+/// turns it off for a box that has no spare cores, and a test flips it to cover both paths.
+pub var batch_root_pool: bool = true;
+
+/// Reads `GAME2048_BATCH_ROOT_POOL` (`0` = off, unset = on) for the batch CLIs.
+pub fn readBatchRootPool(init: std.process.Init) void {
+    batch_root_pool = if (init.environ_map.get("GAME2048_BATCH_ROOT_POOL")) |on|
+        !std.mem.eql(u8, on, "0")
+    else
+        true;
+}
+
 /// What a run plays with: a named policy, or custom evaluation weights (`zig build evalab`).
 const Plan = union(enum) { policy: solver.Policy, weights: solver.Weights };
 
@@ -186,6 +201,10 @@ fn runPlan(io: std.Io, gpa: std.mem.Allocator, plan: Plan, runs: u32, games_per_
     defer gpa.free(per_run);
     const scores = try gpa.alloc(u32, games);
     defer gpa.free(scores);
+    // The pool keeps one search at a time (#432), so a batch shares it: the search that claims it
+    // splits over four threads, the rest run serial. That measured 18 % faster than turning it off,
+    // because the box had spare cores; `GAME2048_BATCH_ROOT_POOL=0` is the switch for one that does not.
+    solver.setRootPoolEnabled(batch_root_pool);
     parallel.map(RunResult, per_run, RunCtx{ .plan = plan, .depth = depth, .games_per_run = games_per_run, .seed = seed, .io = io, .scores = scores }, playRun);
     var total_score: u64 = 0;
     var total_moves: u64 = 0;
@@ -310,6 +329,37 @@ test "run plays the requested number of games and reports timing" {
     try std.testing.expectEqual(@as(u32, 4), s.games);
     try std.testing.expect(s.avg_moves > 0);
     try std.testing.expect(s.elapsed_ns > 0);
+}
+
+test "a batch with the root pool on still matches the serial loop (#432)" {
+    // The pool is process-wide and keeps one search at a time, so a batch that leaves it on has one
+    // run pooled and the rest on their serial fallback. Both paths must pick the same moves.
+    batch_root_pool = true;
+    defer batch_root_pool = false;
+    defer solver.stopRootPool();
+    const s = try run(std.testing.io, std.testing.allocator, .nn, 4, 2, 1, 7);
+    var total_score: u64 = 0;
+    var total_moves: u64 = 0;
+    var best: u32 = 0;
+    var scores: [8]u32 = undefined;
+    var played: usize = 0;
+    for (0..4) |r| {
+        var prng = std.Random.DefaultPrng.init(7 + r);
+        for (0..2) |_| {
+            const res = solver.playPolicy(prng.random(), .nn, 1);
+            scores[played] = @intCast(res.score);
+            played += 1;
+            total_score += res.score;
+            total_moves += res.moves;
+            best = @max(best, res.max_tile);
+        }
+    }
+    try std.testing.expectEqual(@as(f64, @floatFromInt(total_score)) / 8, s.avg_score);
+    try std.testing.expectEqual(@as(f64, @floatFromInt(total_moves)) / 8, s.avg_moves);
+    try std.testing.expectEqual(best, s.best_tile);
+    std.mem.sort(u32, &scores, {}, std.sort.asc(u32));
+    try std.testing.expectEqual(scores[0], s.scores.min);
+    try std.testing.expectEqual(scores[7], s.scores.max);
 }
 
 test "parallel run matches a serial loop over the same 8 games" {

@@ -67,6 +67,7 @@ fn parseSpec(spec: []const u8) !solver.Weights {
 
 /// Play every variant on the same seeds and print avg score / moves / best tile / speed.
 pub fn main(init: std.process.Init) !void {
+    bench.readBatchRootPool(init);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const specs: []const u8 = try cli.argOr([]const u8, args, 1, default_specs);
     const runs: u32 = try cli.argOr(u32, args, 2, default_runs);

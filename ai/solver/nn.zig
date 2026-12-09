@@ -2150,6 +2150,14 @@ fn closeRootPool() void {
     root_pool.broken = true;
 }
 
+/// Stops the pool's workers and leaves it broken, so a test that turned the pool on does not leave
+/// three spinning threads behind: every later search then runs its branches on the caller, which
+/// picks the same move. Only a caller between batches may call it (see `closeRootPool`).
+pub fn stopRootPool() void {
+    if (!root_pool_ready) return;
+    closeRootPool();
+}
+
 /// Starts the workers on first use (from the calling thread, before a batch). A spawn failure marks
 /// the pool broken, and `rootMoveParallel` then runs every branch on the caller: slower, never wrong.
 fn ensureRootPool() *RootPool {

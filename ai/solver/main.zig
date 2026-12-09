@@ -15,6 +15,7 @@ const usage =
 ;
 
 pub fn main(init: std.process.Init) !void {
+    bench.readBatchRootPool(init);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const runs: u32 = if (args.len > 1) try std.fmt.parseInt(u32, args[1], 10) else 10;
     const games_per_run: u32 = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 20;

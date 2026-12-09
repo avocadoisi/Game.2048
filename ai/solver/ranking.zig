@@ -163,6 +163,7 @@ test {
 }
 
 pub fn main(init: std.process.Init) !void {
+    bench.readBatchRootPool(init);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const runs: u32 = try cli.argOr(u32, args, 1, default_runs);
     const games_per_run: u32 = try cli.argOr(u32, args, 2, default_games_per_run);

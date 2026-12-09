@@ -186,6 +186,28 @@ game from its index, so the content is the same — on a 2-game rung-2048 run th
 and all nine eval rows were byte-identical between the modes and only `elapsed=` moved. Record `wall` and
 `CPU time` (`/usr/bin/time -l`), and the §noise law applies to any wall difference you claim.
 
+## A batch and the root pool (#432)
+
+`nn.deepMove` can split one root over three pool workers plus the caller. A batch of runs already puts
+one search on every core, so the question was whether the pool helps or hurts inside a batch, and
+whether it corrupts anything. `bench.runPlan` now decides it in one place
+(`bench.batch_root_pool`, read from `GAME2048_BATCH_ROOT_POOL`, unset = on), and the pool keeps its
+one-search-at-a-time invariant: the search that claims it runs four branches in parallel, every other
+search runs its own serial loop. `ranking`, `evalab` and `solve` read the switch at startup.
+
+**Triage (`zig build ranking -- 8 5 1000 nn2`, seed 1000, 40 games, 10-core box).**
+
+| pool in batch | wall | user | `avg_score` | min / max | `avg_moves` | `best_tile` | `reach_8192` |
+|---|---|---|---|---|---|---|---|
+| on (default) | 7 m 19 s | 53 m 53 s | 151779.4 | 71764 / 266120 | 6304.3 | 16384 | 37/40 |
+| off (`=0`) | 8 m 54 s | 52 m 12 s | 151779.4 | 71764 / 266120 | 6304.3 | 16384 | 37/40 |
+
+Every score-side number is identical, which is the invariance the claim in `claimRootPool` promises, and
+the pool is 18 % faster here: the box has cores the serial fallback leaves idle. The earlier note that
+"8 threads x root pool" made nn runs pathologically slow does not reproduce on this machine — the cost it
+described is what the claim turned into a serial fallback, not a race. A box with no spare cores is what
+`GAME2048_BATCH_ROOT_POOL=0` is for; the comment on `batch_root_pool` records both numbers.
+
 ## The control arm is cached (#440)
 
 A screen trains and evaluates the control arm even when only the candidate changed, and the control is
