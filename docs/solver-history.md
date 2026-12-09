@@ -4653,7 +4653,8 @@ GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp GAME2048_PA
 - holdout（seed 7000・10×40・depth 2）で baseline 34,116.9 に対し `two_row,ordered=7` 27,908.3 /
   `ordered=4` 25,653.8。−18〜−25% で、400 局の baseline は #114 の holdout と 1 点も違わないので誤差ではない。
 - 効いているのは「2行に絞ること」ではない。同じ 8 マスを蛇行順で拘束した `snake,ordered=8`（30,774.8）と
-  2×2 ブロック順の `block2,ordered=8`（31,548.5）は、seed 4000・5×40 の baseline 31,956.2 と並ぶ。
+  2×2 ブロック順の `block2,ordered=8`（31,548.5）は、seed 4000・5×40 の baseline 31,956.2 と並ぶ
+  （`block2,ordered=8` は seed 7000 の holdout でも 30,912.0）。
   つまり **2行の中の順序** が負けている。
 - 順序ペナルティを弱めると `order=0`（30,361.3）に近づく。2行形の順序は「無いほうが良い」側に働く。
 - probe（`zig build probe`、同じ 10 枚を同じ 10 マスに置く）でも、NN はどちらの向きでも snake 盤を

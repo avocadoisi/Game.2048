@@ -248,7 +248,8 @@ holdout（seed 7000・10×40・depth 2）:
 - 2行形は baseline 比 −18〜−25%（holdout）。同じ 400 局の `baseline` は #114 の holdout と 1 点も違わない
   （34,116.9）ので、差はこの実行のノイズではない。
 - 効いているのは「2行に絞ること」ではなく「2行の中の順序」。同じ 8 マスでも `snake,ordered=8`
-  （`a b c d` / `h g f e`）と `block2,ordered=8`（`a b e f` / `d c h g`）は baseline と並ぶ（−4% / −9%）。
+  （`a b c d` / `h g f e`）は seed 4000 で −4%、`block2,ordered=8`（`a b e f` / `d c h g`）は seed 4000 で
+  −1% / seed 7000 で −9%。2行形の −18〜−25% とは差が開いている。
 - 順序ペナルティを弱めると（`order=20`）`order=0` に近づく。2行形の順序は「無いほうが良い」側に働く。
 - `monotonic=32` が入った今は、順序マスを減らしても壊れない（同じ seed 4000・5×40 で `snake,ordered=8` は
   11,357 → 30,775）。#112/#113 の「順序マスを減らすほど単調に悪い」は monotonic=0 の時代の話。
