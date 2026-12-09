@@ -101,6 +101,20 @@ pub fn bestMoveW(state: GameState, depth: u8, w: Weights) ?Direction {
 /// Move-choosing policies compared in the ranking (`zig build ranking`).
 /// The order is the ranking's display order. The browser build picks its policies by name from
 /// `wasm.policies`, so reordering this enum no longer changes the WASM ABI.
+/// Turns the per-move root pool on or off for the searches this process runs (#432). A batch of
+/// games already puts one search on every core, and the pool keeps one search at a time, so the batch
+/// entry points set this off; `bench.zig` re-exports it so a caller without the `nn` module can pass
+/// the decision through.
+pub fn setRootPoolEnabled(on: bool) void {
+    nn.root_pool_enabled = on;
+}
+
+/// Stops the pool's workers for the rest of the process. Only a caller between searches may call it,
+/// and only a test does: it keeps three spinning workers from outliving the test that turned them on.
+pub fn stopRootPool() void {
+    nn.stopRootPool();
+}
+
 pub const Policy = enum { random, greedy, expectimax, mcts, beam, expectimax_tt, ga, nn, nn2, nnmcts, nnbeam, expectimax_id, nn3, ntuple, nn3e };
 
 /// What every layer needs to know about one `Policy`; the name itself is `@tagName`. Keeping it in
