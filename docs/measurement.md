@@ -166,7 +166,22 @@ GAME2048_MAP_MODE=dynamic GAME2048_THREADS=8 zig build nn -- 0 160 1000 0 1 nn 3
 ```
 
 `.static` stays the default until a measurement shows the hand-out wins; the knob exists so that
-measurement can happen without editing code. Both splits write `out[i]` for the same `i` and seed every
+measurement can happen without editing code.
+
+**Measured (2026-12-09): no gain, so `.static` stays.** rung 4096, `riskmix` row table, 80 games
+(`0 40 1000 0 2 riskmix 30 <shipped> 1 - /tmp/pool-409.dmp 40 2`), `GAME2048_THREADS=8`, three runs per
+split on the same net and pool:
+
+| split | wall (s) | user (s) | score | moves | leaves |
+|---|---|---|---|---|---|
+| static | 29.7 / 31.5 / 31.7 | 210.3 / 225.0 / 225.5 | 96007.8 | 3989.6 | 125,078,894 |
+| dynamic | 30.8 / 31.0 / 30.9 | 223.4 / 228.4 / 228.8 | 96007.8 | 3989.6 | 125,078,894 |
+
+Wall is a wash (30.9 s mean both ways) while user time rises 1–3 % — the atomic hand-out costs more than
+the tail it removes, because the arc's loaded workers stay loaded to the end anyway. The content columns
+are identical to the last digit, which is the invariance the issue asked to protect. A corpus that would
+flip this needs a few very long games among short ones (e.g. 16384 starts beside opening starts); the
+rung-4096 pool here has one game reaching 16384 out of 80, which is not enough to do it. Both splits write `out[i]` for the same `i` and seed every
 game from its index, so the content is the same — on a 2-game rung-2048 run the trace lines, the scores
 and all nine eval rows were byte-identical between the modes and only `elapsed=` moved. Record `wall` and
 `CPU time` (`/usr/bin/time -l`), and the §noise law applies to any wall difference you claim.
