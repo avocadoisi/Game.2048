@@ -334,6 +334,27 @@ pub fn build(b: *std.Build) void {
     const probe_step = b.step("probe", "Score one tile multiset on probe board shapes with snake / nn / n-tuple evaluations");
     probe_step.dependOn(&probe_cmd.step);
 
+    const corner_exit_exe = b.addExecutable(.{
+        .name = "corner-exit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/corner_exit.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+            },
+        }),
+    });
+    const corner_exit_cmd = b.addRunArtifact(corner_exit_exe);
+    corner_exit_cmd.addPassthruArgs();
+
+    const corner_exit_tests = b.addTest(.{ .filters = test_filters, .root_module = corner_exit_exe.root_module });
+    const run_corner_exit_tests = b.addRunArtifact(corner_exit_tests);
+
+    const corner_exit_step = b.step("corner-exit", "Census corner exits at 8192+ and pair alternative policy branches from the same seeds");
+    corner_exit_step.dependOn(&corner_exit_cmd.step);
+
     const nn_tests = b.addTest(.{ .filters = test_filters, .root_module = nn_mod });
     const run_nn_tests = b.addRunArtifact(nn_tests);
 
@@ -707,6 +728,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "ranking", .run = run_ranking_tests },
         .{ .name = "evalab", .run = run_evalab_tests },
         .{ .name = "probe", .run = run_probe_tests },
+        .{ .name = "corner-exit", .run = run_corner_exit_tests },
         .{ .name = "bb", .run = run_bb_tests },
     };
     for (targets) |t| {
