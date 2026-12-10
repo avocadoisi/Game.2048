@@ -24,6 +24,59 @@ const beam_horizon = 3;
 /// are ordered, the other 9 stay free.
 pub const Layout = enum { snake, column_snake, spiral, block2, flex, flex_reverse, two_row };
 
+/// Adjacent pairs an edge-set order penalty constrains (: a partial order). The path penalty
+/// orders a whole chain, so it also orders cells that are not neighbours on the board — the two-row
+/// shape in `two_row` ties `b>=c`, `d>=e` and `f>=g` across the row seam, which is what made it lose
+/// 18-25 % against plain snake order. These sets constrain rows and columns only.
+/// `none` leaves the penalty to the path alone.
+pub const EdgeSet = enum { none, two_row, l_arms, core2x2 };
+
+/// One constrained pair: `from` must not be smaller than `to`.
+const Edge = struct { from: core.Position, to: core.Position };
+
+/// The two-row shape's partial order: each top row descending (`a>=c>=e>=f` / `b>=d>=g>=h`) and each
+/// column descending (`a>=b`, `c>=d`, `e>=g`, `f>=h`) — ten edges, no diagonals.
+const two_row_edges = [_]Edge{
+    .{ .from = .{ .row = 0, .col = 0 }, .to = .{ .row = 0, .col = 1 } },
+    .{ .from = .{ .row = 0, .col = 1 }, .to = .{ .row = 0, .col = 2 } },
+    .{ .from = .{ .row = 0, .col = 2 }, .to = .{ .row = 0, .col = 3 } },
+    .{ .from = .{ .row = 1, .col = 0 }, .to = .{ .row = 1, .col = 1 } },
+    .{ .from = .{ .row = 1, .col = 1 }, .to = .{ .row = 1, .col = 2 } },
+    .{ .from = .{ .row = 1, .col = 2 }, .to = .{ .row = 1, .col = 3 } },
+    .{ .from = .{ .row = 0, .col = 0 }, .to = .{ .row = 1, .col = 0 } },
+    .{ .from = .{ .row = 0, .col = 1 }, .to = .{ .row = 1, .col = 1 } },
+    .{ .from = .{ .row = 0, .col = 2 }, .to = .{ .row = 1, .col = 2 } },
+    .{ .from = .{ .row = 0, .col = 3 }, .to = .{ .row = 1, .col = 3 } },
+};
+
+/// Two arms from the corner: the top row (`a>=b>=c>=d`) and the left column (`a>=e>=f>=g`), with no
+/// order between the arms.
+const l_arms_edges = [_]Edge{
+    .{ .from = .{ .row = 0, .col = 0 }, .to = .{ .row = 0, .col = 1 } },
+    .{ .from = .{ .row = 0, .col = 1 }, .to = .{ .row = 0, .col = 2 } },
+    .{ .from = .{ .row = 0, .col = 2 }, .to = .{ .row = 0, .col = 3 } },
+    .{ .from = .{ .row = 0, .col = 0 }, .to = .{ .row = 1, .col = 0 } },
+    .{ .from = .{ .row = 1, .col = 0 }, .to = .{ .row = 2, .col = 0 } },
+    .{ .from = .{ .row = 2, .col = 0 }, .to = .{ .row = 3, .col = 0 } },
+};
+
+/// The eight edges of the top-left 2x2 block in the two-row naming (`a>=c`, `a>=b`, `b>=d`, `c>=d`).
+const core2x2_edges = [_]Edge{
+    .{ .from = .{ .row = 0, .col = 0 }, .to = .{ .row = 0, .col = 1 } },
+    .{ .from = .{ .row = 0, .col = 0 }, .to = .{ .row = 1, .col = 0 } },
+    .{ .from = .{ .row = 1, .col = 0 }, .to = .{ .row = 1, .col = 1 } },
+    .{ .from = .{ .row = 0, .col = 1 }, .to = .{ .row = 1, .col = 1 } },
+};
+
+fn edgesOf(set: EdgeSet) []const Edge {
+    return switch (set) {
+        .none => &.{},
+        .two_row => &two_row_edges,
+        .l_arms => &l_arms_edges,
+        .core2x2 => &core2x2_edges,
+    };
+}
+
 /// Weights of the snake heuristic (`evaluateW`, `evaluateStateW`). `baseline` is the hand-set version.
 pub const Weights = struct {
     empty: f64 = 10,
@@ -46,6 +99,10 @@ pub const Weights = struct {
     smoothness: f64 = 0,
     /// penalty for the monotonicity violation of each row and column.
     monotonic: f64 = 0,
+    /// adjacent pairs whose descending order is enforced as a set of edges (118) instead of a path.
+    edges: EdgeSet = .none,
+    /// weight of that edge violation, in the same log2 units as `order_penalty`.
+    edge_penalty: f64 = 0,
     /// bonus for the sum of log2 tile values on the board.
     tile_sum: f64 = 0,
     /// fragility penalty weight: boards the death net expects to
@@ -939,6 +996,7 @@ pub fn evaluateW(board: Board, w: Weights) f64 {
     var base = empties * w.empty - penalty * order_penalty + mergePairs(board) * w.merge;
     if (w.smoothness != 0) base -= rough(board) * w.smoothness;
     if (w.monotonic != 0) base -= monoViolation(board) * w.monotonic;
+    if (w.edge_penalty != 0) base -= edgeViolation(board, w.edges) * w.edge_penalty;
     if (w.tile_sum != 0) base += tileSum(board) * w.tile_sum;
     if (w.fragility == 0) return base;
     const net = w.death_net orelse return base;
@@ -965,6 +1023,21 @@ pub fn pathFor(layout: Layout, anchor: u8, out: *[core.BoardCellCount]core.Posit
 }
 
 /// cell `i` of the unrotated path for `layout`.
+/// Sum of `level(to) - level(from)` over the edges of `set` where the pair is the wrong way round.
+/// An empty cell breaks both of its edges, so a partly built shape pays only where both tiles exist.
+fn edgeViolation(board: Board, set: EdgeSet) f64 {
+    var total: f64 = 0;
+    for (edgesOf(set)) |e| {
+        const from = board[e.from.row][e.from.col];
+        const to = board[e.to.row][e.to.col];
+        if (from == 0 or to == 0) continue;
+        const before: f64 = @floatFromInt(@ctz(from));
+        const after: f64 = @floatFromInt(@ctz(to));
+        total += @max(0, after - before);
+    }
+    return total;
+}
+
 fn baseCell(layout: Layout, i: usize) core.Position {
     const n = core.BoardSize;
     return switch (layout) {
@@ -1879,6 +1952,31 @@ test "two_row scores its own order above the snake order of the same tiles" {
     w.layout = .two_row;
     w.ordered = 8;
     try std.testing.expect(evaluateW(two_row_board, w) > evaluateW(snake_board, w));
+}
+
+test "two_row edges order rows and columns but not the diagonal the path also ties" {
+    // b (1,0) = 2 sits above c (0,1) = 8: the path penalty counts b>=c, the edge set does not.
+    const diagonal: Board = .{
+        .{ 16, 8, 0, 0 },
+        .{ 2, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    try std.testing.expectEqual(@as(f64, 0), edgeViolation(diagonal, .two_row));
+    const path = evaluateW(diagonal, .{ .layout = .two_row, .ordered = 8, .smoothness = 0 });
+    const unconstrained = evaluateW(diagonal, .{ .layout = .two_row, .ordered = 0, .smoothness = 0 });
+    try std.testing.expect(path < unconstrained);
+
+    // A second-row pair the wrong way round: b (1,0) = 2 before d (1,1) = 8 costs one level step for
+    // the two-row set, and nothing for the L, whose arms are the top row and the left column.
+    const row: Board = .{
+        .{ 0, 0, 0, 0 },
+        .{ 2, 8, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    try std.testing.expectEqual(@as(f64, 2), edgeViolation(row, .two_row));
+    try std.testing.expectEqual(@as(f64, 0), edgeViolation(row, .l_arms));
 }
 
 test "ordered cut keeps only the leading path cells constrained" {

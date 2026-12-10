@@ -18,7 +18,8 @@ const usage =
     \\                  keys: layout=<snake|column_snake|spiral|block2|flex|flex_reverse|two_row>,
     \\                        anchor=<0..7>, ordered=<1..16>,
     \\                        empty, order, order_late, merge, forced_down, smoothness, monotonic,
-    \\                        tile_sum
+    \\                        tile_sum, edge=<weight>,
+    \\                        edges=<two_row|l_arms|core2x2|none>
     \\                  "baseline" and "ga" are shorthands; missing keys keep the shipped weights.
     \\                  `order` sets both the mid and the late-phase order penalty.
     \\  runs            number of runs, one PRNG seed each (default 5)
@@ -57,6 +58,10 @@ fn parseSpec(spec: []const u8) !solver.Weights {
             w.forced_down = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, key, "smoothness")) {
             w.smoothness = try std.fmt.parseFloat(f64, value);
+        } else if (std.mem.eql(u8, key, "edges")) {
+            w.edges = std.meta.stringToEnum(solver.EdgeSet, value) orelse return error.BadSpec;
+        } else if (std.mem.eql(u8, key, "edge")) {
+            w.edge_penalty = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, key, "monotonic")) {
             w.monotonic = try std.fmt.parseFloat(f64, value);
         } else if (std.mem.eql(u8, key, "tile_sum")) {
@@ -110,6 +115,12 @@ test "parseSpec picks the two_row layout and how many cells it ranks" {
     const w = try parseSpec("layout=two_row,ordered=4");
     try std.testing.expectEqual(solver.Layout.two_row, w.layout);
     try std.testing.expectEqual(@as(u8, 4), w.ordered);
+}
+
+test "parseSpec picks an edge set and its weight" {
+    const w = try parseSpec("edges=two_row,edge=30");
+    try std.testing.expectEqual(solver.EdgeSet.two_row, w.edges);
+    try std.testing.expectEqual(@as(f64, 30), w.edge_penalty);
 }
 
 test "parseSpec sets the late-phase order penalty on its own" {
