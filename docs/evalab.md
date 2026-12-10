@@ -15,7 +15,7 @@ spec は `;` 区切り、各 spec は `,` 区切りの `key=value`。key は `la
 
 | ノブ | 意味 | 既定 |
 | --- | --- | --- |
-| `layout` | 順序ペナルティの経路形状（`snake` `column_snake` `spiral` `block2` `flex` `flex_reverse`） | `snake` |
+| `layout` | 順序ペナルティの経路形状（`snake` `column_snake` `spiral` `block2` `flex` `flex_reverse` `two_row`） | `snake` |
 | `anchor` | 経路の向き（0..7 = 90°CW 回転 ×4 × 列ミラー）。0 が出荷時 | `0` |
 | `ordered` | 経路の先頭 N マスだけ順序を課し、残りは自由マスにする | `16` |
 | `smoothness` | 隣接タイルの \|log2 差\| 和のペナルティ | `0` |
@@ -93,25 +93,34 @@ depth 2/3 の両方で 32 が上なので 32 を採った。戻すときは `bas
 
 ```
 board                     snake  rank             nn  rank         ntuple  rank
-snake                   60.0000   1.5         0.9222     3         0.7336   2.5
-column_snake          -371.7400     5        -3.3625     6         0.7336   2.5
-spiral                  60.0000   1.5         1.5035     2         0.1955     5
-flex                  -501.2620     7        -1.6711     5        -0.0048     7
-block2                -155.8700     3        -4.3314     7         0.7336   2.5
-snake anchor 7        -414.9140     6         9.0475     1         0.7336   2.5
-scrambled             -328.5660     4        -1.4902     4         0.0445     6
+snake                   60.0000     1       -13.2747     5         0.7336   3.5
+column_snake          -371.7400     5       -35.9273     9         0.7336   3.5
+spiral                -228.0000     4       -13.0142     4         0.1955     7
+flex                 -1557.2620     8        -0.4118     3        -0.0048     9
+block2                -219.8700     3       -26.4642     7         0.7336   3.5
+snake anchor 7        -414.9140     6        41.6631     1         0.7336   3.5
+two_row               -199.0440     2       -27.2514     8         0.7336   3.5
+two_row anchor 7      -458.0880     7        26.1746     2         0.7336   3.5
+scrambled            -2152.5660     9       -20.6895     6         0.0445     8
 
 spearman rank correlation
-  snake  vs nn       0.126
-  snake  vs ntuple   0.288
-  nn     vs ntuple  -0.020
+  snake  vs nn      -0.400
+  snake  vs ntuple   0.614
+  nn     vs ntuple  -0.198
 ```
 
-- 順位相関は 0.13 / 0.29 / −0.02 でいずれも 1.0 から遠い。7 枚では Spearman の標準誤差が約 0.4 あるので
+この表は 2026-12-10 に、同梱 net と `monotonic=32` の baseline で取り直した（#115 の表は旧 net・monotonic=0）。
+`two_row` の 2 盤は #477 で足したもの。
+
+- 順位相関は −0.40 / 0.61 / −0.20 でいずれも 1.0 から遠い。9 枚では Spearman の標準誤差が約 0.35 あるので
   言えるのは「一致していない」ところまで。
-- `nn` は 180° 回転した snake 盤（9.05）と spiral（1.50）を左上 snake 盤（0.92）より高く評価し、flex・
-  column_snake・block2 を負値にする。手作り snake が 3 位に置く block2 を nn は最下位にする。
-- `ntuple` は経路順に並んだ 4 盤が同値 0.7336 で並ぶ。`ntuple.indices` が各パターンで 8 対称変換の最小を取る
+- `nn` は右下基準の `snake anchor 7`（41.66）と `two_row anchor 7`（26.17）を突出して高く評価し、
+  `column_snake` を最下位にする。推論時に 8 対称を平均しないため、向きによる差（`snake` は −13.27 →
+  anchor 7 で 41.66）が形の差より大きい。
+- 同じ 10 枚を同じ 10 マスに置いた `snake` と `two_row` を比べると、`nn` はどちらの向きでも snake を
+  14〜15 高く評価する（単位は 1000 点）。2行形が劣るというのは手作り評価と探索（#477 の evalab）だけでなく、
+  学習した価値関数の側からも同じ。
+- `ntuple` は経路順に並んだ 5 盤が同値 0.7336 で並ぶ。`ntuple.indices` が各パターンで 8 対称変換の最小を取る
   ため評価は回転・鏡像で不変（テストで固定）で、角・アンカーの好みは原理的に表現できない。
 - つまり「snake の経路形状が最良」は手作り評価に固有の主張で、学習型評価はそれぞれ別の形を好む。
 
@@ -196,6 +205,54 @@ checksum は不変）。`solver.Policy.nn3` として `zig build solve` / `/api/
 なら nn2 60,480 → nn3 75,092）。代償は約 25 倍/手（30 倍/局）で、1e-2 の枝刈りを入れても 1 手 46 ms と WASM の
 目安 20 ms を超える。時間予算に入れるなら反復深化 + ノード上限が要る（#104 と同じ形）。1e-2 は「落とす確率和
 < 約 10%」を見込んだ粗い値で、第 1 層の 4 出現を落とすため 4 の位置を変える手を過小評価しうる。
+
+## 2行盤面（#477）
+
+人間の高得点盤面でよく見る「上位2行だけを降順に並べ、残りを自由マスにする」形を `Layout.two_row` として
+足した。先頭 8 マスが a b c d e f g h の全順序（`a c e f` / `b d g h`）、残り 8 マスが自由マスで、
+`ordered` が 4（`a c` / `b d` の 2×2 だけ）〜8 を選ぶ。
+
+seed 4000・5×40・depth 2 の一次判定:
+
+| spec | avg score | avg moves | best | games/s |
+| --- | ---: | ---: | ---: | ---: |
+| `baseline` | 31,956.2 | 1,653.5 | 4096 | 6.97 |
+| `layout=snake,ordered=8` | 30,774.8 | 1,605.1 | 4096 | 8.76 |
+| `layout=two_row,ordered=8` | 26,427.4 | 1,406.9 | 4096 | 10.55 |
+| `layout=two_row,ordered=7` | 27,648.3 | 1,456.6 | 4096 | 11.33 |
+| `layout=two_row,ordered=6` | 26,122.4 | 1,393.9 | 4096 | 12.28 |
+| `layout=two_row,ordered=5` | 25,178.5 | 1,355.1 | 4096 | 13.75 |
+| `layout=two_row,ordered=4` | 27,570.5 | 1,457.6 | 8192 | 11.16 |
+
+同じ条件での、コードを書かずに試せる他の形と「順序なし」:
+
+| spec | avg score | avg moves | best | games/s |
+| --- | ---: | ---: | ---: | ---: |
+| `layout=block2,ordered=8` | 31,548.5 | 1,635.5 | 4096 | 12.64 |
+| `layout=block2,ordered=4` | 30,584.3 | 1,580.7 | 8192 | 15.35 |
+| `layout=spiral,ordered=7` | 30,540.3 | 1,598.8 | 4096 | 14.95 |
+| `order=0` | 30,361.3 | 1,591.6 | 4096 | 16.74 |
+| `layout=two_row,ordered=8,order=20` | 29,517.7 | 1,553.2 | 4096 | 13.96 |
+| `layout=two_row,ordered=4,order=20` | 29,376.4 | 1,539.2 | 8192 | 14.62 |
+| `layout=column_snake,ordered=4` | 29,227.0 | 1,537.7 | 4096 | 15.78 |
+
+holdout（seed 7000・10×40・depth 2）:
+
+| spec | avg score | avg moves | best | games/s |
+| --- | ---: | ---: | ---: | ---: |
+| `baseline` | 34,116.9 | 1,749.1 | 8192 | 9.82 |
+| `layout=block2,ordered=8` | 30,912.0 | 1,603.7 | 4096 | 9.45 |
+| `layout=two_row,ordered=7` | 27,908.3 | 1,471.9 | 4096 | 9.02 |
+| `layout=two_row,ordered=4` | 25,653.8 | 1,373.9 | 4096 | 9.53 |
+
+- 2行形は baseline 比 −18〜−25%（holdout）。同じ 400 局の `baseline` は #114 の holdout と 1 点も違わない
+  （34,116.9）ので、差はこの実行のノイズではない。
+- 効いているのは「2行に絞ること」ではなく「2行の中の順序」。同じ 8 マスでも `snake,ordered=8`
+  （`a b c d` / `h g f e`）は seed 4000 で −4%、`block2,ordered=8`（`a b e f` / `d c h g`）は seed 4000 で
+  −1% / seed 7000 で −9%。2行形の −18〜−25% とは差が開いている。
+- 順序ペナルティを弱めると（`order=20`）`order=0` に近づく。2行形の順序は「無いほうが良い」側に働く。
+- `monotonic=32` が入った今は、順序マスを減らしても壊れない（同じ seed 4000・5×40 で `snake,ordered=8` は
+  11,357 → 30,775）。#112/#113 の「順序マスを減らすほど単調に悪い」は monotonic=0 の時代の話。
 
 ## 既知の限界
 

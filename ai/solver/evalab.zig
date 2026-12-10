@@ -15,7 +15,8 @@ const usage =
     \\
     \\Compares evaluation variants on the same seeds and prints one row each (issues #111-#115).
     \\  specs           ';'-separated variants, e.g. "layout=snake;layout=spiral;monotonic=3"
-    \\                  keys: layout=<snake|column_snake|spiral|block2>, anchor=<0..7>,
+    \\                  keys: layout=<snake|column_snake|spiral|block2|flex|flex_reverse|two_row>,
+    \\                        anchor=<0..7>, ordered=<1..16>,
     \\                        empty, order, order_late, merge, forced_down, smoothness, monotonic,
     \\                        tile_sum
     \\                  "baseline" and "ga" are shorthands; missing keys keep the shipped weights.
@@ -103,6 +104,12 @@ test "parseSpec starts from the shipped weights and applies every key" {
     try std.testing.expectEqual(@as(f64, 1.5), w.smoothness);
     try std.testing.expectEqual(@as(f64, 2), w.monotonic);
     try std.testing.expectEqual(@as(f64, 0.5), w.tile_sum);
+}
+
+test "parseSpec picks the two_row layout and how many cells it ranks" {
+    const w = try parseSpec("layout=two_row,ordered=4");
+    try std.testing.expectEqual(solver.Layout.two_row, w.layout);
+    try std.testing.expectEqual(@as(u8, 4), w.ordered);
 }
 
 test "parseSpec sets the late-phase order penalty on its own" {

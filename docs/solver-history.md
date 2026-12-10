@@ -4644,3 +4644,24 @@ seed は `pairSeed(eval_seed, pair, side)` = splitmix64 に `(seed, ペア index
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp GAME2048_PAIR_THREADS=8 \
   zig build nn -Doptimize=ReleaseFast -- 0 4 29960 0 2 pairw 30 ai/solver/nn_weights.bin 1 - /tmp/es-a.bin
 ```
+
+## 2026-12-10: 2行盤面（a c e f / b d g h）は蛇行に勝てない（#477）
+
+人間の高得点盤面でよく見る「上位2行だけを降順に並べ、残りを自由マスにする」形を `Layout.two_row` として
+足し、`ordered` で 4（`a c` / `b d` の 2×2 だけ）〜8 を掃引した。数字は docs/evalab.md の「2行盤面」節。
+
+- holdout（seed 7000・10×40・depth 2）で baseline 34,116.9 に対し `two_row,ordered=7` 27,908.3 /
+  `ordered=4` 25,653.8。−18〜−25% で、400 局の baseline は #114 の holdout と 1 点も違わないので誤差ではない。
+- 効いているのは「2行に絞ること」ではない。同じ 8 マスを蛇行順で拘束した `snake,ordered=8`（30,774.8）と
+  2×2 ブロック順の `block2,ordered=8`（31,548.5）は、seed 4000・5×40 の baseline 31,956.2 と並ぶ
+  （`block2,ordered=8` は seed 7000 の holdout でも 30,912.0）。
+  つまり **2行の中の順序** が負けている。
+- 順序ペナルティを弱めると `order=0`（30,361.3）に近づく。2行形の順序は「無いほうが良い」側に働く。
+- probe（`zig build probe`、同じ 10 枚を同じ 10 マスに置く）でも、NN はどちらの向きでも snake 盤を
+  2行盤より 14〜15 高く評価する（1000 点単位）。手工評価と探索だけでなく、学習した価値関数からも同じ。
+- 既存の「順序マスを減らすほど単調に悪い」（#112/#113）は monotonic=0 の時代の話。`monotonic=32` の今は
+  `snake,ordered=8` が 11,357 → 30,775 と baseline 並みに戻る。
+
+未検証で残るのは、経路（全順序）ではなく **辺の集合（部分順序）** で書く形。L 字の 2 本の腕や
+「上2行を各行・各列で降順」（`a≥c≥e≥f` / `b≥d≥g≥h` / `a≥b` / `c≥d` / `e≥g` / `f≥h` の 10 辺）は
+1 本の鎖では書けない。

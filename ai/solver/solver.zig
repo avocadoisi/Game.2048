@@ -22,7 +22,7 @@ const beam_horizon = 3;
 /// Path shapes for the order penalty, compared by `zig build evalab`.
 /// `flex` / `flex_reverse` are the user-supplied "flex" layout: only 7 ranked cells
 /// are ordered, the other 9 stay free.
-pub const Layout = enum { snake, column_snake, spiral, block2, flex, flex_reverse };
+pub const Layout = enum { snake, column_snake, spiral, block2, flex, flex_reverse, two_row };
 
 /// Weights of the snake heuristic (`evaluateW`, `evaluateStateW`). `baseline` is the hand-set version.
 pub const Weights = struct {
@@ -974,6 +974,7 @@ fn baseCell(layout: Layout, i: usize) core.Position {
         .spiral => spiral[i],
         .flex => flex[i],
         .flex_reverse => flex[core.BoardCellCount - 1 - i],
+        .two_row => two_row[i],
         // 2x2 blocks in row-major order, each block walked as a small snake
         .block2 => blk: {
             const blocks_per_row = n / 2;
@@ -993,6 +994,16 @@ const flex: [core.BoardCellCount]core.Position = .{
     .{ .row = 3, .col = 2 }, .{ .row = 3, .col = 0 }, .{ .row = 3, .col = 3 }, .{ .row = 0, .col = 0 },
     .{ .row = 0, .col = 1 }, .{ .row = 0, .col = 2 }, .{ .row = 0, .col = 3 }, .{ .row = 1, .col = 0 },
     .{ .row = 1, .col = 1 }, .{ .row = 1, .col = 2 }, .{ .row = 2, .col = 1 }, .{ .row = 3, .col = 1 },
+};
+
+/// two_row layout: the top two rows in size order a..h (1 = largest), then the 8 free cells of the
+/// bottom half. `ordered` picks how many are ranked: 8 = a c e f / b d g h, 4 = the 2x2 block
+/// a c / b d. Empties are skipped by the penalty, so the order of the free cells is irrelevant.
+const two_row: [core.BoardCellCount]core.Position = .{
+    .{ .row = 0, .col = 0 }, .{ .row = 1, .col = 0 }, .{ .row = 0, .col = 1 }, .{ .row = 1, .col = 1 },
+    .{ .row = 0, .col = 2 }, .{ .row = 0, .col = 3 }, .{ .row = 1, .col = 2 }, .{ .row = 1, .col = 3 },
+    .{ .row = 2, .col = 0 }, .{ .row = 2, .col = 1 }, .{ .row = 2, .col = 2 }, .{ .row = 2, .col = 3 },
+    .{ .row = 3, .col = 0 }, .{ .row = 3, .col = 1 }, .{ .row = 3, .col = 2 }, .{ .row = 3, .col = 3 },
 };
 
 /// Cells of one 2x2 block in walk order: top-left, top-right, bottom-right, bottom-left.
@@ -1837,6 +1848,37 @@ test "layouts give different paths" {
     try std.testing.expectEqual(core.Position{ .row = 1, .col = 1 }, block[2]);
     try std.testing.expectEqual(core.Position{ .row = 2, .col = 2 }, block[12]);
     try std.testing.expect(snake[1].col != column[1].col);
+}
+
+test "two_row ranks the top two rows as a b c d e f g h" {
+    var path: [core.BoardCellCount]core.Position = undefined;
+    pathFor(.two_row, 0, &path);
+    const ranked = [8]core.Position{
+        .{ .row = 0, .col = 0 }, .{ .row = 1, .col = 0 }, .{ .row = 0, .col = 1 }, .{ .row = 1, .col = 1 },
+        .{ .row = 0, .col = 2 }, .{ .row = 0, .col = 3 }, .{ .row = 1, .col = 2 }, .{ .row = 1, .col = 3 },
+    };
+    try std.testing.expectEqualSlices(core.Position, &ranked, path[0..8]);
+}
+
+test "two_row scores its own order above the snake order of the same tiles" {
+    // a c e f / b d g h
+    const two_row_board: Board = .{
+        .{ 2048, 512, 128, 64 },
+        .{ 1024, 256, 32, 16 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    // a b c d / h g f e, the same tiles in the snake order of the same two rows
+    const snake_board: Board = .{
+        .{ 2048, 1024, 512, 256 },
+        .{ 16, 32, 64, 128 },
+        .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+    };
+    var w = baseline;
+    w.layout = .two_row;
+    w.ordered = 8;
+    try std.testing.expect(evaluateW(two_row_board, w) > evaluateW(snake_board, w));
 }
 
 test "ordered cut keeps only the leading path cells constrained" {
