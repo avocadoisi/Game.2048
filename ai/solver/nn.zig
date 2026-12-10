@@ -6202,14 +6202,77 @@ fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize,
     }
 }
 
+/// Bench-only switch (#422): when a table is installed, `forwardLeafF32` reads the pair LUT instead of
+/// `w1`. Null in every build that does not install one, so the shipped search is unchanged.
+var pair_lut_table: ?[]const f32 = null;
+
+pub fn setPairLutTable(table: ?[]const f32) void {
+    pair_lut_table = table;
+}
+
 /// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
 /// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
 pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
+    if (pair_lut_table) |table| return forwardLeafF32PairLut(net, table, board);
     return forwardLeafF32Head(net, board, cache, &net.w3, net.b3);
 }
 
 fn forwardLeafF32Head(net: *const Net32, board: Board, cache: *Cache, w3: []const f32, b3: f32) f64 {
     return forwardLeafF32HeadImpl(net, board, cache, true, w3, b3);
+}
+
+/// Two-cell first-layer LUT (#422): the f32 leaf's first layer is a sum of sixteen one-hot weight
+/// rows, and the eight horizontally adjacent cell pairs each choose one row out of 256, so the sums
+/// can be precomputed per pair. The table is `pairs * 256 * h1_size * 4 B` = 1 MiB at the default
+/// width against the 256 KiB `w1` it replaces: half the adds and half the loads, four times the
+/// working set. Opt-in and bench-only until `bench-forward` says the halves pay for the traffic.
+pub const pair_lut_pairs = core.BoardCellCount / 2;
+pub const pair_lut_len = levels * levels;
+pub const pair_lut_floats = pair_lut_pairs * pair_lut_len * h1_size;
+
+/// The table `forwardLeafF32PairLut` reads: `[pair][levelOf(a) | levelOf(b) << 4][hidden]`.
+pub fn buildPairLut(alloc: std.mem.Allocator, net: *const Net32) ![]f32 {
+    const table = try alloc.alloc(f32, pair_lut_floats);
+    for (0..pair_lut_pairs) |pair| {
+        for (0..pair_lut_len) |value| {
+            const lo_row = 2 * pair * levels + (value & (levels - 1));
+            const hi_row = (2 * pair + 1) * levels + (value >> 4);
+            const dst = table[(pair * pair_lut_len + value) * h1_size ..][0..h1_size];
+            for (0..h1_size) |h| dst[h] = net.w1[lo_row][h] + net.w1[hi_row][h];
+        }
+    }
+    return table;
+}
+
+/// `forwardLeafF32` with the first layer read from `buildPairLut`'s table. Same second layer and same
+/// activation, so only the first-layer summation order (and its rounding) differs.
+pub fn forwardLeafF32PairLut(net: *const Net32, table: []const f32, board: Board) f64 {
+    @setFloatMode(.optimized);
+    const V = @Vector(4, f32);
+    std.debug.assert(table.len == pair_lut_floats);
+    var a1: [h1_size]f32 = undefined;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        inline for (0..4) |lane| {
+            // Two pairs per lane, the same 4-lane shape `layer1LeafF32Into` uses for its 16 rows.
+            inline for (0..pair_lut_pairs / 4) |k| {
+                const pair = lane + 4 * k;
+                const value = pairLevel(board, pair);
+                acc[lane] += @as(V, table[(pair * pair_lut_len + value) * h1_size + c ..][0..4].*);
+            }
+        }
+        const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+        a1[c..][0..4].* = @max(z, @as(V, @splat(0)));
+    }
+    return layer2LeafF32Head(net, &a1, &net.w3, net.b3);
+}
+
+/// The table index of pair `pair`: the two cells' levels, low nibble first.
+fn pairLevel(board: Board, pair: usize) usize {
+    const a = board[(2 * pair) / core.BoardSize][(2 * pair) % core.BoardSize];
+    const b = board[(2 * pair + 1) / core.BoardSize][(2 * pair + 1) % core.BoardSize];
+    return levelOf(a) | (levelOf(b) << 4);
 }
 
 /// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
@@ -7678,6 +7741,55 @@ test "forwardF32 agrees with forward on every board of a game (#348)" {
     }
     try std.testing.expect(boards > 100);
     try std.testing.expect(worst < 1e-3);
+}
+
+test "the pair LUT leaf matches forwardLeafF32 on every board of a game (#422)" {
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const table = try buildPairLut(arena.allocator(), &net32);
+    var prng = std.Random.DefaultPrng.init(9001);
+    const rng = prng.random();
+    var cache: Cache = .{};
+    var worst: f64 = 0;
+    var boards: usize = 0;
+    for (0..2) |_| {
+        var state = core.GameState.gameStart(rng);
+        while (!state.isGameOver()) {
+            const want = forwardLeafF32(&net32, state.board, &cache);
+            const got = forwardLeafF32PairLut(&net32, table, state.board);
+            // The pair sums round differently from the 16-row sum, so this is the same f32-rounding
+            // agreement `forwardLeafF32` keeps with `forwardF32`, not bit equality.
+            worst = @max(worst, @abs(got - want));
+            const dir = bestMoveValue(.{ .single = &net }, state, .greedy) orelse break;
+            _ = state.move(dir, rng);
+            boards += 1;
+        }
+    }
+    try std.testing.expect(boards > 100);
+    // Worst over the 5,610 boards of these two games: 1.335e-5 (`nn.test` run of 2026-12-10), which
+    // is f32 rounding from summing 8 pair rows instead of 16 single rows, not a different function.
+    try std.testing.expect(worst < 1e-4);
+}
+
+test "the pair LUT is one row per pair value (#422)" {
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const table = try buildPairLut(arena.allocator(), &net32);
+    try std.testing.expectEqual(pair_lut_floats, table.len);
+    try std.testing.expectEqual(@as(usize, 8 * 256 * 128), pair_lut_floats);
+    // Every entry is the sum of the two rows the pair value names.
+    for (0..pair_lut_pairs) |pair| {
+        for (0..pair_lut_len) |value| {
+            const lo = 2 * pair * levels + (value & (levels - 1));
+            const hi = (2 * pair + 1) * levels + (value >> 4);
+            const row = table[(pair * pair_lut_len + value) * h1_size ..][0..h1_size];
+            for (0..h1_size) |h| try std.testing.expectEqual(net32.w1[lo][h] + net32.w1[hi][h], row[h]);
+        }
+    }
 }
 
 test "forwardLeafF32 agrees with forwardF32 on every board of a game" {
