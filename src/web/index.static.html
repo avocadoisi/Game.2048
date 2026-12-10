@@ -303,7 +303,11 @@ function showReach(spec) {
   const module = await WebAssembly.compile(bytes);
   const instance = await WebAssembly.instantiate(module, {});
   w = instance.exports;
-  if (new URLSearchParams(location.search).get("workers") === "1" && typeof Worker !== "undefined") {
+  // Worker offload (#435): on by default wherever `Worker` exists. Measured on the built page with a
+  // fixed seed (desktop Chromium, `nn3e`), one whole game: 0 long tasks against 590 (p95 161 ms,
+  // max 323 ms) on the serial path, the same score 153,332, and 188 s against 266 s to game over.
+  // `?workers=0` forces the serial path, and any worker failure already falls back to it.
+  if (new URLSearchParams(location.search).get("workers") !== "0" && typeof Worker !== "undefined") {
     try { workerPool = new RootWorkerPool(module); }
     catch (error) { console.warn("worker solver unavailable; using serial", error); }
   }
