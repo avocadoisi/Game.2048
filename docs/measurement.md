@@ -398,3 +398,38 @@ with `c(2048->4096) = 1.0000`, `c(4096->8192) = 0.9375`, `c(8192->16384) = 0.012
   軽いのは fast tier の **run** を省くのではなく、slow root を丸ごと走らせないから。
 - 58 → 57 本: `node table is cleared at the start of every top-level search (#263)` は `nn.zig:6347` に
   同じ本文があり、そちらは private に触れるので slow root からは削除した（#458）。
+
+## Web Worker 探索を既定にする（#435）
+
+#319 は worker offload を opt-in のまま close したが、根拠の p50 15.8 → 11.6 ms は wasm キャンペーン前
+（431.6 ms/手）の数字で、33.5 ms/手・`nn3e` の今は測り直されていなかった。同じ 1 局を
+worker あり / なしで通し、**探索のレイテンシ**と **UI の応答性**を分けて測った。
+
+手順（再現は手作業、Chromium）:
+
+1. `zig build wasm -Doptimize=ReleaseFast` して `zig-out/web` を `python3 -m http.server` で配る。
+2. 固定 seed で 1 局打つ: `crypto.getRandomValues` を `[12345, 67890]` に差し替えてから New game →
+   Solver: auto。`PerformanceObserver({ type: "longtask" })` を先に張り、終局（`Game over`）までの
+   long task の本数と p50 / p95 / max を取る。
+3. `?workers=1`（worker あり）と素の URL（`?workers=0`、なし）で同じ操作を繰り返す。
+
+| | worker なし | worker あり |
+| --- | ---: | ---: |
+| 最終スコア / 最大タイル（seed 12345, 67890） | 153,332 / 8192 | 153,332 / 8192（一致） |
+| main thread の long task（> 50 ms） | 590 本、合計 51.6 s | **0 本** |
+| long task p50 / p95 / max | 77 / 161 / 323 ms | — |
+| 終局までの実時間 | 266.2 s | **187.6 s** |
+
+読み:
+
+- **探索のレイテンシは変わらない**（同じ wasm を worker で走らせるだけ）が、**UI の応答性は 0 本 vs
+  590 本**で、違いは尾部そのもの。33.5 ms/手の平均でも終盤は 1 手 161 ms を超え、シリアル経路は
+  その間フレームを落とす。
+- 実時間は worker ありの方が 30% 短い。シリアル経路は 1 手ごとに main thread を 8 ms 予算の
+  `autoLoop` の中で塞ぐので、rAF の待ちが入る。
+- スコアが完全一致するので、worker 化は探索の決定を変えない（spawn も同じ）。
+
+判定: **採用（既定で有効、`?workers=0` で無効）**。`RootWorkerPool` の構築に失敗した場合は従来どおり
+単一スレッドへ落ちる。
+
+残る未検証はモバイル実機（#319 の残作業）と、`nn2` / `nn3` / `nn3e` 以外の方針がシリアルのままである点。
