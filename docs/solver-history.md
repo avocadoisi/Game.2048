@@ -4718,3 +4718,24 @@ seed 30000–30019、20 局（`min-level=13` = 8192 以上だけを対にする�
 
 再現: `zig build corner-exit -Doptimize=ReleaseFast -- 20 30000 ai/solver/nn_weights.bin 13`
 （`METRIC corner_exit_*` 行を stderr に出す）。
+
+## 2026-12-10: 4-ply 終盤に chance 質量カット 0.05 は効かない（#433）
+
+`deep3_mass`（#373）は 3-ply の葉を 30% 削って強さを落とさなかった。同じカットを出荷既定の
+`phase_h4` の両行（3-ply の中盤と 4-ply の終盤）に入れた `phase_h4_mass` を eval row 58 として足し、
+同じ net・同じ spawn tape で row 8（`phase_h4`）と pairrow した（seed 29000・40 局・rung 無し、
+`zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 1 pairrow 30 ai/solver/nn_weights.bin 1 - 8 58`）。
+
+| 行 | avg score | reach8192 | reach16384 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8 = `phase_h4` | 168,690.8 | 40/40 | 1/40 | 14,246.8 | 12.84 |
+| 58 = `phase_h4_mass`（0.05） | 152,474.9 | 36/40 | 0/40 | 9,779.9 | 8.69 |
+| 比 | −9.6% | −4 局 | −1 局 | **−31%** | **−32%** |
+
+paired diff（A − B）は平均 −16,215.9 ± 6,970.4（stderr）、better=15 worse=24 で、**A が有意に強い**。
+時間は −32% 取れるが、これは `phase_h4` が 1 手 12.8 ms かかる終盤の 4-ply を削っているためで、
+削った枝に強さの源がある（`deep3` で中立だった 3-ply 側だけでは説明できない差）。
+
+採用判定の門（paired の 95% 下限が −1% を上回る）を 1 seed で 2σ 超えて外したので、4 シードのゲートは
+回さない（`#433` の Do の「劣化しない」が 40 局で既に否定）。行 58 は残す — 別のカット値や 4-ply 行だけに
+絞った版を同じ row 機構で試せる。

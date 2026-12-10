@@ -2468,6 +2468,10 @@ pub const Mode = enum {
     /// the branching factor collapses, so the extra ply is cheap there and it is the ply that decides
     /// 4096 -> 8192.
     phase_h4,
+    /// `phase_h4` with the 5% cumulative-mass chance cut on every row (#433): the same tree with the
+    /// lowest-probability spawn branches dropped, which is where `deep3_mass` took 30% of the leaves
+    /// off `deep3` for no measurable strength (#373).
+    phase_h4_mass,
     /// `phase_h4` plus one more ply in the same zone: 5-ply once 2 or fewer empty cells are left, so
     /// the search sees the move after the spawn that follows the one it is judging (#137).
     phase_h5,
@@ -2555,6 +2559,12 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
     };
+    /// `phase_h4`'s two rows with `mass2_ply_cutoff` on each (#433). The ply and the 1e-2 spawn cut are
+    /// the same, so the only difference from `phase_h4` is the chance mass that is dropped.
+    const phase_h4_mass = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff, .mass_cutoff = mass2_ply_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff, .mass_cutoff = mass2_ply_cutoff },
+    };
     const phase_h5 = [_]Phase{
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
@@ -2607,6 +2617,7 @@ fn schedule(mode: Mode) []const Phase {
         .phase_h2 => &phase_schedules.phase_h2,
         .phase_h3 => &phase_schedules.phase_h3,
         .phase_h4 => &phase_schedules.phase_h4,
+        .phase_h4_mass => &phase_schedules.phase_h4_mass,
         .phase_h5 => &phase_schedules.phase_h5,
         .phase_h4f => &phase_schedules.phase_h4f,
         .phase_h4c3 => &phase_schedules.phase_h4c3,
@@ -2741,7 +2752,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2750,7 +2761,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -7224,6 +7235,24 @@ test "phase_h4 leaves the earlier schedules alone (#171)" {
             .{ .ply = 3, .cutoff = phase_tight_cutoff };
         try std.testing.expectEqual(h3, phaseDepth(.phase_h3, board));
     }
+}
+
+test "phase_h4_mass is phase_h4 with the mass cut added (#433)" {
+    // Same rows, same plies, same 1e-2 spawn cut: the mass cut is the only difference, so a screen
+    // between the two modes measures the chance-mass pruning and nothing else.
+    for (0..17) |empties| {
+        const board = boardWithEmpties(empties);
+        const h4 = phaseDepth(.phase_h4, board);
+        const mass = phaseDepth(.phase_h4_mass, board);
+        try std.testing.expectEqual(h4.ply, mass.ply);
+        try std.testing.expectEqual(h4.cutoff, mass.cutoff);
+        try std.testing.expectEqual(mass2_ply_cutoff, mass.mass_cutoff);
+        try std.testing.expectEqual(@as(f64, 0), h4.mass_cutoff);
+    }
+    // and the two rows `phase_h4` matches are still the ones the shipped endgame uses
+    const endgame = boardWithEmpties(1);
+    try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_h4, endgame).ply);
+    try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_h4, boardWithEmpties(4)).ply);
 }
 
 test "value cache keeps one entry per board and search depth (#157)" {

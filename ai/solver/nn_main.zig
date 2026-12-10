@@ -1169,6 +1169,10 @@ const all_rows = [_]EvalRow{
     // : `deep3` with the 5% mass cut at every chance node, on top of the 1e-2 spawn cut (#373).
     .{ .name = "nn 3-ply + mass cutoff 0.05 (#373)", .spec = .{ .nn = .{ .mode = .deep3_mass } } },
     .{ .name = "nn phase h4 + post-8192 snake rerank 0.2 (#391)", .spec = .{ .nn = .{ .mode = .phase_h4, .opts = .{ .rerank = .{ .margin = 0.05, .weight = 0.2, .min_max_tile = 8192, .score = &snakeScore } } } } },
+    // #433: `phase_h4` with the 5% cumulative-mass chance cut on both rows. The 3-ply row is where
+    // `deep3_mass` (#373) took 30% of the leaves off `deep3` for no measurable strength; the 4-ply
+    // endgame row is the one that costs 20x a 2-ply move (#433), so the cut is tried on it too.
+    .{ .name = "nn phase h4 + mass cutoff 0.05 (#433)", .spec = .{ .nn = .{ .mode = .phase_h4_mass } } },
 };
 
 const Eval = struct {
@@ -2556,7 +2560,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 58), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 59), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -2582,6 +2586,8 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn phase h4 + snake rerank 0.5 (#152)", all_rows[47].name);
     try std.testing.expectEqualStrings("nn phase h4 + post-8192 snake rerank 0.2 (#391)", all_rows[57].name);
     try std.testing.expectEqual(@as(core.Tile, 8192), all_rows[57].spec.nn.opts.rerank.?.min_max_tile);
+    try std.testing.expectEqualStrings("nn phase h4 + mass cutoff 0.05 (#433)", all_rows[58].name);
+    try std.testing.expectEqual(nn.Mode.phase_h4_mass, all_rows[58].spec.nn.mode);
 }
 
 test "spawn-sample rows 21..26 only change the sample (#320)" {
