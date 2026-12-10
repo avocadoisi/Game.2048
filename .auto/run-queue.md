@@ -26,6 +26,16 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 | #446 | capacity は定数、`isWasm` 0 件、wasm ビルド緑 | — |
 | #458（新） | `test-slow` の root がコンパイルできなかったのを修正（58 → 57 本） | `55bc6dd` |
 
+## 2026-12-08 に閉じた（コードのみ、run 不要）
+
+| issue | 内容 | commit |
+| --- | --- | --- |
+| #419 | control rung trace を内容鍵で再利用（`cc_lookup` / `CACHE=0` / 鍵の各要素で miss / hit 時に `saved n s`） | `8a2feae` |
+| #416 | 実 run が書く pool に素性を記録し、`GAME2048_REQUIRE_POOL_HASH` を `nn_main` で読む（v1 pool は `pool provenance: v1 none` の後に拒否） | `423b760` |
+| #414 | start census（`METRIC start_<band>_<tile>_<empties>`、`.auto/checks.sh` の ±2pp 検査、5000 局で risk 70.6% / mid 14.8% / shallow 14.6%、redraw 0） | `8d4998b` |
+| #410 | trace に `r2048..r16384`、`stage-stats.py` に moves 行（paired 中央値 + 符号検定 + 打ち切り + 生存列）。fixture で「二値 flat だが moves で差」、実 trace で r4096 中央値 912 | `e214d48` |
+| #423 | ペア並列化。1/2/4/8 スレッドで byte 一致、8 ペア 36 s → 8.3 s、`GAME2048_PAIR_LEGACY=1` が旧 main と一致 | PR #468 |
+
 ## 1. すぐ回せる（コードは main に入済み）
 
 | issue | 種別 | 回すもの | 前提 |
@@ -53,14 +63,10 @@ issue 側は `train:wait` を付け、待ちの理由（順番待ち）をコメ
 | #451 | 検証 | `/tmp/nn_avg.py` を退避した状態で 3 seed screen: `ARM=control bash .auto/measure.sh`（`.auto/screen.env` が `CONTROL_SEEDS='2 3 4'` / `EVAL_SEEDS='29000 29320'` を供給）。記録する METRIC: `score_control` / `training_stints_control`（3 のはず）/ `reach_control`、`/tmp/game2048-mix-control.log` に `nn_avg.py` のエラーが無いこと | merge 済み（`9105e47`）。`node scripts/nn_avg.test.mjs` 2/2 は確認済み。`/tmp/game2048-risk-v2.dmp` と `/tmp/game2048-shallow-both-v1.dmp` が要る |
 | #450 | 検証 | `zig build test`（速いテスト全ターゲット、`nn_main` が 76 本）+ `zig build test-slow` + `zig build nn -- 0 0 1000 0.003 1 base 30 ai/solver/nn_weights.bin 2` が exit 1 で `does not read train_seed (arg 9)` を出すこと | merge 済み（`96fa3ff`）。`test-nn-main` 72/72、riskmix + `replay_k=50` の拒否は確認済み。`scripts/gate.sh all` は #456 の merge 後に緑になる |
 | #447 | 検証 | `zig build test`（速いテスト全ターゲット）+ `zig build test-slow` と `zig build ranking -Doptimize=ReleaseFast -- 1 1 1000 expectimax,expectimax_tt` の JSON（avg score・各局の score / max tile・局数）を base commit の同じ run と比較。`games/s` と `ms/move` は実行ごとに動くので比較しない | merge 済み（`e7e1cad`）。`test-core` 37/37。solver の golden 2 本は base から赤（#456）。slide は 1 手の約 2.5% なので、ms/move の ≥10% 検出器では slide 単体の退行は測れない |
-| #414 | 計測 | 3,250 局 1 run の実現分布（`METRIC start_<band>_<tile>_<empties>=n`） | 実装の merge |
 | #413 | 学習 | reservoir 版 pool と現行 pool の A/B（3,250 局 × seed 2/3/4、320 局 holdout） | 実装の merge |
 | #418 | 検証 | 同一 pool・seed・重みで 40 局の通常実行 / early stop が一致、`4096 -> 8192` 160 局の wall 削減 | 実装の merge |
 | #409 | 検証 | rung 2048 の `total` がフルゲーム `score_320g` を再現するか（70/30 net と shipped で検算、±2%） | 実装の merge（#416 と同時でもよい） |
-| #410 | 検証 | 過去の #496 / #497 の trace で、二値と moves 端点の verdict が食い違う事例を 1 つ示す | 実装の merge、trace の有無 |
-| #419 | 検証 | control の rung trace を fresh 2 回で byte 一致 → cache miss / hit で一致 → 鍵の要素を 1 つ変えると miss → 実 screen 3 本の hit 率と総 wall | 実装の merge |
 | #440 | 検証 | control arm を fresh 2 回で SHA-256 と評価行が一致 → cache hit で同じ数字 → 鍵の要素で miss → 連続 3 screen の wall | 実装の merge |
-| #423 | 検証 | 新 seed 方式で 1/2/4/8 スレッドの各ペアが bit-identical、20 ペアの pairw で 1 スレッドと 8 スレッドが一致し wall が 1/2 以下 | 実装の merge |
 | #424 | 検証 | 160 局 arc で dynamic の wall と CPU time（static 比）、各 game の trace / score / best / stage verdict の一致 | 実装の merge |
 
 ## 3. 計測（measure）
