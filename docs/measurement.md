@@ -209,6 +209,41 @@ nets it names (`/tmp/kept-150k.bin` and `ai/solver/nn_weights.bin`) are byte-ide
 (`fc7655f5…`), so the +12.8k gap it quotes no longer exists to preserve, and the other nets on disk are
 transitive-layer nets that row 2 and row 9 refuse (`nn transitive failure`).
 
+## The speed harness measures the campaign's config (#434)
+
+The gate's speed job and the campaign disagreed by 43 %: `.auto/speed.sh` reported 0.577 ms/move while
+the campaign recorded 0.404. Nothing had regressed; the two were building and running differently.
+
+`nn_main.zig` turns the root pool off whenever `games > 1`, so every campaign eval is serial, while
+`speed.sh` ran `GAMES=1` with the pool on — and its metric is *user CPU seconds*, which with four
+threads is the sum of all four divided by one game's moves. Fixing the move count alone is not enough
+(the pool's work is real CPU); pinning `GAME2048_ROOT_THREADS=1` is what makes the number comparable.
+
+Same net, seed 9200, `resume 30 … 0,2`, one 2-ply game (6742 moves), best of 3:
+
+| weights | `-Dnn-simd` | root pool | ms/move |
+| --- | --- | --- | ---: |
+| f32 (default) | off | off (**campaign**) | 0.393 |
+| f32 | on | off | 0.390 |
+| f32 | off | on (`GAMES=1`, old harness) | 0.570 |
+| f32 | on | on | 0.565 |
+| f64 | off | off | 0.762 |
+| f64 | on | off | 0.742 |
+| f64 | off | on | 1.175 |
+| f64 | on | on | 1.182 |
+
+- The 0.404 → 0.577 gap is the pool, in full: 0.570 against 0.393, +45 %. With the pin,
+  `GAMES=1 REPS=2 bash .auto/speed.sh` reports 0.398 on this machine.
+- `-Dnn-simd` is −1 % (noise) on this build; the flag stays in the forward-pass microbenchmark where it
+  is the thing being measured.
+- f64 weights cost +90 % (0.742 against 0.393) on identical work, which is #348's subject, not a
+  regression.
+
+So `speed.sh` now builds `-Dnn-f32=true` explicitly and runs with `GAME2048_ROOT_THREADS=1`
+(`ROOT_THREADS` to override); `.auto/suite.sh` already pinned the pool and `measure.sh`'s multi-game
+runs get the same setting from `nn_main.zig`. The `SPEED_MS_PER_MOVE` threshold stays at 1.50: it is a
+wide watch on a shared runner, not a calibration of this laptop.
+
 ## A batch and the root pool (#432)
 
 `nn.deepMove` can split one root over three pool workers plus the caller. A batch of runs already puts

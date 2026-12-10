@@ -68,6 +68,8 @@ jobs:
   # (`.auto/speed.sh`), which the machine's load cannot inflate — but a shared GitHub runner is not
   # this laptop, so the limit has to be calibrated there before it can fail a build. Until the
   # `SPEED_MS_PER_MOVE` repository variable is set, the job only reports the metric (#376).
+  # Since #434 the harness pins the config the campaign actually measures (f32 weights, root pool off),
+  # so this number is comparable with the campaign's 0.404 ms/move instead of the pool-on 0.577.
   speed:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

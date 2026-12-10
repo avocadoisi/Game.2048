@@ -17,6 +17,13 @@ GAMES="${GAMES:-1}"
 REPS="${REPS:-3}"
 SEED="${SEED:-9200}"
 NET="${NET:-ai/solver/nn_weights.bin}"
+# The build and the pool setting the campaign actually measures (#434). f32 weights are the native
+# default (`build.zig`) and `-Dnn-simd` is noise on this machine (0.390 against 0.393 ms/move), so the
+# flag is stated rather than left implicit. The root pool is pinned *off* because `nn_main.zig` turns it
+# off whenever `games > 1`, so every campaign eval is serial: a GAMES=1 run leaves the pool on, and its
+# user CPU is four threads' work divided by one game's moves. That is 0.570 ms/move against the serial
+# 0.393 on the same build and seed — the whole of the "+43 % regression" in #376.
+ROOT_THREADS="${ROOT_THREADS:-1}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -67,7 +74,8 @@ printf '%s\n\n' "${fs_out%$'\n'*}"
 echo "METRIC forward_scalar_ns=$fs_ns"
 
 # One 2-ply game: 6000+ moves of serial search, so msg/move is the real latency.
-zig build nn -Doptimize=ReleaseFast --verbose -- 0 "$GAMES" "$SEED" 0.003 1 resume 30 "$NET" 1 - - - 0,2 \
+GAME2048_ROOT_THREADS="$ROOT_THREADS" \
+  zig build nn -Doptimize=ReleaseFast -Dnn-f32=true --verbose -- 0 "$GAMES" "$SEED" 0.003 1 resume 30 "$NET" 1 - - - 0,2 \
   >"$TMP/first" 2>"$TMP/build"
 nn_exe="$(exe_from_verbose nn "$TMP/build")"
 echo "nn exe: $nn_exe"
@@ -78,7 +86,7 @@ moves=""
 reach=""
 for _ in $(seq 1 "$REPS"); do
   [ -z "$moves" ] && moves="$(sed -n 's/.* moves=\([0-9.]*\) .*/\1/p' "$TMP/first" | head -1)"
-  cpu="$(cpu_seconds "$nn_exe" 0 "$GAMES" "$SEED" 0.003 1 resume 30 "$NET" 1 - - - 0,2)"
+  cpu="$(GAME2048_ROOT_THREADS="$ROOT_THREADS" cpu_seconds "$nn_exe" 0 "$GAMES" "$SEED" 0.003 1 resume 30 "$NET" 1 - - - 0,2)"
   line="$(grep '^nn 2-ply' "$TMP/out" || true)"
   [ -z "$line" ] && { echo "run failed:"; tail -5 "$TMP/out"; exit 1; }
   [ -z "$score" ] && score="$(sed -n 's/.* score=\([0-9.]*\) .*/\1/p' <<<"$line")"
