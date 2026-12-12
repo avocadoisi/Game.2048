@@ -42,6 +42,7 @@ import math
 import statistics
 import sys
 from pathlib import Path
+from statistics import NormalDist
 
 
 class TraceMismatchError(Exception):
@@ -272,9 +273,29 @@ def nearest_rank(sorted_values, fraction):
     return sorted_values[min(len(sorted_values) - 1, max(0, round(fraction * (len(sorted_values) - 1))))]
 
 
+def obf_boundary(looks, look, alpha):
+    """The O'Brien-Fleming boundary a look must beat to stop a stage early (#420).
+
+    `look` of `looks` equally sized looks: a two-sided exact test whose level at look `k` is
+    `2 * (1 - Phi(z_{1-alpha/2} / sqrt(k/K)))`. The first looks are therefore very hard to fail on —
+    the shape that keeps a group-sequential stop from spending the stage's error early — while the
+    last look lands on `alpha` itself, so an early fail never costs the final verdict its meaning.
+    """
+    t = look / looks
+    z = NormalDist().inv_cdf(1 - alpha / 2) / math.sqrt(t)
+    return 2 * (1 - NormalDist().cdf(z))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", type=int, required=True)
+    parser.add_argument("--target", type=int)
+    parser.add_argument(
+        "--obf",
+        type=int,
+        nargs=3,
+        metavar=("LOOKS", "LOOK", "ALPHA_PERCENT"),
+        help="print the O'Brien-Fleming boundary of one look (ALPHA_PERCENT is 5 for a 5% stage) and exit",
+    )
     parser.add_argument("--tolerance", type=float, default=0.01)
     parser.add_argument("--saturated", type=float, default=0.95)
     parser.add_argument("--floor-gap", type=float, default=0.05)
@@ -285,9 +306,19 @@ def main():
         default="auto",
         help="`auto` (the control's quartiles) or comma separated move counts for the reach<N> columns",
     )
-    parser.add_argument("candidate")
-    parser.add_argument("control")
+    parser.add_argument("candidate", nargs="?")
+    parser.add_argument("control", nargs="?")
     args = parser.parse_args()
+    if args.obf:
+        looks, look, alpha_percent = args.obf
+        if not 1 <= look <= looks:
+            parser.error(f"--obf: look {look} must be within 1..{looks}")
+        print(f"{obf_boundary(looks, look, alpha_percent / 100):.6f}")
+        return 0
+    if args.target is None:
+        parser.error("--target is required unless --obf is given")
+    if not args.candidate or not args.control:
+        parser.error("candidate and control traces are required")
     args.horizons = (
         "auto" if args.horizons.strip() == "auto" else [int(value) for value in args.horizons.split(",") if value]
     )
