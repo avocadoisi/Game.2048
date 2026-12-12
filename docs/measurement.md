@@ -466,3 +466,33 @@ wasm で既定にするかは static memory 予算と smoke test を通す別の
 bench 専用で、探索に繋ぐのは `nn.setPairLutTable`（null が既定）だけ。
 
 再現: `zig build bench-forward -Doptimize=ReleaseFast`。
+
+## pool の生成元は verdict を決めるか（#421）
+
+rung 評価は pool の盤面から始まる。pool は「別 seed の自己対戦で記録する」と決まっている（#408）が、
+記録する net の policy が pool の中身を変え、その差が verdict を動かすなら、net ごとに pool が違う
+screens は比較できない。2 net × 2 pool の 2×2 で interaction を測った。
+
+- net は同 recipe（shipped net から riskmix 20,000 games、train seed 1 と 2）。
+- pool は各 net が自分で記録した pool（`riskdump2 30` games、seed 991100 と 991700）。
+- 各 cell は `riskmix 30` の rung 2048 eval 320 games（8 ranges × 40、seed 29000）。
+
+| net | pool | score | ± |
+| --- | --- | ---: | ---: |
+| net1 | pool A（net1 記録） | 120,535.9 | 2,318.7 |
+| net2 | pool A | 122,437.5 | 1,488.0 |
+| net1 | pool B（net2 記録） | 123,346.2 | 1,628.8 |
+| net2 | pool B | 126,860.3 | 2,016.2 |
+
+interaction = (net2 on B − net1 on B) − (net2 on A − net1 on A) = **−1,612.5 ± 3,782.7**。
+正負どちらの 2σ も越えない: **pool の生成元が verdict を決める証拠は無い**。
+
+同じ表の列平均からは pool の主効果が出る: pool B は A より **+3,616（± 1,892、約 3%）** 高い。これは
+net に依らず B の盤面がわずかに易しいということで、interaction ではない。verdict を動かすには
+pool 間の差が net 間の差より net ごとに大きい必要があり、その形は出ていない。
+
+限界: 2 net は同じ recipe の 20,000 games 違いで、pool A と B の分布もそれだけ近い。policy が大きく
+違う 2 net では pool の差も大きくなるので、この 0 は「この分解能では 0」であって上限を与えない。
+
+再現: `GAMES=320 RANGES=8 SEED=29000 scripts/cross-pool.sh <net A> <net B>`（同一内容の pool は
+`.auto/cache/eval-pool` に残るので 2 回目は記録を飛ばす。1 回 16 分）。
