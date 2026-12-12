@@ -466,3 +466,24 @@ wasm で既定にするかは static memory 予算と smoke test を通す別の
 bench 専用で、探索に繋ぐのは `nn.setPairLutTable`（null が既定）だけ。
 
 再現: `zig build bench-forward -Doptimize=ReleaseFast`。
+
+## pair LUT を探索に繋ぐ（#422）
+
+bench 専用だった pair LUT（前節）を、探索の葉に既定で入れた。`-Dnn-pair-lut` は既定 true で、
+`nnNetF32` が f32 へ変換した直後に 1 MiB の静的表を一度だけ埋め、`setPairLutTable` で据える
+（`-Dnn-pair-lut=false` で表ごと落ちる）。shipped net、rung 2048、`riskmix 30`、160 games
+（4 ranges × 40、seed 29000、pool は eval-pool の cache）で切り替えた:
+
+| `-Dnn-pair-lut` | score | moves | leaves | ms/move | score/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| false | 124,481.4 ± 1,020.6 | 5,018.3 | 644,546,993 | 0.11 | 233,609.9 |
+| true | 124,481.4 ± 1,020.6 | 5,018.3 | 644,546,993 | 0.09 | 266,996.3 |
+
+**手・score・魅力の統計・leaves が全桁一致で 1.143x**。葉の差は 1.3e-5 で、着手段を変えない
+（leaves が同じなので探索木も同じ）。
+
+wasm は変わらない: モジュールは 2,427,787 B のまま、`nn3` の ms/move も 23.17 → 23.79 と差が無い。
+ブラウザの探索は int16 の `.single` net で葉を読む（`f32_weights = false`）ので LUT を参照しない。
+browser が f32 の葉に移るなら +1 MiB の static memory を予算に入れる必要がある。
+
+判定: **native は既定で採用**（同じ手で 1 局 14% 速い、1 MiB の BSS）。wasm は影響なし。

@@ -34,6 +34,10 @@ pub fn build(b: *std.Build) void {
     // faster per move at the same score, and the browser module already shipped f32; `-Dnn-f32=false`
     // restores the f64 reference (and the exact numbers in docs/solver-history.md).
     const nn_f32 = b.option(bool, "nn-f32", "evaluate the net from f32 weights (#348)") orelse true;
+    // Install the pair LUT in the leaf (#422): the first layer's 8 pair rows come from a 1 MiB table
+    // indexed by the two cells' levels, built once from the net. 1.14x per move on native at the same
+    // moves; the cost is 1 MiB of static memory, which the browser module pays at instantiate.
+    const nn_pair_lut = b.option(bool, "nn-pair-lut", "install the pair LUT in the leaf (#422, 1 MiB, 1.14x per move)") orelse true;
     // Reward shaping (#148): potential-based shaping on the empty-cell count, gamma = 1. 0 (default)
     // is the shipped reward, so the default build and every measured number stay unchanged.
     const nn_shaping = b.option(f64, "shaping", "reward shaping weight on the empty-cell potential (default 0)") orelse 0;
@@ -51,6 +55,7 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(bool, "simd", nn_simd);
     width_opts.addOption(f64, "leaky", nn_leaky);
     width_opts.addOption(bool, "f32_weights", nn_f32);
+    width_opts.addOption(bool, "pair_lut", nn_pair_lut);
     width_opts.addOption(f64, "shaping", nn_shaping);
     width_opts.addOption(f64, "step", nn_step_bonus);
     width_opts.addOption(bool, "slow_tests", slow_tests);
@@ -65,6 +70,7 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(bool, "simd", true);
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", false);
+    wasm_width_opts.addOption(bool, "pair_lut", nn_pair_lut);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);
     wasm_width_opts.addOption(f64, "step", nn_step_bonus);
     wasm_width_opts.addOption(bool, "slow_tests", slow_tests);

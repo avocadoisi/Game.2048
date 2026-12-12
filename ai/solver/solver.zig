@@ -277,7 +277,11 @@ pub fn shippedNet() *const nn.Net {
 threadlocal var cached_net_f32: ?nn.Net32 = null;
 
 fn nnNetF32() *const nn.Net32 {
-    if (cached_net_f32 == null) cached_net_f32 = nn.toF32(nnNet());
+    if (cached_net_f32 == null) {
+        cached_net_f32 = nn.toF32(nnNet());
+        // The pair LUT is built from the same conversion, once per thread (#422).
+        if (comptime nn.pair_lut) nn.installPairLut(&cached_net_f32.?);
+    }
     return &cached_net_f32.?;
 }
 

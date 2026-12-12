@@ -6244,6 +6244,13 @@ pub const pair_lut_floats = pair_lut_pairs * pair_lut_len * h1_size;
 /// The table `forwardLeafF32PairLut` reads: `[pair][levelOf(a) | levelOf(b) << 4][hidden]`.
 pub fn buildPairLut(alloc: std.mem.Allocator, net: *const Net32) ![]f32 {
     const table = try alloc.alloc(f32, pair_lut_floats);
+    fillPairLut(table, net);
+    return table;
+}
+
+/// Fill `table` (exactly `pair_lut_floats` long) from the net's first layer.
+pub fn fillPairLut(table: []f32, net: *const Net32) void {
+    std.debug.assert(table.len == pair_lut_floats);
     for (0..pair_lut_pairs) |pair| {
         for (0..pair_lut_len) |value| {
             const lo_row = 2 * pair * levels + (value & (levels - 1));
@@ -6252,7 +6259,15 @@ pub fn buildPairLut(alloc: std.mem.Allocator, net: *const Net32) ![]f32 {
             for (0..h1_size) |h| dst[h] = net.w1[lo_row][h] + net.w1[hi_row][h];
         }
     }
-    return table;
+}
+
+/// The search's own table (#422): filled once from the shipped net and left installed, so every f32
+/// leaf reads it. It is static, so a `-Dnn-pair-lut=false` build does not carry the 1 MiB at all.
+pub const pair_lut = width.pair_lut;
+var pair_lut_static: [pair_lut_floats]f32 = undefined;
+pub fn installPairLut(net: *const Net32) void {
+    fillPairLut(&pair_lut_static, net);
+    setPairLutTable(&pair_lut_static);
 }
 
 /// `forwardLeafF32` with the first layer read from `buildPairLut`'s table. Same second layer and same
