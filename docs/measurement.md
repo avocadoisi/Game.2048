@@ -529,3 +529,34 @@ pool 生成元と評価 net の交互作用はこの解像度では読めない�
 
 注意: この表は「自分で録った pool と別方策で録った pool」の比較で、学習 dump そのものとの比較ではない。
 学習 dump を使った場合の差は `ALLOW_SEEN_POOL=1` で同じ手順を回せば測れる。
+
+## start mix を batch quota で固定する（#415）
+
+`mixedStartState` はゲームごとに独立抽選するので、batch 8 で pool 30% だと 1 batch の pool 開始が
+0〜4 本に振れる。`GAME2048_START_QUOTA=1` はその抽選を batch 単位の quota に置き換える: 各 batch の
+pool 本数は累積シェアの差（`floor(n·p) − floor(m·p)`）で決まり、端数は batch をまたいで回転する。
+rot は slot の割り当てで行うので、pool 開始がいつも同じ thread に乗ることもない。
+
+40 games・`riskmix 30`・seed 7 の census（`GAME2048_START_STATS=1`）:
+
+| `GAME2048_START_QUOTA` | pool（mid+shallow） | opening | 要求との差 |
+| --- | --- | --- | --- |
+| 0 | 13（32.5%） | 27 | +1 本 |
+| 1 | 12（30.0%） | 28 | 0 本 |
+
+quota on では 40 games の pool 本数が要求どおり 12 本、opening が 28 本で、band シェアの分散が
+0 になることが確かめられた（pool 内の mid/shallow の比は pool 抽選のまま）。
+
+3,250 games の fine-tune × seeds 2/3/4、320 games holdout（rung 2048、`riskmix 30`、seed 29000、
+8 ranges）:
+
+| seed | 現行 | quota | 差 |
+| --- | ---: | ---: | ---: |
+| 2 | 121,886.8 | 126,995.4 | +5,109（+4.2%） |
+| 3 | 121,773.6 | 123,631.4 | +1,858（+1.5%） |
+| 4 | 121,553.3 | 119,850.8 | −1,702（−1.4%） |
+
+平均 +1,755（+1.4%）、符号は 2 勝 1 敗。±4% ルールでは**採らない**（既定 off の opt-in として残す）。
+quota が消すのは start mix の分散であって、320 局 holdout の分解能（±1.5〜3k）より小さい差を
+安定して作るわけではない、というのがこの結果の読み。決定性（同じ比率で必ず回す）が要る場面のために
+knob は残す。
