@@ -3440,6 +3440,12 @@ pub const Options = struct {
     /// (one draw splits `[0, restart_percent)` risk, then `shallow_percent` shallow, rest opening),
     /// and zero draws nothing, so every existing variant stays bit-identical.
     shallow_percent: u8 = 0,
+    /// Batch quota for the start mix (#415): `trainBatchOpts` then pins each game's start class so a
+    /// batch of 6 at 30% carries exactly 2 non-opening starts instead of 0..3. Off by default, which
+    /// keeps `mixedStartState`'s one draw and its rng consumption exactly as shipped.
+    start_quota: bool = false,
+    /// The start class the quota plan pinned for this game; null draws it (#415).
+    start_class: ?StartBand = null,
     /// Average every search leaf (`Search.leaf`) over the 8 dihedral transforms of the board instead of
     /// one forward pass: less evaluation noise at 8x the leaf cost. The 1-ply modes (`.greedy`/`.chance`)
     /// have no `Search` and are unchanged.
@@ -5082,7 +5088,27 @@ fn mixedStartState(rng: std.Random, opts: Options) GameState {
     return state;
 }
 
+/// The state a pinned start class means, drawn without the class draw (#415). The risk and opening
+/// starts consume the rng like their drawn counterparts; a `shallow` draw covers both pool bands, and
+/// `shallowStartState` records the band the board actually sits in.
+fn pinnedStartState(rng: std.Random, opts: Options, class: StartBand) GameState {
+    switch (class) {
+        .risk => {
+            const state = restartState(rng, opts.dump.?, opts.risk_restart);
+            recordStart(state.board, .risk);
+            return state;
+        },
+        .shallow, .mid => return shallowStartState(rng, opts.shallow_dump.?),
+        .opening => {
+            const state = GameState.gameStart(rng);
+            recordStart(state.board, .opening);
+            return state;
+        },
+    }
+}
+
 fn trainingStartState(rng: std.Random, opts: Options) GameState {
+    if (opts.start_class) |class| return pinnedStartState(rng, opts, class);
     if (opts.shallow_percent > 0) return mixedStartState(rng, opts);
     if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
         opts.restart_percent,
@@ -5379,7 +5405,16 @@ pub fn trainingSeed(seed: u64, index: usize) u64 {
     return seed +% @as(u64, @intCast(index));
 }
 
-const BatchGameCtx = struct { net: *const Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
+const BatchGameCtx = struct {
+    net: *const Net,
+    seed: u64,
+    first_game: usize,
+    lr: f64,
+    want_diag: bool,
+    opts: Options,
+    /// One class per game in the batch when the quota is on (#415); unused otherwise.
+    classes: [parallel.max_threads]StartBand = @splat(.opening),
+};
 
 const BatchGame = struct {
     net: Net,
@@ -5395,13 +5430,71 @@ fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
     const game = ctx.first_game + i;
     var result: BatchGame = .{ .net = ctx.net.*, .score = 0, .moves = 0 };
     var rng = std.Random.DefaultPrng.init(trainingSeed(ctx.seed, game));
-    const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, ctx.opts);
+    var game_opts = ctx.opts;
+    if (game_opts.start_quota) game_opts.start_class = ctx.classes[i];
+    const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, game_opts);
     result.score = trained.score;
     result.moves = trained.moves;
     result.capped = trained.capped;
     result.timed_out = trained.timed_out;
     result.max_tile = trained.max_tile;
     return result;
+}
+
+/// One start class per game in `[first_game, first_game + games)` (#415). Counts are the running
+/// difference of the cumulative share, so the remainder rotates across batches instead of piling up in
+/// every one: at 30% with batches of 6 a batch carries 1 or 2 non-opening starts and the run as a whole
+/// keeps exactly 30%. The risk band comes first, then the shallow pool, then openings; within a batch the
+/// classes are spread by stride so no thread's games are the ones that always carry the pool starts.
+fn quotaPlan(first_game: usize, games: usize, opts: Options) [parallel.max_threads]StartBand {
+    var plan: [parallel.max_threads]StartBand = @splat(.opening);
+    const risk_permille: usize = @as(usize, opts.restart_percent) * 10 + @as(usize, @intFromBool(opts.restart)) * 1000;
+    const shallow_permille: usize = @as(usize, opts.shallow_percent) * 10;
+    const risk_total = cumShare(first_game + games, risk_permille) - cumShare(first_game, risk_permille);
+    const shallow_total = cumShare(first_game + games, shallow_permille) - cumShare(first_game, shallow_permille);
+    // The batch size is fixed, so the rotation has to live in which slot carries the class: slot `i`
+    // takes absolute position `i + first_game`, so successive batches put the pool starts on other
+    // threads while every batch keeps its exact count.
+    for (0..games) |i| {
+        const p = (i + first_game) % games;
+        plan[i] = if (p < risk_total) .risk else if (p < risk_total + shallow_total) .shallow else .opening;
+    }
+    return plan;
+}
+
+/// `round`-free cumulative share: the count in `[first, first + games)` when every game up to `n` has
+/// `permille` of a class.
+fn cumShare(n: usize, permille: usize) usize {
+    return n * permille / 1000;
+}
+
+test "the start quota pins exact per-batch counts and rotates the remainder (#415)" {
+    // 30% over batches of 8: the cumulative share is 2.4 per batch, so batches carry 2 or 3 pool starts
+    // and three batches carry exactly 7 (floor of 24 * 30%), not 0..8 per batch.
+    var opts: Options = .{ .shallow_percent = 30 };
+    var total: usize = 0;
+    for (0..3) |batch| {
+        const plan = quotaPlan(batch * 8, 8, opts);
+        var pool: usize = 0;
+        for (plan[0..8]) |class| pool += @intFromBool(class != .opening);
+        try std.testing.expect(pool == 2 or pool == 3);
+        total += pool;
+    }
+    try std.testing.expectEqual(@as(usize, 7), total);
+    // A risk share is folded into the same plan: 25% risk + 25% pool over a batch of 8 is 2 + 2.
+    opts = .{ .restart_percent = 25, .shallow_percent = 25 };
+    const plan = quotaPlan(0, 8, opts);
+    var risk: usize = 0;
+    var shallow: usize = 0;
+    for (plan[0..8]) |class| {
+        risk += @intFromBool(class == .risk);
+        shallow += @intFromBool(class == .shallow);
+    }
+    try std.testing.expectEqual(@as(usize, 2), risk);
+    try std.testing.expectEqual(@as(usize, 2), shallow);
+    // Off is the shipped draw: no class is pinned, so `trainingStartState` reads the same rng.
+    try std.testing.expect(!opts.start_quota);
+    try std.testing.expect(opts.start_class == null);
 }
 
 /// What a batch reports back to the CLI: the score of the last game (the historical return of
@@ -5471,6 +5564,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
         .lr = lr,
         .want_diag = diag != null,
         .opts = thread_opts,
+        .classes = if (thread_opts.start_quota) quotaPlan(first_game, games, thread_opts) else @splat(.opening),
     }, runBatchGame);
 
     var moves: u64 = 0;
