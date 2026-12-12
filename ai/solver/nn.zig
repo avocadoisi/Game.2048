@@ -6286,6 +6286,44 @@ fn pairLevel(board: Board, pair: usize) usize {
     return levelOf(a) | (levelOf(b) << 4);
 }
 
+/// (#429) Two leaves per call: the first layers of two boards share one loop, each board keeping its
+/// own four accumulators, so the two boards' weight rows interleave and the pipeline has twice the
+/// independent work per iteration. Every per-board operation is the one `layer1LeafF32Into` performs,
+/// in the same order, so the pair equals two separate leaves to the last rounding — the only question
+/// is whether the added independent work covers the loop's latency.
+pub fn forwardLeafF32Pair(net: *const Net32, board_a: Board, board_b: Board) [2]f64 {
+    @setFloatMode(.optimized);
+    const V = @Vector(4, f32);
+    const rows_per_lane = core.BoardCellCount / 4;
+    var rows_a: [core.BoardCellCount]usize = undefined;
+    var rows_b: [core.BoardCellCount]usize = undefined;
+    for (0..core.BoardCellCount) |cell| {
+        const row = cell / core.BoardSize;
+        const col = cell % core.BoardSize;
+        rows_a[cell] = cell * levels + levelOf(board_a[row][col]);
+        rows_b[cell] = cell * levels + levelOf(board_b[row][col]);
+    }
+    var a1_a: [h1_size]f32 = undefined;
+    var a1_b: [h1_size]f32 = undefined;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc_a: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        var acc_b: [4]V = acc_a;
+        inline for (0..rows_per_lane) |k| {
+            inline for (0..4) |lane| {
+                const row = k + rows_per_lane * lane;
+                acc_a[lane] += @as(V, net.w1[rows_a[row]][c..][0..4].*);
+                acc_b[lane] += @as(V, net.w1[rows_b[row]][c..][0..4].*);
+            }
+        }
+        const z_a = (acc_a[0] + acc_a[1]) + (acc_a[2] + acc_a[3]);
+        const z_b = (acc_b[0] + acc_b[1]) + (acc_b[2] + acc_b[3]);
+        a1_a[c..][0..4].* = @max(z_a, @as(V, @splat(0)));
+        a1_b[c..][0..4].* = @max(z_b, @as(V, @splat(0)));
+    }
+    return .{ layer2LeafF32Head(net, &a1_a, &net.w3, net.b3), layer2LeafF32Head(net, &a1_b, &net.w3, net.b3) };
+}
+
 /// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
 /// one output per `dotLeafF32` call. Only the microbenchmark asks for the second shape: it times
 /// both in one process, so the two layouts are compared under the same clock.
@@ -6435,6 +6473,26 @@ test "SIMD input forward matches scalar with shipped weights (#317)" {
         // the first layer is lane-independent and stays bit-identical; only the dot reassociates
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
         for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);
+    }
+}
+
+test "a paired f32 leaf equals two separate leaves (#429)" {
+    if (h1_size != 128 or h2_size != 32 or feature_count != 0) return error.SkipZigTest;
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    setPairLutTable(null);
+    var prng = std.Random.DefaultPrng.init(4290);
+    var cache: Cache = .{};
+    for (0..256) |_| {
+        var boards: [2]Board = undefined;
+        for (&boards) |*board| for (board) |*row| for (row) |*tile| {
+            const level = prng.random().uintLessThan(u5, 17);
+            tile.* = if (level == 0) 0 else @as(u32, 1) << level;
+        };
+        const pair = forwardLeafF32Pair(&net32, boards[0], boards[1]);
+        // The pair repeats each board's own summation order, so it is bit-identical, not merely close.
+        try std.testing.expectEqual(forwardLeafF32(&net32, boards[0], &cache), pair[0]);
+        try std.testing.expectEqual(forwardLeafF32(&net32, boards[1], &cache), pair[1]);
     }
 }
 
