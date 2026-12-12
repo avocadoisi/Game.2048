@@ -213,15 +213,26 @@ arm_run() { # arm variant
     # (rung 2048 reproduces the full game's reach exactly at 0.68x the time). The number it reports is then
     # the *tail* score, so the metric is emitted as `tail_score_320`; `EVAL_RUNG=0` restores whole games and
     # `score_320g`.
+    # (408) The rung pool is recorded by a separate self-play pass, not by this run: `$dump` is what the
+    # trainer reads every game, so evaluating on it scores the net on boards it has already seen. The
+    # default is the cached pool `scripts/eval-pool.sh` records; giving `EVAL_POOL=$dump` on purpose is
+    # refused unless `ALLOW_SEEN_POOL=1`, so a screen cannot fall back to the leak by accident.
+    local eval_pool=${EVAL_POOL:-}
+    if [[ -z "$eval_pool" ]]; then eval_pool=$(scripts/eval-pool.sh); fi
+    if [[ "$eval_pool" == "$dump" && ${ALLOW_SEEN_POOL:-0} != 1 ]]; then
+      printf 'EVAL_POOL is the training dump (%s): every rung start board would be one the trainer read (#408)\n' "$dump" >&2
+      printf 'Leave EVAL_POOL unset (scripts/eval-pool.sh records a separate pool), or set ALLOW_SEEN_POOL=1.\n' >&2
+      exit 1
+    fi
     local rung_env=()
     if [[ "$eval_rung" != 0 ]]; then
-      rung_env=(GAME2048_EVAL_RUNG="$eval_rung" GAME2048_EVAL_POOL="$dump")
+      rung_env=(GAME2048_EVAL_RUNG="$eval_rung" GAME2048_EVAL_POOL="$eval_pool")
     fi
     i=0
     for tape in $tapes; do
       i=$((i + 1))
       cmd_env=("${rung_env[@]}")
-      cmd_argv=(zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2)
+      cmd_argv=(zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$eval_pool" 40 2)
       if [[ $phase == record ]]; then
         cc_material_add eval_env "${cmd_env[@]}"
         cc_material_add eval_argv "${cmd_argv[@]}"

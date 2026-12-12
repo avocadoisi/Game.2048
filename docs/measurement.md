@@ -499,3 +499,33 @@ LLR の推移（δ1=4,000）: 自己比較は全区画 0.00、明確な負けは
 
 live に載せるなら `GAME2048_EVAL_TRACE=1` の trace を評価中に読み、20 局以降で LLR を計算して
 `kill` する形になる。この replay はその規則の判定部分（誤停止 0/2、引き分けで停止なし）を与える。
+
+## 評価プールは学習プールと分ける（#408）
+
+`scripts/stage-eval.sh` と `.auto/measure.sh` の rung 評価は、開始盤面を pool の bucket から取る。
+学習側の deep pool は「この run が自己対戦で踏んだ盤面」そのものなので、評価に同じファイルを渡すと
+320 局の出発点が全部「学習で何度も引いた盤面」になる（`measure.sh` の `EVAL_POOL` は `$dump` に
+フォールバックしていた）。既定を分離した:
+
+- `scripts/eval-pool.sh` が評価専用 pool を別 seed の 1 パスで録り、内容キーでキャッシュする
+  （`riskdump2`、既定 30 局・seed 991100、初回 2.5 分、以後は再利用）。`--print-key` でキーだけ出る。
+- `measure.sh` は `EVAL_POOL` 未指定ならこの pool を使い、`EVAL_POOL=$dump` を渡すと
+  `ALLOW_SEEN_POOL=1` なしでは止まる。`stage-eval.sh` も `TRAIN_DUMP` と同じファイルを pool に
+  指定すると止まる。
+
+### 生成元の違いは 320 局の検出限界以下
+
+同じ net（同梱）・同じ tape（seed 29000..29319）・rung 2048・320 局で、pool の生成元だけを変えた:
+
+| pool | 生成元 | avg tail score | reach8192 | reach16384 | moves | s |
+|---|---|---|---|---|---|---|
+| riskdump2 seed 9200（自分の 2-ply 軌道） | 2-ply self-play | 121,632.8 ± 1,432.8 | 286/320 (89.4%) | 0/320 | 4,872.2 | 147.0 |
+| riskdump seed 9100（greedy 軌道） | greedy self-play | 122,714.1 ± 1,397.8 | 288/320 (90.0%) | 1/320 | 4,918.7 | 153.4 |
+
+差は score で −1,081（合成 stderr ±2,001）、reach8192 で 2 局。**どちらも検出限界以下**なので、
+pool 生成元と評価 net の交互作用はこの解像度では読めない。したがって「単一の held-out pool で足りる」
+という判定は保留し、分離は「コストが 1 回のキャッシュ録りだけ」なので既定のままにする。
+交互作用そのもの（control-pool / candidate-pool の 2x2、#421）は学習 A/B が要るので別 issue。
+
+注意: この表は「自分で録った pool と別方策で録った pool」の比較で、学習 dump そのものとの比較ではない。
+学習 dump を使った場合の差は `ALLOW_SEEN_POOL=1` で同じ手順を回せば測れる。

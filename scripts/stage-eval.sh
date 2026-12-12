@@ -29,7 +29,18 @@ cd "$(dirname "$0")/.."
 
 candidate=${1:?usage: scripts/stage-eval.sh <candidate weights> [control weights] [pool]}
 control=${2:-ai/solver/nn_weights.bin}
-pool=${3:-${POOL:-/tmp/game2048-risk-v2.dmp}}
+# The default pool is the dedicated evaluation pool (#408): a pool recorded by a separate self-play pass,
+# never the dump a training run consumed, so a rung verdict is not a score on boards the net has seen.
+pool=${3:-${POOL:-$(scripts/eval-pool.sh)}}
+# `TRAIN_DUMP` is the dump a training run reads. Passing the same file as the pool would evaluate on the
+# trainer's own boards, so that combination is refused unless `ALLOW_SEEN_POOL=1` measures the leak on
+# purpose.
+train_dump=${TRAIN_DUMP:-}
+if [[ -n "$train_dump" && "$pool" == "$train_dump" && ${ALLOW_SEEN_POOL:-0} != 1 ]]; then
+  printf 'stage-eval: the pool is the training dump (%s), so every start board is one the trainer read (#408).\n' "$pool" >&2
+  printf 'Record a separate pool with scripts/eval-pool.sh, or set ALLOW_SEEN_POOL=1 to measure the leak.\n' >&2
+  exit 1
+fi
 stages=${STAGES:-"2048:40 4096:160 8192:160"}
 ranges=${RANGES:-8}
 seed=${SEED:-29960}
