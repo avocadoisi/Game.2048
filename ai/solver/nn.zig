@@ -1604,6 +1604,25 @@ fn stratifiedMask(branches: []const ChanceBranch, keep: usize, seed: u64, hash: 
 
 /// Depth-limited expectimax: our moves and every spawn (2 at 0.9, 4 at 0.1), no RNG.
 /// The caller owns the value cache so a game can reuse one workspace for all of its moves.
+/// Root downgrade (#436): write the board a tile at or above this size would leave into the region the
+/// shipped net was trained on, then search that board and play the direction it picks. `0` (the default)
+/// searches the real board, so every existing run is unchanged; `GAME2048_DOWNGRADE=16384` halves every
+/// 16384+ tile at the root, and a board whose largest tile is smaller is searched as is.
+pub var downgrade_threshold: core.Tile = 0;
+
+/// Halve every tile at or above `threshold` (exponent − 1). Equal tiles stay equal and a tile that can
+/// merge still can, so the legal moves and the merge structure of the original board are unchanged.
+pub fn downgradeBoard(board: Board, threshold: core.Tile) Board {
+    if (threshold == 0) return board;
+    const set = std.math.log2_int(core.Tile, threshold);
+    var out = board;
+    for (&out) |*row| for (row) |*cell| {
+        if (cell.* >= threshold) cell.* >>= 1;
+    };
+    _ = set;
+    return out;
+}
+
 pub const Search = struct {
     vfn: Value,
     cache: *ValueCache,
@@ -2230,6 +2249,12 @@ fn rootMoveParallel(state: GameState, vfn: Value, nodes: ?*NodeCache, depth: Dep
 /// `ply` 4 is `deep4` or `phase_h4`, the former everywhere at that cut and the latter
 /// only where the board is nearly full.
 fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, sym_leaf: bool, rerank: ?Rerank, risk_weight: f64) ?Direction {
+    // #436: the root may be searched on a halved board. Only the board handed to the search changes:
+    // the direction it returns is legal on the real board too, since halving preserves merges.
+    const searched = if (downgrade_threshold != 0 and core.maxTile(state.board) >= downgrade_threshold)
+        GameState{ .board = downgradeBoard(state.board, downgrade_threshold), .score = state.score }
+    else
+        state;
     // The per-direction root caches are keyed on board, depth and sym_leaf only, so a risk-weighted
     // search (a different value for the same key) keeps the shared cache and the serial loop. A
     // caller that already runs one search per core (a batch of games) turns the root pool off with
@@ -2239,12 +2264,12 @@ fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nod
         // tie-margin deepening has nothing to compare: pad_margin asks for the serial loop (#383).
         if (risk_weight == 0 and depth.pad_margin == 0 and rootPoolWanted() and claimRootPool()) {
             defer releaseRootPool();
-            return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+            return rootMoveParallel(searched, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
         }
     }
     var search = newSearch(vfn, cache, nodes, depth, sym_leaf, risk_weight);
     defer stats.* = search.stats;
-    return rootMove(&search, state, dir_order, rerank).dir;
+    return rootMove(&search, searched, dir_order, rerank).dir;
 }
 
 /// A `Search` over the depth row `depth` (#183 factored this out of `deepMove` so the iterative
