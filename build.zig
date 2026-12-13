@@ -479,6 +479,35 @@ pub fn build(b: *std.Build) void {
     });
     b.step("bench-forward", "Measure shipped NN forward inference").dependOn(&b.addRunArtifact(forward_bench).step);
 
+    // int8 / int16 hidden→output dot kernels against the f32 one (#425).
+    const int8_bench = b.addExecutable(.{
+        .name = "bench-int8",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/bench_int8.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+            },
+        }),
+    });
+    b.step("bench-int8", "Measure int8/int16 NN dot kernels").dependOn(&b.addRunArtifact(int8_bench).step);
+
+    // The bench's own tests (quantisation round-trip, accumulator headroom); not part of `test`/gate.
+    const int8_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/bench_int8.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+            },
+        }),
+    });
+    b.step("test-int8", "Test the int8/int16 dot kernels").dependOn(&b.addRunArtifact(int8_tests).step);
+
     // The int16 file is a shipping artefact: write it where you like, do not commit it.
     const nn_quant_exe = b.addExecutable(.{
         .name = "nn-quant",
