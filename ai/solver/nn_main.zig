@@ -155,6 +155,8 @@ const usage =
     \\GAME2048_ALLOW_SHIPPED_WRITE=1 to replace it on purpose.
     \\GAME2048_PRIORITY_REPLAY=1|midgame|midmix (#438) gives a start-mix recipe the |TD error| replay
     \\buffer; `par` refuses it, so the run is serial.
+    \\GAME2048_TEMPORAL_COHERENCE=1 (#439) scales each weight's per-move step by its own |E| / A;
+    \\                the statistics are cross-game state, so `par` refuses it.
     \\
     \\No arguments (e.g. `zig build nn` without `--`) prints this and exits: it must not retrain and
     \\overwrite ai/solver/nn_weights.bin (#207).
@@ -976,7 +978,7 @@ fn parSupported(opts: nn.Options, is_mstd: bool) bool {
     // batched path would silently produce a broken net. The features themselves showed nothing at 20k
     // (feat 0 65,941.3 / feat 1 66,462.5 / feat 6 63,663.9 serial, 60 games each), so the whole axis is
     // closed for now and the serial path (5.2x slower) is not worth a 300k run.
-    return opts.priority == null and !is_mstd and opts.teacher == null and opts.distill == null and
+    return opts.priority == null and opts.temporal_coherence == null and !is_mstd and opts.teacher == null and opts.distill == null and
         nn.feature_count == 0 and
         (opts.target == .td1 or opts.target == .search2) and
         (opts.selfplay == .greedy1 or opts.selfplay == .deep2);
@@ -1302,6 +1304,12 @@ fn applyPriorityReplay(opts: *nn.Options, mode: PriorityReplay, buffer: *nn.Prio
     }
 }
 
+/// (#439) Point the trainer at the run's temporal-coherence statistics. Off leaves `opts` exactly as
+/// the variant's builder made it, so the default run takes the plain step.
+fn applyTemporalCoherence(opts: *nn.Options, on: bool, state: *nn.TemporalCoherence) void {
+    if (on) opts.temporal_coherence = state;
+}
+
 fn parseShallowPercent(text: ?[]const u8) u8 {
     const value = text orelse return 0;
     return std.fmt.parseInt(u8, value, 10) catch 0;
@@ -1418,6 +1426,9 @@ const Env = struct {
     shallow_path: ?[]const u8 = null,
     /// `GAME2048_PRIORITY_REPLAY` (#438): the |TD error| buffer the start-mix trainer replays from.
     priority_replay: PriorityReplay = .none,
+
+    /// `GAME2048_TEMPORAL_COHERENCE` (#439): scale each weight's per-move step by its own |E| / A.
+    temporal_coherence: bool = false,
     /// `GAME2048_CKPT_EVERY`: games between `<weights>.<games>` snapshots.
     ckpt_every: usize = 5000,
     /// `GAME2048_ADAM_LR`: the Adam state `opts` points at.
@@ -1651,6 +1662,11 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         if (env.priority_replay != .none and !(opts.restart or opts.restart_percent > 0 or opts.shallow_percent > 0))
             return envRefuse("GAME2048_PRIORITY_REPLAY needs a start-mix recipe (restart, riskmix or GAME2048_SHALLOW_PERCENT)\n", .{});
     }
+
+    // `GAME2048_TEMPORAL_COHERENCE=1` (#439): scale every per-move step by that weight's own |E| / A.
+    // The statistics are cross-game state, so `par` refuses the run and it trains serially. Unset is
+    // the shipped step, bit for bit.
+    if (map.get("GAME2048_TEMPORAL_COHERENCE")) |on| env.temporal_coherence = !std.mem.eql(u8, on, "0");
     // `GAME2048_DOWNGRADE=16384` (#436): search the root on a board with every tile at or above that size
     // halved. Independent of the start-mix knobs, so an eval run can turn it on with nothing else set.
     if (map.get("GAME2048_DOWNGRADE")) |t| {
@@ -2102,6 +2118,8 @@ pub fn main(init: std.process.Init) !void {
     const dump_path: ?[]const u8 = if (args.len > 11) args[11] else null;
     var dump: nn.Dump = .{};
     var priority: nn.Priority = .{};
+    var temporal: nn.TemporalCoherence = try nn.TemporalCoherence.init(init.gpa);
+    defer temporal.deinit(init.gpa);
     var adam: nn.Adam = .{};
     var popart_state: nn.PopArtState = .{};
     // Declared before `opts`, which points at its `net`; initialised from the live net after
@@ -2145,6 +2163,8 @@ pub fn main(init: std.process.Init) !void {
     opts.batch_scale = batch_scale;
     readOptsEnv(init, &env, &opts) catch |err| if (err == error.EnvStop) return else return err;
     applyPriorityReplay(&opts, env.priority_replay, &priority);
+
+    applyTemporalCoherence(&opts, env.temporal_coherence, &temporal);
     defer if (env.shallow) |shallow| init.gpa.destroy(shallow);
     // `GAME2048_SELFPLAY=p2` (#484): the served policy is the 2-ply search, but every start-mix arm so
     // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
@@ -3751,6 +3771,27 @@ test "off leaves the mix as built and every mode points at the run's buffer (#43
 
 test "usage text documents the priority-replay knob (#438)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_PRIORITY_REPLAY") != null);
+}
+
+test "temporal coherence is off unless asked for, and then points at the run's statistics (#439)" {
+    var state: nn.TemporalCoherence = try nn.TemporalCoherence.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+    var opts: nn.Options = .{ .restart_percent = 70, .risk_restart = true };
+    applyTemporalCoherence(&opts, false, &state);
+    try std.testing.expect(opts.temporal_coherence == null);
+    applyTemporalCoherence(&opts, true, &state);
+    try std.testing.expectEqual(&state, opts.temporal_coherence.?);
+}
+
+test "par is refused for temporal coherence, which is cross-game state (#439)" {
+    var state: nn.TemporalCoherence = try nn.TemporalCoherence.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+    try std.testing.expect(parSupported(.{}, false));
+    try std.testing.expect(!parSupported(.{ .temporal_coherence = &state }, false));
+}
+
+test "usage text documents the temporal-coherence knob (#439)" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TEMPORAL_COHERENCE") != null);
 }
 
 test "sb is the max tile of the board the game started from, not of the result (#412)" {
