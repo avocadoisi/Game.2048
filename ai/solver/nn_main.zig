@@ -1323,6 +1323,7 @@ fn loadFrozenTarget(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !*nn.N
     errdefer gpa.destroy(frozen);
     try nn.load(frozen, io, gpa, path);
     return frozen;
+}
 
 /// (#430) Point the trainer at the run's per-move Adam state. Off leaves `opts` exactly as the
 /// variant's builder made it, so the default run takes the plain SGD step.
@@ -1697,7 +1698,7 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
     if (map.get("GAME2048_TARGET_CLAMP")) |limit| {
         opts.clamp = try envFloat("GAME2048_TARGET_CLAMP", "a number", limit, "");
         try envRange("GAME2048_TARGET_CLAMP must be > 0, got {d}\n", opts.clamp > 0, .{opts.clamp});
-
+    }
     // `GAME2048_PER_MOVE_ADAM=1` (#430): one lazy Adam step per TD update instead of the plain SGD
     // step, with its own step size. The moments are cross-game state, so `par` refuses the run and it
     // trains serially. Unset is the shipped SGD step, bit for bit.
@@ -3873,6 +3874,7 @@ test "a frozen target net loads back byte for byte (#437)" {
 test "usage text documents the search2 target brakes (#437)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TARGET_NET") != null);
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TARGET_CLAMP") != null);
+}
 
 test "per-move Adam is off unless asked for, and then points at the run's moments (#430)" {
     var state: nn.PerMoveAdam = try nn.PerMoveAdam.init(std.testing.allocator, 1e-4);

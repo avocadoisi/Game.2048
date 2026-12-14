@@ -4957,6 +4957,38 @@ td1 対照と比べる。**交絡チェックとして 1-ply target + 冻结 net
 3 つの knob は opt-in のまま残し、既定（td1）は不変。「1-ply + 冻结 bootstrap が +4.6k」は本 issue の
 範囲外の新しい軸なので follow-up に回す。
 
+## 2026-12-15: 1 手 1 ステップの Adam（lazy / SparseAdam）は SGD に届かない（#430）
+
+#231 のバッチ Adam（`par` の 1 バッチ 1 ステップ）は 100k ゲームで 12,500 ステップしかなく、SGD に −10,036 で
+負けた。敗因を「更新回数」と見て、1 手 1 ステップの Adam を実装して確かめた。`GAME2048_PER_MOVE_ADAM=1` で
+`trainStep` の plain SGD step を、触れた重みだけの lazy Adam step に置き換える（`m` / `v` は全重み、`last` は
+重みごとの最終更新 step。勾配 0 の重みは skip し、次の更新で `beta^gap` をまとめて掛けるので、moments は密な
+Adam と一致する）。moments は cross-game なので `par` は拒否し、比較は直列で回した。
+
+20,000 games、64/32、scratch（`base`）、lr 0.003、train seed 1、`-Dnn-simd`、20 局 2-ply holdout（seed 9000）:
+
+| arm | moves | wall | 2-ply avg | reach8192 |
+| --- | ---: | ---: | ---: | ---: |
+| SGD（対照） | 13,346,693 | 34.7 s | **48,279.2** | 0/20 |
+| per-move Adam 1e-5 | 6,848,395 | 167.9 s | 13,452.2 | 0/20 |
+| per-move Adam 1e-4 | 4,521,484 | 114.6 s | 17,890.8 | 0/20 |
+| per-move Adam 1e-3 | 3,996,505 | 77.5 s | 18,218.6 | 0/20 |
+
+- SGD 対照は 48,279.2 で、記録された 20k の対照（48,279）を再現した
+- 3 点とも SGD の 20k 帯（±seed 差）に届かず、1e-3 が 3 点の中で最も良いがそれでも −30,060。発散はしていない
+  （`|w| > 1e6` なし）
+- 1 手 1 ステップなので更新回数は SGD と同じ（約 1,300 万回）なのに score は SGD の 1/3〜1/4。**#231 の敗因は
+  更新回数ではなかった**。残る敗因説明は「パラメータごとの移動量を lr に固定して序盤 V≈5 / 終盤 V≈150 の
+  スケール差を捨てる」側
+- コスト: 触れた重み（`w1` の 16 行 + 密な block、6,337 重み）だけを見る実装でも 1 手あたり 2.6 µs → 24.5 µs
+  （1e-5 の腕）で 9 倍。20k games の wall は 34.7 s → 77.5〜167.9 s
+
+**落とし穴**: moments の state を `readOptsEnv` より前に初期化すると、`GAME2048_PER_MOVE_ADAM_LR` を読む前に
+既定の 0.01 で初期化され、lr を変えても全腕が同じ結果になる（3 腕とも 5,211,411 moves / 19,273.8 で一致した
+ので気づいた）。state は env を読んだ後に作ること。
+
+**判定**: 不採用。knob とテストだけ残す。100k への延長は「ショートで SGD の 20k 帯を超えた点だけ」なので回さない。
+
 再現:
 
 ```sh
@@ -4969,4 +5001,9 @@ GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT
 python3 scripts/nn_avg.py /tmp/issue437-screen-frozen.bin /tmp/issue437-screen-frozen-seed2.bin /tmp/issue437-screen-frozen-seed3.bin /tmp/issue437-screen-frozen-seed4.bin
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
   zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue437-screen-frozen.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+
+cp ai/solver/nn_weights.bin /tmp/issue430-sgd-seed1.bin   # base は random init なので実ファイルは要らない
+zig build nn -Doptimize=ReleaseFast -Dnn-simd -Dh1=64 -Dh2=32 -- 20000 20 9000 0.003 1 base 30 /tmp/issue430-sgd-seed1.bin 1 - - 2 0,2
+GAME2048_PER_MOVE_ADAM=1 GAME2048_PER_MOVE_ADAM_LR=1e-3 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -Dh1=64 -Dh2=32 -- 20000 20 9000 0.003 1 base 30 /tmp/issue430-adam1e-3-seed1.bin 1 - - 2 0,2
 ```
