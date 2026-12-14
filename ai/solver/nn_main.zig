@@ -1603,6 +1603,9 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         loadShallowDump(shallow, init.io, init.gpa, path);
         opts.shallow_dump = shallow;
         opts.shallow_percent = parseShallowPercent(map.get("GAME2048_SHALLOW_PERCENT"));
+        // `GAME2048_START_QUOTA=1` (#415): the `par` batch pins each game's start class, so a batch of 6
+        // at 30% carries exactly 2 pool starts instead of 0..3. Off keeps the single draw.
+        if (map.get("GAME2048_START_QUOTA")) |on| opts.start_quota = !std.mem.eql(u8, on, "0");
     }
 }
 
