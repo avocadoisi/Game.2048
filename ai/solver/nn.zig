@@ -744,6 +744,108 @@ pub const TemporalCoherence = struct {
     }
 };
 
+/// Per-move Adam (#430): one optimizer step per TD update instead of one per batch. `m` and `v` are
+/// every weight's moments and `last` the step each weight was last updated on, so a weight whose
+/// gradient is zero is skipped and its moments decay by `beta^gap` at its next update — the moments a
+/// dense Adam would hold, without paying for the `w1` rows the board's tiles do not touch. Cross-game
+/// state shared by pointer, so `par` refuses it.
+pub const PerMoveAdam = struct {
+    pub const beta1: f64 = 0.9;
+    pub const beta2: f64 = 0.999;
+    pub const eps: f64 = 1e-8;
+    /// The weights one update can move: the `w1` rows of the board's own tile levels plus every dense
+    /// block (`b1`, `w2`, `b2`, `w3`, `b3` and the feature rows of a `-Dfeat` build).
+    pub const touched_len = core.BoardCellCount * h1_size + h1_size + @as(usize, h2_size) * h1_size + h2_size + h2_size + 1 + @as(usize, feature_count) * h1_size;
+
+    m: []f64,
+    v: []f64,
+    last: []u32,
+    indices: []u32,
+    scratch: []f64,
+    steps: u32 = 0,
+    /// Adam's own step size, independent of the training `lr`.
+    lr: f64 = 0.01,
+
+    pub fn init(gpa: std.mem.Allocator, lr: f64) !PerMoveAdam {
+        const m = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(m);
+        const v = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(v);
+        const last = try gpa.alloc(u32, weight_count);
+        errdefer gpa.free(last);
+        const indices = try gpa.alloc(u32, touched_len);
+        errdefer gpa.free(indices);
+        const scratch = try gpa.alloc(f64, touched_len);
+        @memset(m, 0);
+        @memset(v, 0);
+        @memset(last, 0);
+        return .{ .m = m, .v = v, .last = last, .indices = indices, .scratch = scratch, .lr = lr };
+    }
+
+    pub fn deinit(self: *PerMoveAdam, gpa: std.mem.Allocator) void {
+        gpa.free(self.m);
+        gpa.free(self.v);
+        gpa.free(self.last);
+        gpa.free(self.indices);
+        gpa.free(self.scratch);
+    }
+
+    fn fillIndices(self: *PerMoveAdam, rows: [core.BoardCellCount]usize) void {
+        var n: usize = 0;
+        const w1 = blockOf("w1");
+        for (rows) |row| {
+            const base = w1.offset + row * h1_size;
+            for (0..h1_size) |h| {
+                self.indices[n] = @intCast(base + h);
+                n += 1;
+            }
+        }
+        inline for (.{ "b1", "w2", "b2", "w3", "b3" }) |field| {
+            const block = blockOf(field);
+            for (0..block.len) |i| {
+                self.indices[n] = @intCast(block.offset + i);
+                n += 1;
+            }
+        }
+        if (comptime feature_count > 0) {
+            const block = blockOf("wf");
+            for (0..block.len) |i| {
+                self.indices[n] = @intCast(block.offset + i);
+                n += 1;
+            }
+        }
+        std.debug.assert(n == self.indices.len);
+    }
+
+    /// Remember the weights this update can move, before the plain step takes them.
+    pub fn save(self: *PerMoveAdam, net: *const Net, rows: [core.BoardCellCount]usize) void {
+        self.fillIndices(rows);
+        const w = flatConst(net);
+        for (self.indices, self.scratch) |k, *s| s.* = w[k];
+    }
+
+    /// Replace the plain SGD step with one Adam step per touched weight. `lr` is the plain step's
+    /// learning rate, which turns the step it took back into this sample's gradient.
+    pub fn apply(self: *PerMoveAdam, net: *Net, lr: f64) void {
+        self.steps += 1;
+        const t: f64 = @floatFromInt(self.steps);
+        const c1 = 1 - std.math.pow(f64, beta1, t);
+        const c2 = 1 - std.math.pow(f64, beta2, t);
+        const w = flat(net);
+        for (self.indices, self.scratch) |k, start| {
+            const g = -(w[k] - start) / lr;
+            if (g == 0) continue;
+            const gap = self.steps - self.last[k];
+            self.last[k] = self.steps;
+            const m = std.math.pow(f64, beta1, @floatFromInt(gap)) * self.m[k] + (1 - beta1) * g;
+            const v = std.math.pow(f64, beta2, @floatFromInt(gap)) * self.v[k] + (1 - beta2) * g * g;
+            self.m[k] = m;
+            self.v[k] = v;
+            w[k] = start - self.lr * (m / c1) / (@sqrt(v / c2) + eps);
+        }
+    }
+};
+
 /// One Adam step on `net` from the raw gradient `g` (= d loss / d w, the gradient of `train`'s
 /// 0.5 * (out - target)^2). `lr` is Adam's own step size: every parameter moves about `lr` per step
 /// regardless of how large `g` is, so the step does not couple to the number of updates per move.
@@ -3459,6 +3561,10 @@ pub const Options = struct {
     /// Adam's own step size, independent of `lr` (which only sets how far the per-game nets walk while
     /// the batch gradient accumulates, and cancels out of the normalised step).
     adam_lr: f64 = 0.01,
+    /// Per-move Adam (#430): one lazy Adam step per TD update instead of the plain SGD step. Null =
+    /// off, bit-identical. It replaces the plain step, so a shaped target (PopArt), a lambda trace or
+    /// a variant whose step is not one plain update is refused; cross-game state, so `par` refuses it.
+    per_move_adam: ?*PerMoveAdam = null,
     /// Temporal coherence (#439): scale each weight's per-move TD step by |E| / A, the consistency of
     /// that weight's own update direction. Null = off, bit-identical. It scales the per-move step only:
     /// the replay sweeps, the lambda trace and the merged `par` step keep the plain step. Cross-game
@@ -3624,7 +3730,7 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump, NStepNeedsPlainTd1 };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump, NStepNeedsPlainTd1, PerMoveAdamNeedsPlainStep };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
 /// bound on one game, not an update, so it is carried over. `target = .search2` is the one other
@@ -3664,6 +3770,12 @@ pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.restart_percent > 100) return error.RestartPercentOutOfRange;
     if (@as(u16, opts.restart_percent) + opts.shallow_percent > 100) return error.RestartPercentOutOfRange;
     if (opts.shallow_percent > 0 and opts.shallow_dump == null) return error.ShallowStartNeedsDump;
+    // The per-move Adam step reads the plain step's weights back as this sample's gradient, so a
+    // target the plain step would not have produced (PopArt's normalized one, a lambda trace) is
+    // refused, and so is a variant whose step is not the single plain update it replaces.
+    if (opts.per_move_adam != null and
+        (opts.popart != null or opts.lambda > 0 or opts.symmetry or opts.sym_batch or opts.backward or opts.death))
+        return error.PerMoveAdamNeedsPlainStep;
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
     if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
@@ -4901,6 +5013,14 @@ fn shapedTerminalReward(p: Pick, opts: Options) f64 {
 /// and TD(lambda) through `trace` when `opts.lambda > 0` (otherwise the plain TD(0) `train` step).
 fn trainStep(net: *Net, cache: *Cache, after: Board, target: f64, lr: f64, opts: Options, trace: *Net) void {
     if (opts.sym_batch) return trainSymBatch(net, after, target, lr);
+    if (opts.per_move_adam) |state| {
+        // (#430) The plain step runs first, only so its delta can be read back as the gradient.
+        _ = forward(net, after, cache);
+        state.save(net, cache.rows);
+        trainCappedInner(net, cache, target, lr, opts.step_clip);
+        state.apply(net, lr);
+        return;
+    }
     const transforms: usize = if (opts.symmetry) symmetry_count else 1;
     for (0..transforms) |k| {
         _ = forward(net, if (opts.symmetry) transformBoard(k, after) else after, cache);
@@ -5642,6 +5762,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     std.debug.assert(games >= 1 and games <= parallel.max_threads);
     // the priority buffer is cross-game state shared by pointer: batching it would be a data race
     std.debug.assert(opts.priority == null);
+    std.debug.assert(opts.per_move_adam == null);
     std.debug.assert(opts.temporal_coherence == null);
     var units: [parallel.max_threads]BatchGame = undefined;
     // the per-game nets train with plain SGD; Adam acts once on the merged gradient below
@@ -9306,6 +9427,104 @@ test "a game under temporal coherence stays finite and replays from its seed (#4
     try std.testing.expect(played.moves > 0);
     try std.testing.expect(weightsFinite(&net_a));
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
+}
+
+test "per-move Adam's moments match a dense Adam, and an untouched weight never moves (#430)" {
+    var init_rng = std.Random.DefaultPrng.init(430);
+    var net = Net.init(init_rng.random());
+    var cache: Cache = .{};
+    _ = forward(&net, sample_board, &cache);
+
+    var state = try PerMoveAdam.init(std.testing.allocator, 1e-3);
+    defer state.deinit(std.testing.allocator);
+    const dense_m = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_m);
+    const dense_v = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_v);
+    @memset(dense_m, 0);
+    @memset(dense_v, 0);
+
+    const lr = 0.01;
+    const prev_m = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(prev_m);
+    const prev_v = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(prev_v);
+    for (0..4) |step| {
+        _ = forward(&net, sample_board, &cache);
+        const before = net;
+        @memcpy(prev_m, state.m);
+        @memcpy(prev_v, state.v);
+        state.save(&net, cache.rows);
+        trainCappedInner(&net, &cache, 1.0 + @as(f64, @floatFromInt(step)), lr, 0);
+        // The dense reference sees every weight's gradient, zero where the plain step did not move it.
+        for (0..weight_count) |k| {
+            const g = -(flatConst(&net)[k] - flatConst(&before)[k]) / lr;
+            dense_m[k] = PerMoveAdam.beta1 * dense_m[k] + (1 - PerMoveAdam.beta1) * g;
+            dense_v[k] = PerMoveAdam.beta2 * dense_v[k] + (1 - PerMoveAdam.beta2) * g * g;
+        }
+        state.apply(&net, lr);
+        var touched: usize = 0;
+        for (0..weight_count) |k| {
+            if (state.last[k] == state.steps) {
+                // A weight this update moved carries the decay of every step since its last one, so its
+                // moments are the dense Adam's.
+                touched += 1;
+                try std.testing.expectApproxEqAbs(dense_m[k], state.m[k], 1e-12);
+                try std.testing.expectApproxEqAbs(dense_v[k], state.v[k], 1e-12);
+            } else {
+                // A weight with no gradient keeps its moments and its value until an update moves it.
+                try std.testing.expectEqual(prev_m[k], state.m[k]);
+                try std.testing.expectEqual(prev_v[k], state.v[k]);
+                try std.testing.expectEqual(flatConst(&before)[k], flatConst(&net)[k]);
+            }
+        }
+        try std.testing.expect(touched > 0);
+        // A `w1` row the board's tiles do not touch is one of the weights that never moves.
+        const untouched = blockOf("w1").offset + (0 * levels + 1) * h1_size;
+        try std.testing.expectEqual(@as(u32, 0), state.last[untouched]);
+    }
+}
+
+test "a game under per-move Adam stays finite and replays from its seed (#430)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 8192;
+    board[0][1] = 4096;
+    board[0][2] = 2048;
+    board[0][3] = 1024;
+    board[1][0] = 512;
+    board[1][1] = 256;
+    board[1][2] = 128;
+    board[1][3] = 64;
+    board[2][0] = 32;
+    board[2][1] = 16;
+    board[2][2] = 8;
+    dump.offerRisk(board, 0);
+
+    var state_a = try PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state_a.deinit(std.testing.allocator);
+    var state_b = try PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state_b.deinit(std.testing.allocator);
+    var net_a: Net = std.mem.zeroes(Net);
+    var net_b: Net = std.mem.zeroes(Net);
+    var rng_a = std.Random.DefaultPrng.init(430);
+    var rng_b = std.Random.DefaultPrng.init(430);
+    const opts_a: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .per_move_adam = &state_a };
+    const opts_b: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .per_move_adam = &state_b };
+    const played = try trainGameOpts(&net_a, rng_a.random(), 0.003, null, opts_a);
+    _ = try trainGameOpts(&net_b, rng_b.random(), 0.003, null, opts_b);
+    try std.testing.expect(played.moves > 0);
+    try std.testing.expect(weightsFinite(&net_a));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
+}
+
+test "per-move Adam is refused with a normalized target or a lambda trace (#430)" {
+    var state = try PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state.deinit(std.testing.allocator);
+    var popart_state: PopArtState = .{};
+    try validateOptions(.{ .per_move_adam = &state });
+    try std.testing.expectError(error.PerMoveAdamNeedsPlainStep, validateOptions(.{ .per_move_adam = &state, .popart = &popart_state }));
+    try std.testing.expectError(error.PerMoveAdamNeedsPlainStep, validateOptions(.{ .per_move_adam = &state, .lambda = 0.7 }));
 }
 
 test "clamp bounds the TD target (#234)" {
