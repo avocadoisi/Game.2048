@@ -4804,3 +4804,56 @@ paired diff（A − B）は平均 −16,215.9 ± 6,970.4（stderr）、better=15
 採用判定の門（paired の 95% 下限が −1% を上回る）を 1 seed で 2σ 超えて外したので、4 シードのゲートは
 回さない（`#433` の Do の「劣化しない」が 40 局で既に否定）。行 58 は残す — 別のカット値や 4-ply 行だけに
 絞った版を同じ row 機構で試せる。
+
+## 2026-12-14: start-mix レシピに優先度付き replay を足しても効かない（#438）
+
+`riskmix` + `GAME2048_SHALLOW_PERCENT` の mix trainer は `replay_k` も `priority` も読まない（`buildRiskMix`
+が返す `Options` に両方が無い）ので、mix レシピでは replay が完全に無効だった。`trainGamePerMove` は
+`opts.priority` を受け取れるので、`GAME2048_PRIORITY_REPLAY=1|midgame|midmix` で mix trainer に cross-game の
+|TD error| buffer（cap 1024、1 局あたり 32 更新、alpha 0.5、uniform 50%）を配線した。`par` は buffer を
+拒否するので、比較は直列で回した。
+
+**pool の注意**: `/tmp` が消えていて学習 pool が無かったので、同日、次の recipe で録り直した（どちらも
+shipped net、lr 0、train seed 1）。絶対値は以前の screen と比較できない。
+
+- deep: `zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0 1 riskdump 30 /tmp/risk-source.bin 1 - /tmp/game2048-risk-v2.dmp`（3 バケット各 21,845）
+- mid: `GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT=30 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0 1 dump 30 /tmp/risk-source.bin 1 - /tmp/game2048-deep-scratch.dmp`（shallow 4,096 + mid 4,096）
+
+ショート検証（5,000 games、seed 1、riskmix 70 + mid 30、lr 3e-4、直列、40 局 holdout は rung 2048）:
+
+| | moves | wall | 40 局 holdout |
+| --- | ---: | ---: | ---: |
+| off | 12,148,248 | 65.1 s | 124,080.6（8192 35/40） |
+| on | 11,894,910 | 64.8 s | 122,207.0（8192 35/40） |
+
+本検証（5,000 games × seed 2/3/4、3 本の重み平均、320 局 × 2 tape、rung 2048 の tail score）:
+
+| tape | off | on |
+| --- | ---: | ---: |
+| 29000 | 120,240.9（8192 282/320） | 118,451.0（281/320） |
+| 29320 | 119,336.4（282/320） | 121,264.6（286/320） |
+| 平均 | **119,788.7**（564/640） | **119,857.8**（567/640） |
+
+差 +69.1（+0.06%）で、tape ごとに符号が逆（−1,789.9 / +1,928.2）。3 seed × 2 tape の分解能は ±0.9k なので
+**効果は無い**。学習も moves −1.9%（12,189,235 / 12,116,053 / 12,047,767 → 11,932,945 / 11,887,226 /
+11,852,645）、wall +0.3%（193.1 s → 193.6 s）で同じ。`diag` の mean |err| も変わらない（空き 0..3 earlier
+0.2835 → 0.2947、空き 4..7 earlier 0.1381 → 0.1447、max tile 2048 0.2119 → 0.2177）。`diag` 付きで
+再実行した 5,000 games は weights を bit 単位で再現した（sha256 `9c32a10c…` / `0970da33…`）。
+
+**判定**: 不採用。mix レシピでも replay は効かない（plain opening での #33 / #34 / #56 の全敗と同じ向き）。
+knob とテストだけ残す。`midgame` / `midmix` の 2 sampler は plain で差が無いため回していない。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue438-off-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue438-off-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+cp ai/solver/nn_weights.bin /tmp/issue438-on-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_PRIORITY_REPLAY=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue438-on-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+# seed 3 / 4 も同様、arm ごとに平均して 320 局 × 2 tape で評価する
+python3 scripts/nn_avg.py /tmp/issue438-screen-off.bin /tmp/issue438-screen-off-seed2.bin /tmp/issue438-screen-off-seed3.bin /tmp/issue438-screen-off-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue438-screen-off.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
