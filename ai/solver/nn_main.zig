@@ -153,6 +153,9 @@ const usage =
     \\A training run whose weights_path resolves to ai/solver/nn_weights.bin (or any file with that
     \\name) is refused, so a short command line cannot overwrite the shipped net; set
     \\GAME2048_ALLOW_SHIPPED_WRITE=1 to replace it on purpose.
+    \\GAME2048_MC_MIX=<0..100> (#417) trains a drawn start's value toward the return its own recording
+    \\                game earned, once per game, for that share of the pool starts; needs the pool's
+    \\                `.final` sidecar.
     \\GAME2048_PER_MOVE_ADAM=1 (#430) takes one lazy Adam step per TD update instead of the plain SGD
     \\                step, at GAME2048_PER_MOVE_ADAM_LR; the moments are cross-game state, so `par`
     \\                refuses it.
@@ -1707,6 +1710,14 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         env.per_move_adam_lr = try envFloat("GAME2048_PER_MOVE_ADAM_LR", "a positive number", lr, "");
         try envRange("GAME2048_PER_MOVE_ADAM_LR must be > 0, got {d}\n", env.per_move_adam_lr > 0, .{env.per_move_adam_lr});
     }
+    // `GAME2048_MC_MIX=<0..100>` (#417): percent of pool starts whose drawn board also takes one
+    // regression step toward the return its own recording game earned. It needs a pool whose `.final`
+    // sidecar exists (`Dump.save` writes it); without one every target is 0 and the mix never fires.
+    if (map.get("GAME2048_MC_MIX")) |percent| {
+        const value = try envInt(u8, "GAME2048_MC_MIX", "a percentage", percent, "");
+        try envRange("GAME2048_MC_MIX must be in 0..100, got {d}\n", value <= 100, .{value});
+        opts.mc_mix = value;
+    }
     // `GAME2048_DOWNGRADE=16384` (#436): search the root on a board with every tile at or above that size
     // halved. Independent of the start-mix knobs, so an eval run can turn it on with nothing else set.
     if (map.get("GAME2048_DOWNGRADE")) |t| {
@@ -2441,6 +2452,9 @@ pub fn main(init: std.process.Init) !void {
                 // linear decay to 10% of the start rate: big steps early, fine tuning late
                 const frac = @as(f64, @floatFromInt(g)) / @as(f64, @floatFromInt(train_games));
                 const game = try nn.trainGameOpts(&net, rng.random(), learning_rate * (1 - lr_decay * frac), if (want_diag) &diag else null, opts);
+                // (#417) A recording run writes the game's final score onto the entries it recorded.
+                if (opts.dump_record) if (opts.dump) |buffer| buffer.endGame(game.score);
+                if (opts.shallow_dump_record) if (opts.shallow_dump) |buffer| buffer.endGame(game.score);
                 last_score = game.score;
                 total_moves += game.moves;
                 if (game.timed_out) return gameTimeLimit(g + 1, train_games, game, opts.game_time_limit_ns.?, extended_time, weights_path);
@@ -3895,6 +3909,10 @@ test "par is refused for per-move Adam, which is cross-game state (#430)" {
 
 test "usage text documents the per-move Adam knob (#430)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_PER_MOVE_ADAM") != null);
+}
+
+test "usage text documents the Monte-Carlo mix knob (#417)" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_MC_MIX") != null);
 }
 
 test "sb is the max tile of the board the game started from, not of the result (#412)" {
