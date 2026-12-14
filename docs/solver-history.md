@@ -4903,3 +4903,70 @@ python3 scripts/nn_avg.py /tmp/issue439-screen-on.bin /tmp/issue439-screen-on-se
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
   zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue439-screen-on.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
 ```
+
+## 2026-12-15: search2 target は冻结 bootstrap で発散が止まるが、効果は 1-ply の冻结でも同じ（#437）
+
+`GAME2048_TARGET=search2`（2-ply の探索値で bootstrap する target）は #485 で発散し、`GAME2048_TARGET_EVERY=N`
+（#489 / #490）も seed 2 で両 lr とも `error: Diverged` だった。3 つの道具を search2 に通した:
+
+- (a) `GAME2048_TARGET_NET=<path>`: warm start の重みを最初から最後まで冻结した bootstrap net（`tnet` や
+  `GAME2048_TARGET_EVERY` と違って一度も更新しない）
+- (b) `GAME2048_TARGET_CLAMP=<上限>`: TD target の上限（`clamp` variant と同じ `Options.clamp` を env にした）
+- (c) `popartIsPlainTd1` の search2 禁止を外して PopArt + search2 を許す
+
+**pool の注意**: #438 / #439 と同じ（2026-12-14 に録り直した pool）。ただし本節の 5,000 games は `par`
+で回した（#438 / #439 は直列）。`par` は 8 局の delta を 1 step にまとめるので control の絶対値も
+12,189,235 moves（直列）ではなく 7,711,643 moves になる。腕の比較は `par` 同士で揃えている。
+
+ショート検証（200 games、lr 3e-4、train seed 1/2/3、`GAME2048_CKPT_EVERY=50` で max|w| を 50/100/150/200 局で
+読む。1-ply score は 20 局の別 run）:
+
+| arm | 発散 | moves（seed 1/2/3） | wall | 1-ply score（seed 1/2/3） | max|w| |
+| --- | --- | --- | ---: | --- | --- |
+| td1（対照） | なし | 334,814 / 342,010 / 307,126 | 0.5-0.6 s | 60,787.0 / 55,541.6 / 70,256.8 | 28.6 |
+| search2（ブレーキなし） | **2/3**（112/200、152/200） | 81,623 / — / — | 1.6 s | 7,227.0 / — / — | 29 |
+| (a) search2 + 冻结 net | なし | 316,473 / 322,042 / 333,736 | 8.0-8.7 s | 69,499.2 / 61,992.6 / 57,292.4 | 28.6 |
+| (b) search2 + clamp 200 | なし | 122,783 / 122,738 / 116,635 | 2.6-2.8 s | 13,216.0 / 17,090.0 / 19,029.6 | 29 |
+| (c) search2 + PopArt | なし | 34,835 / 33,403 / 40,474 | 2.7-3.2 s | 1,972.4 / 2,537.2 / 2,877.2 | 2.41 / 2 / 9.83 |
+
+- ブレーキなしの search2 は **3 seed 中 2 seed で 112 / 152 局目に発散**し、生き残った seed 1 も 1-ply が
+  7,227（td1 は 60,787）に落ちる。#485 の記録（3e-4 で 112/200）と同じ
+- (a) 冻结 net は **3 seed とも発散せず**、1-ply score も td1 と同等（平均 62,261 対 62,195）。moves も
+  td1 と同じ（316k-334k 対 307k-342k）
+- (b) clamp 200 は発散を止めるが **1-ply が 13k-19k に落ちる**。search2 の target scale には 200 が狭すぎる
+- (c) PopArt + search2 は発散しないが **1-ply が 2-3k、max|w| が 2-10** で壊れている（この腕だけ start mix を
+  持てない: `popartIsPlainTd1` が `shallow_percent` を拒否するので opening 開始）
+
+本検証: 生き残った (a) を 5,000 games × seed 2/3/4（`par`）、3 本の重み平均、320 局 × 2 tape、rung 2048 で
+td1 対照と比べる。**交絡チェックとして 1-ply target + 冻结 net（search2 なし）も同じ recipe で測った**:
+
+| arm | tape 29000 | tape 29320 | 平均 | reach8192 |
+| --- | ---: | ---: | ---: | ---: |
+| ctl（td1、live bootstrap） | 122,388.9 | 120,240.2 | **121,314.6** | 562/640 |
+| (a) search2 + 冻结 net | 125,654.9 | 125,512.7 | **125,583.8** | 580/640 |
+| 1-ply + 冻结 net（交絡チェック） | 124,973.6 | 126,954.2 | **125,963.9** | 583/640 |
+
+- (a) は **+4,269.2（+3.52%）**、両 tape とも同じ符号（+3,266.0 / +5,272.5）、reach8192 +18
+- だが **1-ply + 冻结 net も同じだけ上がる（+4,649.3、+3.83%）**。つまり効いているのは 2-ply の探索ではなく
+  「bootstrap が動かない」こと itself で、search2 はそこに何も足していない
+- コスト: (a) は 5,000 games あたり 206.4 / 217.3 / 219.9 s（計 643.6 s）、ctl は 12.3 / 15.2 / 15.3 s
+  （計 42.8 s）で **15.0 倍**。1-ply + 冻结 net は 14.9 / 16.6 / 17.2 s（計 48.7 s）で 1.1 倍
+
+**判定**: search2 は target を固定しても届かない。冻结 bootstrap は発散を止めるが、その効果は 1-ply の
+冻结でも同じで、2-ply 化は 15 倍の wall を払うだけ。clamp 200 と PopArt は発散を止めても 1-ply 方策を壊す。
+3 つの knob は opt-in のまま残し、既定（td1）は不変。「1-ply + 冻结 bootstrap が +4.6k」は本 issue の
+範囲外の新しい軸なので follow-up に回す。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue437-base.bin
+cp ai/solver/nn_weights.bin /tmp/issue437-screen-frozen-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 \
+  GAME2048_TARGET=search2 GAME2048_TARGET_NET=/tmp/issue437-base.bin \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue437-screen-frozen-seed2.bin 2 par /tmp/game2048-risk-v2.dmp 2 70
+# 1-ply + 冻结 net は GAME2048_TARGET=search2 を外すだけ、ctl は GAME2048_TARGET_NET も外す
+python3 scripts/nn_avg.py /tmp/issue437-screen-frozen.bin /tmp/issue437-screen-frozen-seed2.bin /tmp/issue437-screen-frozen-seed3.bin /tmp/issue437-screen-frozen-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue437-screen-frozen.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
