@@ -1607,6 +1607,11 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         // at 30% carries exactly 2 pool starts instead of 0..3. Off keeps the single draw.
         if (map.get("GAME2048_START_QUOTA")) |on| opts.start_quota = !std.mem.eql(u8, on, "0");
     }
+    // `GAME2048_DOWNGRADE=16384` (#436): search the root on a board with every tile at or above that size
+    // halved. Independent of the start-mix knobs, so an eval run can turn it on with nothing else set.
+    if (map.get("GAME2048_DOWNGRADE")) |t| {
+        if (!std.mem.eql(u8, t, "0")) nn.downgrade_threshold = std.fmt.parseInt(u16, t, 10) catch 16384;
+    }
 }
 
 /// The knobs read once the run is known to train: the checkpoint interval and the Adam optimizer.
