@@ -437,6 +437,23 @@ fn capStep(delta: f64, cap: f64) f64 {
 /// `train` with a per-element ceiling on `|dw|`: the serial per-move step and the merged `par` step are the
 /// two places that apply a step, and both pass their `step_clip` here.
 pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
+    trainCappedTc(net, cache, target, lr, step_clip, null);
+}
+
+/// `trainCapped` with temporal coherence (#439): the step is taken as usual and then every weight's
+/// part of it is scaled by that weight's own |E| / A, so a weight whose updates keep reversing takes a
+/// smaller step. `null` is the plain step, bit for bit.
+pub fn trainCappedTc(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64, tc: ?*TemporalCoherence) void {
+    if (tc) |state| {
+        const before = net.*;
+        trainCappedInner(net, cache, target, lr, step_clip);
+        state.apply(net, &before);
+        return;
+    }
+    trainCappedInner(net, cache, target, lr, step_clip);
+}
+
+fn trainCappedInner(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
     const d = cache.out - target;
     var dz2: [h2_size]f64 = undefined;
     var da1: [h1_size]f64 = undefined;
@@ -684,6 +701,47 @@ pub const Adam = struct {
     m: Net = std.mem.zeroes(Net),
     v: Net = std.mem.zeroes(Net),
     t: u64 = 0,
+};
+
+/// Temporal coherence (#439): per-weight step scaling by how consistently that weight's own updates
+/// point one way. `signed` is the running sum of a weight's steps and `absolute` the running sum of
+/// their magnitudes, so `|signed| / absolute` is 1 for a weight that only ever moves one way and near
+/// 0 for one that keeps reversing. The statistics never decay, as in the n-tuple learner (#288).
+/// Cross-game state shared by pointer, so `par` refuses it.
+pub const TemporalCoherence = struct {
+    signed: []f64,
+    absolute: []f64,
+
+    pub fn init(gpa: std.mem.Allocator) !TemporalCoherence {
+        const signed = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(signed);
+        const absolute = try gpa.alloc(f64, weight_count);
+        @memset(signed, 0);
+        @memset(absolute, 0);
+        return .{ .signed = signed, .absolute = absolute };
+    }
+
+    pub fn deinit(self: *TemporalCoherence, gpa: std.mem.Allocator) void {
+        gpa.free(self.signed);
+        gpa.free(self.absolute);
+    }
+
+    /// The scale one weight's next step gets: 0 while the weight has never moved, then |E| / A.
+    pub fn scaleOf(signed: f64, absolute: f64) f64 {
+        return if (absolute == 0) 0 else @abs(signed) / absolute;
+    }
+
+    /// Scale every step `net` took from `before` by that weight's coherence, then record the step. A
+    /// scale of 1 leaves the plain update exactly as it is, so a consistent weight keeps its bits.
+    pub fn apply(self: *TemporalCoherence, net: *Net, before: *const Net) void {
+        for (flat(net), flatConst(before), self.signed, self.absolute) |*w, start, *e, *a| {
+            const step = w.* - start;
+            const scale = scaleOf(e.*, a.*);
+            if (scale != 1) w.* = start + step * scale;
+            e.* += step;
+            a.* += @abs(step);
+        }
+    }
 };
 
 /// One Adam step on `net` from the raw gradient `g` (= d loss / d w, the gradient of `train`'s
@@ -3401,6 +3459,11 @@ pub const Options = struct {
     /// Adam's own step size, independent of `lr` (which only sets how far the per-game nets walk while
     /// the batch gradient accumulates, and cancels out of the normalised step).
     adam_lr: f64 = 0.01,
+    /// Temporal coherence (#439): scale each weight's per-move TD step by |E| / A, the consistency of
+    /// that weight's own update direction. Null = off, bit-identical. It scales the per-move step only:
+    /// the replay sweeps, the lambda trace and the merged `par` step keep the plain step. Cross-game
+    /// state, so `par` refuses it.
+    temporal_coherence: ?*TemporalCoherence = null,
     /// Weight each per-move sample by how few empty cells its board has, so the tail that decides the
     /// 8192 rate takes a larger step. 0 = off, bit-identical to the historical run: for plain SGD a
     /// per-sample loss weight *is* an `lr` multiplier, so this scales the step (`1 + alpha` at 0 empties,
@@ -4839,12 +4902,12 @@ fn trainStep(net: *Net, cache: *Cache, after: Board, target: f64, lr: f64, opts:
         _ = forward(net, if (opts.symmetry) transformBoard(k, after) else after, cache);
         if (opts.popart) |popart| {
             const normalized_target = popart.startTrainingUpdate(net, cache, target);
-            trainCapped(net, cache, normalized_target, lr, opts.step_clip);
+            trainCappedTc(net, cache, normalized_target, lr, opts.step_clip, opts.temporal_coherence);
             popart.finishTrainingUpdate(net);
         } else if (opts.lambda > 0) {
             trainTrace(net, cache, target, lr, trace, opts.lambda);
         } else {
-            trainCapped(net, cache, target, lr, opts.step_clip);
+            trainCappedTc(net, cache, target, lr, opts.step_clip, opts.temporal_coherence);
         }
     }
 }
@@ -5575,6 +5638,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     std.debug.assert(games >= 1 and games <= parallel.max_threads);
     // the priority buffer is cross-game state shared by pointer: batching it would be a data race
     std.debug.assert(opts.priority == null);
+    std.debug.assert(opts.temporal_coherence == null);
     var units: [parallel.max_threads]BatchGame = undefined;
     // the per-game nets train with plain SGD; Adam acts once on the merged gradient below
     var thread_opts = opts;
@@ -9172,6 +9236,72 @@ test "midmix sampling falls back to the whole buffer when no 4..7 entry exists" 
     var hits: [6]usize = @splat(0);
     for (0..6000) |_| hits[pr.sampleMidmix(rng.random())] += 1;
     for (hits) |h| try std.testing.expect(h > 0);
+}
+
+test "temporal coherence scales a weight's step by |E| / A, and by 0 before it ever moved (#439)" {
+    try std.testing.expectEqual(@as(f64, 0), TemporalCoherence.scaleOf(0, 0));
+    try std.testing.expectEqual(@as(f64, 1), TemporalCoherence.scaleOf(2, 2));
+    try std.testing.expectEqual(@as(f64, 1), TemporalCoherence.scaleOf(-3, 3));
+    try std.testing.expectEqual(@as(f64, 0), TemporalCoherence.scaleOf(0, 2));
+    try std.testing.expectEqual(@as(f64, 0.5), TemporalCoherence.scaleOf(1, 2));
+    try std.testing.expectEqual(@as(f64, 0.25), TemporalCoherence.scaleOf(-1, 4));
+}
+
+test "the first step under temporal coherence moves nothing and the second is the plain step (#439)" {
+    var init_rng = std.Random.DefaultPrng.init(439);
+    const base = Net.init(init_rng.random());
+    var cache: Cache = .{};
+    _ = forward(&base, sample_board, &cache);
+
+    var state = try TemporalCoherence.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+    var tc = base;
+    trainCappedTc(&tc, &cache, 1.0, 1.0, 0, &state);
+    // Every scale was 0, so the net is where it started and the step is recorded instead.
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&base), std.mem.asBytes(&tc));
+    var moved: usize = 0;
+    for (state.absolute) |a| {
+        if (a != 0) moved += 1;
+    }
+    try std.testing.expect(moved > 0);
+    // A weight that moved once has |E| == A, so its next step lands in full: the plain step, bit for bit.
+    var plain = tc;
+    train(&plain, &cache, 1.0, 1.0);
+    trainCappedTc(&tc, &cache, 1.0, 1.0, 0, &state);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plain), std.mem.asBytes(&tc));
+}
+
+test "a game under temporal coherence stays finite and replays from its seed (#439)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 8192;
+    board[0][1] = 4096;
+    board[0][2] = 2048;
+    board[0][3] = 1024;
+    board[1][0] = 512;
+    board[1][1] = 256;
+    board[1][2] = 128;
+    board[1][3] = 64;
+    board[2][0] = 32;
+    board[2][1] = 16;
+    board[2][2] = 8;
+    dump.offerRisk(board, 0);
+
+    var state_a = try TemporalCoherence.init(std.testing.allocator);
+    defer state_a.deinit(std.testing.allocator);
+    var state_b = try TemporalCoherence.init(std.testing.allocator);
+    defer state_b.deinit(std.testing.allocator);
+    var net_a: Net = std.mem.zeroes(Net);
+    var net_b: Net = std.mem.zeroes(Net);
+    var rng_a = std.Random.DefaultPrng.init(439);
+    var rng_b = std.Random.DefaultPrng.init(439);
+    const opts_a: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .temporal_coherence = &state_a };
+    const opts_b: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .temporal_coherence = &state_b };
+    const played = try trainGameOpts(&net_a, rng_a.random(), 0.003, null, opts_a);
+    _ = try trainGameOpts(&net_b, rng_b.random(), 0.003, null, opts_b);
+    try std.testing.expect(played.moves > 0);
+    try std.testing.expect(weightsFinite(&net_a));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
 }
 
 test "clamp bounds the TD target (#234)" {
