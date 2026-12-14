@@ -153,6 +153,9 @@ const usage =
     \\A training run whose weights_path resolves to ai/solver/nn_weights.bin (or any file with that
     \\name) is refused, so a short command line cannot overwrite the shipped net; set
     \\GAME2048_ALLOW_SHIPPED_WRITE=1 to replace it on purpose.
+    \\GAME2048_PER_MOVE_ADAM=1 (#430) takes one lazy Adam step per TD update instead of the plain SGD
+    \\                step, at GAME2048_PER_MOVE_ADAM_LR; the moments are cross-game state, so `par`
+    \\                refuses it.
     \\GAME2048_PRIORITY_REPLAY=1|midgame|midmix (#438) gives a start-mix recipe the |TD error| replay
     \\buffer; `par` refuses it, so the run is serial.
     \\GAME2048_TEMPORAL_COHERENCE=1 (#439) scales each weight's per-move step by its own |E| / A;
@@ -980,7 +983,7 @@ fn parSupported(opts: nn.Options, is_mstd: bool) bool {
     // batched path would silently produce a broken net. The features themselves showed nothing at 20k
     // (feat 0 65,941.3 / feat 1 66,462.5 / feat 6 63,663.9 serial, 60 games each), so the whole axis is
     // closed for now and the serial path (5.2x slower) is not worth a 300k run.
-    return opts.priority == null and opts.temporal_coherence == null and !is_mstd and opts.teacher == null and opts.distill == null and
+    return opts.priority == null and opts.temporal_coherence == null and opts.per_move_adam == null and !is_mstd and opts.teacher == null and opts.distill == null and
         nn.feature_count == 0 and
         (opts.target == .td1 or opts.target == .search2) and
         (opts.selfplay == .greedy1 or opts.selfplay == .deep2);
@@ -1322,6 +1325,12 @@ fn loadFrozenTarget(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !*nn.N
     return frozen;
 }
 
+/// (#430) Point the trainer at the run's per-move Adam state. Off leaves `opts` exactly as the
+/// variant's builder made it, so the default run takes the plain SGD step.
+fn applyPerMoveAdam(opts: *nn.Options, on: bool, state: *nn.PerMoveAdam) void {
+    if (on) opts.per_move_adam = state;
+}
+
 fn parseShallowPercent(text: ?[]const u8) u8 {
     const value = text orelse return 0;
     return std.fmt.parseInt(u8, value, 10) catch 0;
@@ -1436,6 +1445,9 @@ const Env = struct {
     /// `GAME2048_SHALLOW_DUMP`: the mid-depth pool, and the file it came from.
     shallow: ?*nn.Dump = null,
     shallow_path: ?[]const u8 = null,
+    /// `GAME2048_PER_MOVE_ADAM` (#430) and its step size `GAME2048_PER_MOVE_ADAM_LR`.
+    per_move_adam: bool = false,
+    per_move_adam_lr: f64 = 0.01,
     /// `GAME2048_PRIORITY_REPLAY` (#438): the |TD error| buffer the start-mix trainer replays from.
     priority_replay: PriorityReplay = .none,
 
@@ -1686,6 +1698,14 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
     if (map.get("GAME2048_TARGET_CLAMP")) |limit| {
         opts.clamp = try envFloat("GAME2048_TARGET_CLAMP", "a number", limit, "");
         try envRange("GAME2048_TARGET_CLAMP must be > 0, got {d}\n", opts.clamp > 0, .{opts.clamp});
+    }
+    // `GAME2048_PER_MOVE_ADAM=1` (#430): one lazy Adam step per TD update instead of the plain SGD
+    // step, with its own step size. The moments are cross-game state, so `par` refuses the run and it
+    // trains serially. Unset is the shipped SGD step, bit for bit.
+    if (map.get("GAME2048_PER_MOVE_ADAM")) |on| env.per_move_adam = !std.mem.eql(u8, on, "0");
+    if (map.get("GAME2048_PER_MOVE_ADAM_LR")) |lr| {
+        env.per_move_adam_lr = try envFloat("GAME2048_PER_MOVE_ADAM_LR", "a positive number", lr, "");
+        try envRange("GAME2048_PER_MOVE_ADAM_LR must be > 0, got {d}\n", env.per_move_adam_lr > 0, .{env.per_move_adam_lr});
     }
     // `GAME2048_DOWNGRADE=16384` (#436): search the root on a board with every tile at or above that size
     // halved. Independent of the start-mix knobs, so an eval run can turn it on with nothing else set.
@@ -2182,6 +2202,10 @@ pub fn main(init: std.process.Init) !void {
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
     readOptsEnv(init, &env, &opts) catch |err| if (err == error.EnvStop) return else return err;
+    // The moments live as long as the run, and `readOptsEnv` is what parsed their step size.
+    var per_move_adam: nn.PerMoveAdam = try nn.PerMoveAdam.init(init.gpa, env.per_move_adam_lr);
+    defer per_move_adam.deinit(init.gpa);
+    applyPerMoveAdam(&opts, env.per_move_adam, &per_move_adam);
     applyPriorityReplay(&opts, env.priority_replay, &priority);
 
     applyTemporalCoherence(&opts, env.temporal_coherence, &temporal);
@@ -3850,6 +3874,27 @@ test "a frozen target net loads back byte for byte (#437)" {
 test "usage text documents the search2 target brakes (#437)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TARGET_NET") != null);
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TARGET_CLAMP") != null);
+}
+
+test "per-move Adam is off unless asked for, and then points at the run's moments (#430)" {
+    var state: nn.PerMoveAdam = try nn.PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state.deinit(std.testing.allocator);
+    var opts: nn.Options = .{ .restart_percent = 70, .risk_restart = true };
+    applyPerMoveAdam(&opts, false, &state);
+    try std.testing.expect(opts.per_move_adam == null);
+    applyPerMoveAdam(&opts, true, &state);
+    try std.testing.expectEqual(&state, opts.per_move_adam.?);
+}
+
+test "par is refused for per-move Adam, which is cross-game state (#430)" {
+    var state: nn.PerMoveAdam = try nn.PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state.deinit(std.testing.allocator);
+    try std.testing.expect(parSupported(.{}, false));
+    try std.testing.expect(!parSupported(.{ .per_move_adam = &state }, false));
+}
+
+test "usage text documents the per-move Adam knob (#430)" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_PER_MOVE_ADAM") != null);
 }
 
 test "sb is the max tile of the board the game started from, not of the result (#412)" {
