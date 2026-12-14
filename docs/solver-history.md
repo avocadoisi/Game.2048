@@ -5007,3 +5007,41 @@ zig build nn -Doptimize=ReleaseFast -Dnn-simd -Dh1=64 -Dh2=32 -- 20000 20 9000 0
 GAME2048_PER_MOVE_ADAM=1 GAME2048_PER_MOVE_ADAM_LR=1e-3 \
   zig build nn -Doptimize=ReleaseFast -Dnn-simd -Dh1=64 -Dh2=32 -- 20000 20 9000 0.003 1 base 30 /tmp/issue430-adam1e-3-seed1.bin 1 - - 2 0,2
 ```
+
+## 2026-12-15: 記録したゲームの最終得点を途中盤面の Monte-Carlo target に混ぜても効かない（#417）
+
+`restart`（`riskmix` の 70%）は途中盤面を「開始盤面」としてしか使っておらず、その盤面の V は「そこから先の
+tail 得点」だけを TD で学ぶ。記録済みの盤面は「そのゲームの最終得点」を知っているのに捨てていた（`Dump` は
+16 B の盤面のみ）。そこで 1 局の終わりに、その局が記録した各 entry へ最終得点を書き戻す sidecar
+（`<pool>.final`、`2048-FNL`、banked と同じ layout）を足し、`GAME2048_MC_MIX=<0..100>` で draw した盤面の V を
+`(final - banked) / reward_scale` へ 1 回だけ回帰させる（λ=1 の TD(λ) を 1 step だけ当てるイメージ）。既定 0 は
+rng を消費しないので bit-identical。`par` でも動く（sidecar は読み取り専用、判定の draw は game の rng）。
+
+**pool**: 2026-12-14 に録り直した pool を final sidecar 付きで録り直した（deep = `riskdump` 1,000 games、
+mid = `dump` 3,250 games + `GAME2048_SHALLOW_RECORD=1`。`.dmp` 自体は sha256 `f0801cb1…` / `33d68dc9…` で
+同じ）。deep 65,535 entry すべてに最終得点が入った（平均 94,445）。
+
+3,250 games × seed 2/3/4（riskmix 70 + mid 30、lr 3e-4、`par`）、3 本の重み平均、320 局 × 2 tape、rung 2048
+（#408 の評価専用 pool）の tail score:
+
+| arm | moves（seed 2/3/4） | wall | tape 29000 | tape 29320 | 平均 | reach8192 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| mix 0 | 4,893,475 / 4,907,092 / 4,912,154 | 27.6 s | 125,176.9 | 124,697.0 | **124,936.9** | 587/640 |
+| mix 50 | 4,705,625 / 4,783,313 / 4,681,352 | 31.1 s | 118,074.1 | 121,259.0 | **119,666.6** | 568/640 |
+
+- **−5,270.3（−4.2%）**、両 tape とも負（−7,102.8 / −3,438.0）、reach8192 −19。`scripts/stage-eval.sh` の arc も
+  fail（`arc_verdict=1`）
+- moves −3.7%、wall +13%（1 局あたり 1 回の追加更新）
+
+**判定**: 不採用。「オフライン MC はノイズで、restart の TD で十分」を数値で固定して閉じる。sidecar と knob、
+テストは残す（既定 off）。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/risk-source.bin
+zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0 1 riskdump 30 /tmp/risk-source.bin 1 - /tmp/game2048-risk-v2.dmp
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT=30 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0 1 dump 30 /tmp/risk-source.bin 1 - /tmp/game2048-deep-scratch.dmp
+GAMES=3250 ARM=all CANDIDATE_ENV=GAME2048_MC_MIX=50 bash .auto/measure.sh
+```
