@@ -4843,6 +4843,44 @@ shipped net、lr 0、train seed 1）。絶対値は以前の screen と比較で
 **判定**: 不採用。mix レシピでも replay は効かない（plain opening での #33 / #34 / #56 の全敗と同じ向き）。
 knob とテストだけ残す。`midgame` / `midmix` の 2 sampler は plain で差が無いため回していない。
 
+## 2026-12-15: temporal coherence は MLP でも効くが、lr を下げるだけで 6 割方が再現する（#439）
+
+n-tuple 側の `TemporalCoherence`（#288 で「1-ply を 18% 落とし depth 2 の伸びも seed 変動内」で closed）を
+128/32 の MLP に掛けた。`GAME2048_TEMPORAL_COHERENCE=1` で、1 手ごとの TD step の各重みを、その重み自身の
+更新方向の一貫性 `|E| / A`（`E` = 符号付き累積、`A` = 絶対値累積、減衰なし）で scale する。`A == 0`（まだ
+動いていない重み）は 0 倍。統計は cross-game なので `par` は拒否し、比較は直列で回した。
+
+**pool の注意**: #438 と同じ（2026-12-14 に録り直した pool。絶対値は以前の screen と比較できない）。
+
+本検証（5,000 games × seed 2/3/4、riskmix 70 + mid 30、lr 3e-4、直列、3 本の重み平均、320 局 × 2 tape、
+rung 2048 の tail score）:
+
+| arm | tape 29000 | tape 29320 | 平均 | reach8192 |
+| --- | ---: | ---: | ---: | ---: |
+| off（lr 3e-4） | 120,240.9 | 119,336.4 | **119,788.7** | 564/640 |
+| TC on（lr 3e-4） | 125,903.1 | 125,056.5 | **125,479.8** | 594/640 |
+| lr 1e-4（TC なし） | 120,418.7 | 125,805.6 | **123,112.2** | 579/640 |
+| lr 3e-5（TC なし） | 124,235.3 | 122,511.2 | **123,373.3** | 560/640 |
+
+- TC は **+5,691.1（+4.75%）**、両 tape とも同じ符号（+5,662.2 / +5,720.1）、reach8192 は +30。3 seed × 2 tape の
+  分解能 ±0.9k に対して 6σ 相当で、**効果は本物**
+- ただし **lr を下げるだけの対照が 6 割方を再現する**: lr 1e-4 で +3,323.5、lr 3e-5 で +3,584.6。TC はこの
+  対照より +2.1〜2.4k 高いが、±0.9k に対して 2.3〜2.6σ で、lr の差を消した上でも TC が勝るとは言い切れない
+- 学習コスト: off は 12,189,235 / 12,116,053 / 12,047,767 moves を 57.7 / 57.4 / 56.9 s（計 172.0 s）、TC は
+  14,528,748 / 14,374,265 / 14,451,600 moves を 810.9 / 801.9 / 807.0 s（計 2,419.8 s）。**wall は 14.1 倍**、
+  moves は +19.3%（方策が強くなってゲームが長くなる）。lr 1e-4 は 63.8 / 63.9 / 63.0 s、lr 3e-5 は
+  68.6 / 67.2 / 66.1 s で 1 倍のまま
+- 14 倍の正体は実装にある: 1 更新ごとに全 37,057 重みを退避して走査している（`trainCappedTc` の
+  `const before = net.*` と `TemporalCoherence.apply` の全走査）。触れた重みだけを見る版にすれば 4〜5 倍程度まで
+  下がる見込みだが、測り直していない
+
+**判定**: 効果は本物だが、この形では採用しない。14 倍の wall を払ってまで lr を 3e-4 から下げるだけの対照
+（+3.3〜3.6k、wall 1 倍）を上回るとは言い切れないため。knob とテストだけ残し、既定は off のまま。
+「TC は MLP の共有重みでは効かない」という #288 由来の予想は**外れた**（効く）。ただし今回の pool は
+2026-12-14 に録り直したもので、lr 3e-4 が最適でなくなっている可能性があり、lr の最適値が pool で動くなら
+TC の見かけの効果はさらに小さくなる。採用を詰めるなら (1) 走査を触れた重みだけにすること、(2) lr を揃えた
+対照と未使用 tape で paired 判定すること、が要る。
+
 再現:
 
 ```sh
@@ -4856,4 +4894,12 @@ GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT
 python3 scripts/nn_avg.py /tmp/issue438-screen-off.bin /tmp/issue438-screen-off-seed2.bin /tmp/issue438-screen-off-seed3.bin /tmp/issue438-screen-off-seed4.bin
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
   zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue438-screen-off.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+
+cp ai/solver/nn_weights.bin /tmp/issue439-screen-on-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TEMPORAL_COHERENCE=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue439-screen-on-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+# off は同じコマンドから GAME2048_TEMPORAL_COHERENCE を外したもの、lr 対照は 0.0003 を 1e-4 / 3e-5 にする
+python3 scripts/nn_avg.py /tmp/issue439-screen-on.bin /tmp/issue439-screen-on-seed2.bin /tmp/issue439-screen-on-seed3.bin /tmp/issue439-screen-on-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue439-screen-on.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
 ```
