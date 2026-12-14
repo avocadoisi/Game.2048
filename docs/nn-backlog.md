@@ -130,3 +130,11 @@ alpha = 1 でも −2,340 で 8192 が 2/20 → 0/20、alpha = 3 は実効 lr 4 
 **lr 0.003 は安定域の上端にあり、サンプルごとに lr を増やす方向はすべて同じ結末**（#227 と同じ）。
 終盤の誤差 0.30 は重み付けでは直せず、直すには終盤に別の情報（より深い探索の教師か局面表現の変更）が要る。
 不採用: `tailw` は opt-in のまま、既定・同梱重みは不変。
+
+## 優先度付き replay: mix レシピでも効かない（#438）
+
+`riskmix` + `GAME2048_SHALLOW_PERCENT` の mix trainer に `GAME2048_PRIORITY_REPLAY=1` で |TD error| buffer
+（1 局 32 更新）を足して 5,000 games × seed 2/3/4 → 320 局 × 2 tape で測ったが、tail score は
+119,788.7 → 119,857.8（+0.06%、tape ごとに符号が逆）で ±0.9k の分解能の中、moves も −1.9% で同じ。
+既存データの再サンプリングは plain opening（#33 / #34 / #56）でも mix レシピでも全敗。数値は
+`docs/solver-history.md` の「2026-12-14: start-mix レシピに優先度付き replay を足しても効かない（#438）」。

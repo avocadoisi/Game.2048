@@ -9050,6 +9050,46 @@ test "priority sampling gives the uniform share plus the |err|^alpha share" {
     try std.testing.expectApproxEqAbs(expected, share, 0.01);
 }
 
+test "the start-mix trainer feeds the priority buffer, and off stays the shipped path (#438)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 8192;
+    board[0][1] = 4096;
+    board[0][2] = 2048;
+    board[0][3] = 1024;
+    board[1][0] = 512;
+    board[1][1] = 256;
+    board[1][2] = 128;
+    board[1][3] = 64;
+    board[2][0] = 32;
+    board[2][1] = 16;
+    board[2][2] = 8;
+    dump.offerRisk(board, 0);
+
+    const mix: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump };
+    var buffer: Priority = .{};
+    var with_replay: Options = mix;
+    with_replay.priority = &buffer;
+
+    var off_a: Net = std.mem.zeroes(Net);
+    var off_b: Net = std.mem.zeroes(Net);
+    var on: Net = std.mem.zeroes(Net);
+    var rng_a = std.Random.DefaultPrng.init(438);
+    var rng_b = std.Random.DefaultPrng.init(438);
+    var rng_on = std.Random.DefaultPrng.init(438);
+    _ = try trainGameOpts(&off_a, rng_a.random(), 0.003, null, mix);
+    _ = try trainGameOpts(&off_b, rng_b.random(), 0.003, null, mix);
+    const played = try trainGameOpts(&on, rng_on.random(), 0.003, null, with_replay);
+
+    try std.testing.expect(played.moves > 0);
+    // The mix game pushes one entry per update, so the buffer the sampler reads is the mix's own stream.
+    try std.testing.expect(buffer.len > 0);
+    // Off is the shipped path: the same seed trains the same weights it always did.
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&off_a), std.mem.asBytes(&off_b));
+    // On, the `m` extra updates at the end of the game move the weights off the plain mix's.
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&on), std.mem.asBytes(&off_a)));
+}
+
 /// Board with exactly `empties` empty cells (zeros first), for the midgame sampler tests.
 pub fn boardWithEmpties(empties: usize) Board {
     var b: Board = undefined;

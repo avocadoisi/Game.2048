@@ -153,6 +153,8 @@ const usage =
     \\A training run whose weights_path resolves to ai/solver/nn_weights.bin (or any file with that
     \\name) is refused, so a short command line cannot overwrite the shipped net; set
     \\GAME2048_ALLOW_SHIPPED_WRITE=1 to replace it on purpose.
+    \\GAME2048_PRIORITY_REPLAY=1|midgame|midmix (#438) gives a start-mix recipe the |TD error| replay
+    \\buffer; `par` refuses it, so the run is serial.
     \\
     \\No arguments (e.g. `zig build nn` without `--`) prints this and exits: it must not retrain and
     \\overwrite ai/solver/nn_weights.bin (#207).
@@ -1273,6 +1275,33 @@ fn loadShallowDump(dump: *nn.Dump, io: std.Io, gpa: std.mem.Allocator, path: []c
     std.debug.print("shallow dump {s}: {d} checkpoints\n", .{ path, dump.shallow_count });
 }
 
+/// `GAME2048_PRIORITY_REPLAY` (#438): `1` draws by |TD error|, `midgame` from the 4..7 empty-cell
+/// bucket, `midmix` from both, `0` keeps the shipped mix. `null` is a name it does not know.
+fn parsePriorityReplay(text: []const u8) ?PriorityReplay {
+    if (std.mem.eql(u8, text, "0")) return .none;
+    if (std.mem.eql(u8, text, "1")) return .plain;
+    if (std.mem.eql(u8, text, "midgame")) return .midgame;
+    if (std.mem.eql(u8, text, "midmix")) return .midmix;
+    return null;
+}
+
+/// (#438) Point the start-mix trainer at the run's priority buffer. `none` leaves `opts` exactly as
+/// the variant's builder made it, so the default run trains no replay.
+fn applyPriorityReplay(opts: *nn.Options, mode: PriorityReplay, buffer: *nn.Priority) void {
+    switch (mode) {
+        .none => {},
+        .plain => opts.priority = buffer,
+        .midgame => {
+            opts.priority = buffer;
+            opts.midgame = true;
+        },
+        .midmix => {
+            opts.priority = buffer;
+            opts.midmix = true;
+        },
+    }
+}
+
 fn parseShallowPercent(text: ?[]const u8) u8 {
     const value = text orelse return 0;
     return std.fmt.parseInt(u8, value, 10) catch 0;
@@ -1373,6 +1402,10 @@ fn traceLine(buf: []u8, i: usize, result: nn.PlayResult, hash: u64, start_max: c
 /// Every env knob's parsed value. The knobs are read in stages, at the points of the run that use
 /// them, so an invalid value stops the run where the run would have read it: a stage the run never
 /// reaches (an eval knob on a train-only run) is never read.
+/// `GAME2048_PRIORITY_REPLAY` (#438): which sampler draws the start-mix trainer's extra updates from
+/// the |TD error| buffer. `none` is the shipped mix, which has no buffer.
+const PriorityReplay = enum { none, plain, midgame, midmix };
+
 const Env = struct {
     /// `GAME2048_LR_END`: where the linear decay lands.
     lr_end: f64 = 0.1,
@@ -1383,6 +1416,8 @@ const Env = struct {
     /// `GAME2048_SHALLOW_DUMP`: the mid-depth pool, and the file it came from.
     shallow: ?*nn.Dump = null,
     shallow_path: ?[]const u8 = null,
+    /// `GAME2048_PRIORITY_REPLAY` (#438): the |TD error| buffer the start-mix trainer replays from.
+    priority_replay: PriorityReplay = .none,
     /// `GAME2048_CKPT_EVERY`: games between `<weights>.<games>` snapshots.
     ckpt_every: usize = 5000,
     /// `GAME2048_ADAM_LR`: the Adam state `opts` points at.
@@ -1606,6 +1641,15 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         // `GAME2048_START_QUOTA=1` (#415): the `par` batch pins each game's start class, so a batch of 6
         // at 30% carries exactly 2 pool starts instead of 0..3. Off keeps the single draw.
         if (map.get("GAME2048_START_QUOTA")) |on| opts.start_quota = !std.mem.eql(u8, on, "0");
+    }
+    // `GAME2048_PRIORITY_REPLAY` (#438): the start-mix trainer with the cross-game |TD error| buffer
+    // wired in, so a mix game also replays `Priority.m` stored updates when it ends. `par` refuses the
+    // buffer, so a run that sets this is serial. Unset keeps the shipped mix, which replays nothing.
+    if (map.get("GAME2048_PRIORITY_REPLAY")) |mode| {
+        env.priority_replay = parsePriorityReplay(mode) orelse
+            return envRefuse("GAME2048_PRIORITY_REPLAY must be 0, 1, midgame or midmix, got `{s}`\n", .{mode});
+        if (env.priority_replay != .none and !(opts.restart or opts.restart_percent > 0 or opts.shallow_percent > 0))
+            return envRefuse("GAME2048_PRIORITY_REPLAY needs a start-mix recipe (restart, riskmix or GAME2048_SHALLOW_PERCENT)\n", .{});
     }
     // `GAME2048_DOWNGRADE=16384` (#436): search the root on a board with every tile at or above that size
     // halved. Independent of the start-mix knobs, so an eval run can turn it on with nothing else set.
@@ -2100,6 +2144,7 @@ pub fn main(init: std.process.Init) !void {
     // set it, so it is assigned once here for all of them.
     opts.batch_scale = batch_scale;
     readOptsEnv(init, &env, &opts) catch |err| if (err == error.EnvStop) return else return err;
+    applyPriorityReplay(&opts, env.priority_replay, &priority);
     defer if (env.shallow) |shallow| init.gpa.destroy(shallow);
     // `GAME2048_SELFPLAY=p2` (#484): the served policy is the 2-ply search, but every start-mix arm so
     // far trained on 1-ply greedy moves, so the trainer never visits the boards the eval visits. The
@@ -3678,6 +3723,34 @@ test "the hashed board is the one the game started from (#411)" {
     // an expectimax row ignores the pool, so it starts from the opening its own seed produces
     try std.testing.expectEqual(opening, boardHash(startBoard(.{ .expectimax = 2 }, pool, 1000, 0)));
     try std.testing.expect(boardHash(startBoard(nn_row, null, 1000, 1)) != opening);
+}
+
+test "the priority-replay knob names one sampler and refuses anything else (#438)" {
+    try std.testing.expectEqual(PriorityReplay.none, parsePriorityReplay("0").?);
+    try std.testing.expectEqual(PriorityReplay.plain, parsePriorityReplay("1").?);
+    try std.testing.expectEqual(PriorityReplay.midgame, parsePriorityReplay("midgame").?);
+    try std.testing.expectEqual(PriorityReplay.midmix, parsePriorityReplay("midmix").?);
+    try std.testing.expect(parsePriorityReplay("priority") == null);
+    try std.testing.expect(parsePriorityReplay("") == null);
+}
+
+test "off leaves the mix as built and every mode points at the run's buffer (#438)" {
+    var buffer: nn.Priority = .{};
+    var opts: nn.Options = .{ .restart_percent = 70, .risk_restart = true };
+    applyPriorityReplay(&opts, .none, &buffer);
+    try std.testing.expect(opts.priority == null);
+    try std.testing.expect(!opts.midgame and !opts.midmix);
+    applyPriorityReplay(&opts, .plain, &buffer);
+    try std.testing.expectEqual(&buffer, opts.priority.?);
+    try std.testing.expect(!opts.midgame and !opts.midmix);
+    applyPriorityReplay(&opts, .midgame, &buffer);
+    try std.testing.expect(opts.priority != null and opts.midgame and !opts.midmix);
+    applyPriorityReplay(&opts, .midmix, &buffer);
+    try std.testing.expect(opts.priority != null and opts.midmix);
+}
+
+test "usage text documents the priority-replay knob (#438)" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_PRIORITY_REPLAY") != null);
 }
 
 test "sb is the max tile of the board the game started from, not of the result (#412)" {
