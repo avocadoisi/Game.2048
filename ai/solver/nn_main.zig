@@ -157,6 +157,8 @@ const usage =
     \\buffer; `par` refuses it, so the run is serial.
     \\GAME2048_TEMPORAL_COHERENCE=1 (#439) scales each weight's per-move step by its own |E| / A;
     \\                the statistics are cross-game state, so `par` refuses it.
+    \\GAME2048_TARGET_NET=<path> (#437) freezes the bootstrap net for the whole run, so a `search2`
+    \\                target is stationary; GAME2048_TARGET_CLAMP=<上限> bounds the TD target.
     \\
     \\No arguments (e.g. `zig build nn` without `--`) prints this and exits: it must not retrain and
     \\overwrite ai/solver/nn_weights.bin (#207).
@@ -1310,6 +1312,16 @@ fn applyTemporalCoherence(opts: *nn.Options, on: bool, state: *nn.TemporalCohere
     if (on) opts.temporal_coherence = state;
 }
 
+/// `GAME2048_TARGET_NET=<path>` (#437): the bootstrap net, loaded once and never refreshed. Unlike
+/// `GAME2048_TARGET_EVERY`, which refreshes a copy every N batches, this one keeps the target
+/// stationary for the whole run. The caller owns the returned net.
+fn loadFrozenTarget(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !*nn.Net {
+    const frozen = try gpa.create(nn.Net);
+    errdefer gpa.destroy(frozen);
+    try nn.load(frozen, io, gpa, path);
+    return frozen;
+}
+
 fn parseShallowPercent(text: ?[]const u8) u8 {
     const value = text orelse return 0;
     return std.fmt.parseInt(u8, value, 10) catch 0;
@@ -1667,6 +1679,14 @@ fn readOptsEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
     // The statistics are cross-game state, so `par` refuses the run and it trains serially. Unset is
     // the shipped step, bit for bit.
     if (map.get("GAME2048_TEMPORAL_COHERENCE")) |on| env.temporal_coherence = !std.mem.eql(u8, on, "0");
+
+    // `GAME2048_TARGET_CLAMP=<上限>` (#437): bound the TD target on any variant, so a `search2` target
+    // that runs away cannot bootstrap from it. Unset leaves the target untouched, as the `clamp`
+    // variant's own default does.
+    if (map.get("GAME2048_TARGET_CLAMP")) |limit| {
+        opts.clamp = try envFloat("GAME2048_TARGET_CLAMP", "a number", limit, "");
+        try envRange("GAME2048_TARGET_CLAMP must be > 0, got {d}\n", opts.clamp > 0, .{opts.clamp});
+    }
     // `GAME2048_DOWNGRADE=16384` (#436): search the root on a board with every tile at or above that size
     // halved. Independent of the start-mix knobs, so an eval run can turn it on with nothing else set.
     if (map.get("GAME2048_DOWNGRADE")) |t| {
@@ -2282,6 +2302,22 @@ pub fn main(init: std.process.Init) !void {
     }
     // The initial snapshot is the starting net; the first batch trains against it.
     if (!spec.tnet) readTargetEnv(init, &env, &opts, &net, &target_sync) catch |err| if (err == error.EnvStop) return else return err;
+    // `GAME2048_TARGET_NET=<path>` (#437): a bootstrap net that is never refreshed, so a `search2`
+    // target is stationary for the whole run. `tnet` and `GAME2048_TARGET_EVERY` both refresh a copy,
+    // so the knob cannot be combined with either.
+    var frozen_target: ?*nn.Net = null;
+    defer if (frozen_target) |frozen| init.gpa.destroy(frozen);
+    if (init.environ_map.get("GAME2048_TARGET_NET")) |path| {
+        if (spec.tnet or env.search_sync) {
+            std.debug.print("GAME2048_TARGET_NET freezes the bootstrap net for the whole run, so it cannot be combined with tnet or GAME2048_TARGET_EVERY\n", .{});
+            return;
+        }
+        frozen_target = loadFrozenTarget(init.io, init.gpa, path) catch |err| {
+            std.debug.print("GAME2048_TARGET_NET: cannot load {s}: {s}\n", .{ path, @errorName(err) });
+            return;
+        };
+        opts.target_net = frozen_target;
+    }
     if (spec.tnet) target_sync = TargetSync.init(&net, target_every);
     // Optimistic initialization only rescales the random init, so it stays out of `nn.Options`.
     if (spec.init_scale != 1) nn.scaleInit(&net, @floatFromInt(spec.init_scale));
@@ -3792,6 +3828,28 @@ test "par is refused for temporal coherence, which is cross-game state (#439)" {
 
 test "usage text documents the temporal-coherence knob (#439)" {
     try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TEMPORAL_COHERENCE") != null);
+}
+
+test "a frozen target net loads back byte for byte (#437)" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/frozen.bin", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    var prng = std.Random.DefaultPrng.init(437);
+    const net = nn.Net.init(prng.random());
+    try nn.save(&net, io, path);
+    const frozen = try loadFrozenTarget(io, std.testing.allocator, path);
+    defer std.testing.allocator.destroy(frozen);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net), std.mem.asBytes(frozen));
+}
+
+test "usage text documents the search2 target brakes (#437)" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TARGET_NET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "GAME2048_TARGET_CLAMP") != null);
 }
 
 test "sb is the max tile of the board the game started from, not of the result (#412)" {

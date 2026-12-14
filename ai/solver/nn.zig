@@ -3627,9 +3627,13 @@ pub const Options = struct {
 pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump, NStepNeedsPlainTd1 };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
-/// bound on one game, not an update, so it is carried over.
+/// bound on one game, not an update, so it is carried over. `target = .search2` is the one other
+/// target the normalization composes with (#437): the 2-ply search prices the next board in raw units
+/// before `startTrainingUpdate` normalizes it, so the target alone is normalized.
 fn popartIsPlainTd1(opts: Options) bool {
-    return std.meta.eql(opts, Options{ .popart = opts.popart, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns });
+    const plain: Options = .{ .popart = opts.popart, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns };
+    const search2: Options = .{ .popart = opts.popart, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns, .target = .search2 };
+    return std.meta.eql(opts, plain) or std.meta.eql(opts, search2);
 }
 
 /// Same shape as `popartIsPlainTd1`: the expected-spawn target replaces the sampled bootstrap, so a
@@ -10762,6 +10766,9 @@ test "PopArt refuses mixed training variants and stays opt-in (#289)" {
     try std.testing.expectError(error.PopArtRequiresPlainTd1, validateOptions(.{ .popart = &state, .adam = adam }));
     // a search-only field (the spawn sampler) is inert on this path, so it is refused, not ignored
     try std.testing.expectError(error.PopArtRequiresPlainTd1, validateOptions(.{ .popart = &state, .sample = 2 }));
+    // (#437) `search2` is the one other target PopArt normalizes; anything else on top of it is still refused.
+    try validateOptions(.{ .popart = &state, .target = .search2 });
+    try std.testing.expectError(error.PopArtRequiresPlainTd1, validateOptions(.{ .popart = &state, .target = .search2, .clamp = 200 }));
     // Per-game safety bounds do not alter an update, and stay allowed with PopArt.
     try validateOptions(.{ .popart = &state, .move_cap = 500, .game_time_limit_ns = 0 });
     try std.testing.expectError(error.PopArtRequiresPlainTd1, validateBatchOptions(.{ .popart = &state }));
