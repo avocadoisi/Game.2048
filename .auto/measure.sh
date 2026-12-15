@@ -25,6 +25,13 @@ set -euo pipefail
 # shellcheck disable=SC1091 # the override file is optional and untracked
 [[ -f .auto/screen.env ]] && . .auto/screen.env
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+# The eval maps one game per core, so the per-move root pool would hand four threads to every game and
+# its three workers spin for the whole run (#92, the same reason `.auto/score.sh` sets this). The pool
+# only splits a root move across threads and falls back to the caller's serial loop when it is taken,
+# so the move -- and with it every score, move count and leaf count -- is bit-identical either way:
+# one 40-game range measured 123,737.9 / 5012.9 moves / 164,526,446 leaves both ways, in 143.6 s with
+# the pool and 49.4 s without. Training is 1-ply greedy and never reaches the pool.
+export GAME2048_ROOT_THREADS="${GAME2048_ROOT_THREADS:-1}"
 # shellcheck disable=SC1091 # the helper sits next to this script
 . .auto/control-cache.sh
 d=${DUMP:-/tmp/game2048-risk-v2.dmp}
