@@ -4816,6 +4816,9 @@ paired diff（A − B）は平均 −16,215.9 ± 6,970.4（stderr）、better=15
 **pool の注意**: `/tmp` が消えていて学習 pool が無かったので、同日、次の recipe で録り直した（どちらも
 shipped net、lr 0、train seed 1）。絶対値は以前の screen と比較できない。
 
+**計装の注意**: この screen の評価 pool は学習 dump（`GAME2048_EVAL_POOL=$DUMP`）で、#408 の評価専用 pool
+ではない。効果の方向はどちらの計装でも同じだが、絶対値と効果量は pool で動く（#504 の節を参照）。
+
 - deep: `zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0 1 riskdump 30 /tmp/risk-source.bin 1 - /tmp/game2048-risk-v2.dmp`（3 バケット各 21,845）
 - mid: `GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT=30 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0 1 dump 30 /tmp/risk-source.bin 1 - /tmp/game2048-deep-scratch.dmp`（shallow 4,096 + mid 4,096）
 
@@ -4851,6 +4854,9 @@ n-tuple 側の `TemporalCoherence`（#288 で「1-ply を 18% 落とし depth 2 
 動いていない重み）は 0 倍。統計は cross-game なので `par` は拒否し、比較は直列で回した。
 
 **pool の注意**: #438 と同じ（2026-12-14 に録り直した pool。絶対値は以前の screen と比較できない）。
+
+**計装の注意**: この screen の評価 pool は学習 dump（`GAME2048_EVAL_POOL=$DUMP`）で、#408 の評価専用 pool
+ではない。効果の方向はどちらの計装でも同じだが、絶対値と効果量は pool で動く（#504 の節を参照）。
 
 本検証（5,000 games × seed 2/3/4、riskmix 70 + mid 30、lr 3e-4、直列、3 本の重み平均、320 局 × 2 tape、
 rung 2048 の tail score）:
@@ -4917,6 +4923,9 @@ GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
 **pool の注意**: #438 / #439 と同じ（2026-12-14 に録り直した pool）。ただし本節の 5,000 games は `par`
 で回した（#438 / #439 は直列）。`par` は 8 局の delta を 1 step にまとめるので control の絶対値も
 12,189,235 moves（直列）ではなく 7,711,643 moves になる。腕の比較は `par` 同士で揃えている。
+
+**計装の注意**: この screen の評価 pool は学習 dump（`GAME2048_EVAL_POOL=$DUMP`）で、#408 の評価専用 pool
+ではない。効果の方向はどちらの計装でも同じだが、絶対値と効果量は pool で動く（#504 の節を参照）。
 
 ショート検証（200 games、lr 3e-4、train seed 1/2/3、`GAME2048_CKPT_EVERY=50` で max|w| を 50/100/150/200 局で
 読む。1-ply score は 20 局の別 run）:
@@ -5068,3 +5077,37 @@ GAMES=3250 ARM=all CANDIDATE_ENV=GAME2048_MC_MIX=50 bash .auto/measure.sh
 Done when の「効果がない場合は…仮説も結果として閉じる」に従う）。固定 snake bonus（#153 / #381 / #391）が
 全敗したのと同じ向きで、終盤の弱さは形の報酬ではなく空間の不足側にある（#426 の結論）。再開するのは
 「なぜ空間が足りなくなるか」を対象にした仮説として立て直した場合だけ。
+
+## 2026-12-15: 冻结 bootstrap の +4.6k は学習 pool で評価したときの数字で、評価専用 pool では消える（#504）
+
+#437 の交絡チェックで「1-ply target + 冻结 bootstrap（`GAME2048_TARGET_NET`）」が +4,649.3 を出し、#504 として
+recipe 候補を測り直した。#437 の screen は `GAME2048_EVAL_POOL=$DUMP`（**学習に使う pool そのもの**）で評価して
+いたが、#408 以降のハーネスは評価専用 pool を使う。同じ recipe を評価専用 pool の 3 tape（29000 / 29320 /
+29960、各 320 局、rung 2048）で測り直した（5,000 games × seed 2/3/4、`par`、3 本の重み平均）:
+
+| arm | 29000 | 29320 | 29960 | 平均 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ctl（5,000 games） | 123,022.9 | 122,969.6 | 121,633.8 | **122,542.1** | 848/960 |
+| 冻结 1-ply（5,000） | 125,123.7 | 121,429.1 | 119,368.7 | **121,973.8** | 856/960 |
+| 冻结 1-ply（冻结 net = #437 の control 成果物） | 124,902.5 | 121,083.9 | 124,919.6 | **123,635.3** | 874/960 |
+| ctl（3,250 games） | 122,291.2 | 122,257.5 | 123,532.3 | **122,693.7** | 859/960 |
+| 冻结 1-ply（3,250） | 120,778.5 | 123,448.2 | 119,773.1 | **121,333.3** | 855/960 |
+
+- 冻结 1-ply は ctl 比 **−568.3（−0.46%）**、tape ごとに符号が逆（+2,100.8 / −1,540.5 / −2,265.1）。冻结 net を
+  別の成果物にした腕も +1,093.2 で同じ。3,250 games 版は −1,360.4
+- つまり #437 で見えた +4.6k は **学習 pool で評価したときの数字**で、評価専用 pool では消える。warm start の
+  重みを冻结する方法は recipe 候補にならない
+
+**判定**: 不採用。#504 を閉じる。TC（#439）の +5,691.1 も同じ計装（学習 pool）での数字なので、採否は #502 で
+評価専用 pool の未使用 tape に取り直す。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue504-base.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TARGET_NET=/tmp/issue504-base.bin \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue504-frozen1ply-seed2.bin 2 par /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue504-frozen1ply.bin /tmp/issue504-frozen1ply-seed2.bin /tmp/issue504-frozen1ply-seed3.bin /tmp/issue504-frozen1ply-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue504-frozen1ply.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
