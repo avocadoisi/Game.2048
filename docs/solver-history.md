@@ -5157,3 +5157,62 @@ python3 scripts/nn_avg.py /tmp/issue502-tc.bin /tmp/issue502-tc-seed2.bin /tmp/i
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
   zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue502-tc.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
 ```
+
+## 2026-12-15: warm-start recipe の lr は実行経路で動く（#508）
+
+#502 の screen で「lr を下げると直列では +6,089.8、par では −2,016.0」と逆符号になったので、warm-start recipe
+（riskmix 70 + mid 30、5,000 games × seed 2/3/4、3 本の重み平均、#408 の評価専用 pool の 3 tape = 29000 / 29320 /
+29960、各 320 局、rung 2048 の tail score）で grid を埋めた。
+
+直列（`par` 拒否の knob を使う比較と同じ実行）:
+
+| lr | 29000 | 29320 | 29960 | 平均 | 3e-4 比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3e-4 | 119,621.4 | 117,585.9 | 116,160.2 | **117,789.2** | — | 847/960 |
+| 1e-4 | 120,199.1 | 121,363.1 | 120,262.3 | 120,608.2 | +2,819.0 | 862/960 |
+| 3e-5 | 122,472.9 | 123,493.6 | 125,670.4 | **123,879.0** | **+6,089.8** | 863/960 |
+| 1e-5 | 125,302.7 | 122,833.5 | 123,176.2 | 123,770.8 | +5,981.6 | 868/960 |
+
+`par`（ハーネス `.auto/measure.sh` の実行。`batch_scale` は arg 12）:
+
+| lr / scale | 29000 | 29320 | 29960 | 平均 | 既定比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3e-4 / 2（既定） | 123,022.9 | 122,969.6 | 121,633.8 | **122,542.1** | — | 848/960 |
+| 1e-4 / 2 | 121,821.2 | 121,360.4 | 121,670.6 | 121,617.4 | −924.7 | 861/960 |
+| 3e-5 / 2 | 118,651.2 | 119,673.0 | 123,254.2 | 120,526.1 | −2,016.0 | 836/960 |
+| 1e-5 / 2 | 122,734.8 | 121,396.8 | 121,595.5 | 121,909.0 | −633.1 | 851/960 |
+| 1e-3 / 2 | 124,615.5 | 126,413.7 | 120,439.6 | 123,822.9 | +1,280.8 | 873/960 |
+| 3e-4 / 3 | 124,159.8 | 123,364.1 | 122,439.7 | 123,321.2 | +779.1 | 868/960 |
+| 3e-4 / 4 | 124,402.4 | 124,070.1 | 124,738.8 | **124,403.8** | **+1,861.7** | 881/960 |
+| 3e-5 / 3 | 121,262.0 | 123,496.3 | 122,847.0 | 122,535.1 | −7.0 | 863/960 |
+
+- **直列は lr 3e-4 が明確に不利**で、3e-5 と 1e-5 がどちらも +6k 前後（3 tape とも正）の高原。直列の control は
+  3e-5 を使うべき
+- **`par` は既定（3e-4 / scale 2）がほぼ最適**: lr を下げると −0.6k〜−2.0k、上げた側（scale 3 / 4、lr 1e-3）は
+  +0.8k〜+1.9k だが、3 tape × 320 局の分解能（±0.8k 程度）に対して 1〜2σ で、決め手にならない
+- 念のため一番伸びた `3e-4 / scale 4` を採用ゲート（`scripts/stage-eval.sh`、既定の 2048:40 / 4096:160 /
+  8192:160、pool は評価専用、seed 29960、8 ranges）にかけた:
+
+  | stage | cand | ctrl | diff | p | score-to-target（better / worse） |
+  | --- | ---: | ---: | ---: | ---: | --- |
+  | 2048->4096 | 1.0000 | 1.0000 | +0.0000 | 1.0000 | +17.5（22 / 13、p 0.1755）flat |
+  | 4096->8192 | 0.8875 | 0.8812 | +0.0063 | 1.0000 | +2.2（71 / 71、p 1.0000）pass |
+  | 8192->16384 | 0.0063 | 0.0000 | +0.0063 | 1.0000 | −111.0（80 / 80、p 1.0000）pass |
+
+  どの stage も差が有意ではなく、採用条件（paired の 95% 下限が正）を満たさない
+
+**判定**: 既定（lr 3e-4 / `batch_scale` 2）は変えない。**lr の最適値は実行経路で動き、既定 3e-4 は `par` 経路の値である**
+ことを数値で固定する。`par` は 8 局の delta を 1 step にまとめる（5,000 games で約 833 step、直列は 5,000 step）ので、
+同じ lr でも実効的な更新量と回数が違う。直列の screen（priority replay / TC / per-move Adam の control）では
+lr 3e-5 を使うこと。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue508-ser1e-5-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 1e-5 1 riskmix 30 /tmp/issue508-ser1e-5-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue508-ser1e-5.bin /tmp/issue508-ser1e-5-seed2.bin /tmp/issue508-ser1e-5-seed3.bin /tmp/issue508-ser1e-5-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue508-ser1e-5.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
