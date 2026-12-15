@@ -445,9 +445,9 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
 /// smaller step. `null` is the plain step, bit for bit.
 pub fn trainCappedTc(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64, tc: ?*TemporalCoherence) void {
     if (tc) |state| {
-        const before = net.*;
+        state.save(net, cache.rows);
         trainCappedInner(net, cache, target, lr, step_clip);
-        state.apply(net, &before);
+        state.apply(net);
         return;
     }
     trainCappedInner(net, cache, target, lr, step_clip);
@@ -711,19 +711,30 @@ pub const Adam = struct {
 pub const TemporalCoherence = struct {
     signed: []f64,
     absolute: []f64,
+    /// The weights one update can move, in flat order: the `w1` rows of the board's own tile levels
+    /// plus every dense block (#502). `before` holds their values from before the step, so the pass
+    /// never copies or scans the `w1` rows the board does not touch.
+    indices: []u32,
+    before: []f64,
 
     pub fn init(gpa: std.mem.Allocator) !TemporalCoherence {
         const signed = try gpa.alloc(f64, weight_count);
         errdefer gpa.free(signed);
         const absolute = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(absolute);
+        const indices = try gpa.alloc(u32, PerMoveAdam.touched_len);
+        errdefer gpa.free(indices);
+        const before = try gpa.alloc(f64, PerMoveAdam.touched_len);
         @memset(signed, 0);
         @memset(absolute, 0);
-        return .{ .signed = signed, .absolute = absolute };
+        return .{ .signed = signed, .absolute = absolute, .indices = indices, .before = before };
     }
 
     pub fn deinit(self: *TemporalCoherence, gpa: std.mem.Allocator) void {
         gpa.free(self.signed);
         gpa.free(self.absolute);
+        gpa.free(self.indices);
+        gpa.free(self.before);
     }
 
     /// The scale one weight's next step gets: 0 while the weight has never moved, then |E| / A.
@@ -731,18 +742,56 @@ pub const TemporalCoherence = struct {
         return if (absolute == 0) 0 else @abs(signed) / absolute;
     }
 
-    /// Scale every step `net` took from `before` by that weight's coherence, then record the step. A
-    /// scale of 1 leaves the plain update exactly as it is, so a consistent weight keeps its bits.
-    pub fn apply(self: *TemporalCoherence, net: *Net, before: *const Net) void {
-        for (flat(net), flatConst(before), self.signed, self.absolute) |*w, start, *e, *a| {
-            const step = w.* - start;
-            const scale = scaleOf(e.*, a.*);
-            if (scale != 1) w.* = start + step * scale;
-            e.* += step;
-            a.* += @abs(step);
+    /// Remember the weights this update can move, before the step takes them.
+    pub fn save(self: *TemporalCoherence, net: *const Net, rows: [core.BoardCellCount]usize) void {
+        fillTouched(self.indices, rows);
+        const w = flatConst(net);
+        for (self.indices, self.before) |k, *s| s.* = w[k];
+    }
+
+    /// Scale every step the update took from the saved weights by that weight's coherence, then
+    /// record the step. A scale of 1 leaves the plain update exactly as it is, so a consistent weight
+    /// keeps its bits, and a weight no update moved keeps both its value and its statistics.
+    pub fn apply(self: *TemporalCoherence, net: *Net) void {
+        const w = flat(net);
+        for (self.indices, self.before) |k, start| {
+            const step = w[k] - start;
+            const scale = scaleOf(self.signed[k], self.absolute[k]);
+            if (scale != 1) w[k] = start + step * scale;
+            self.signed[k] += step;
+            self.absolute[k] += @abs(step);
         }
     }
 };
+
+/// The flat indices of the weights one update from a board with these `w1` rows can move: those rows
+/// plus every dense block. Shared by the per-move Adam and the temporal-coherence pass (#430, #502).
+pub fn fillTouched(indices: []u32, rows: [core.BoardCellCount]usize) void {
+    var n: usize = 0;
+    const w1 = blockOf("w1");
+    for (rows) |row| {
+        const base = w1.offset + row * h1_size;
+        for (0..h1_size) |h| {
+            indices[n] = @intCast(base + h);
+            n += 1;
+        }
+    }
+    inline for (.{ "b1", "w2", "b2", "w3", "b3" }) |field| {
+        const block = blockOf(field);
+        for (0..block.len) |i| {
+            indices[n] = @intCast(block.offset + i);
+            n += 1;
+        }
+    }
+    if (comptime feature_count > 0) {
+        const block = blockOf("wf");
+        for (0..block.len) |i| {
+            indices[n] = @intCast(block.offset + i);
+            n += 1;
+        }
+    }
+    std.debug.assert(n == indices.len);
+}
 
 /// Per-move Adam (#430): one optimizer step per TD update instead of one per batch. `m` and `v` are
 /// every weight's moments and `last` the step each weight was last updated on, so a weight whose
@@ -791,30 +840,7 @@ pub const PerMoveAdam = struct {
     }
 
     fn fillIndices(self: *PerMoveAdam, rows: [core.BoardCellCount]usize) void {
-        var n: usize = 0;
-        const w1 = blockOf("w1");
-        for (rows) |row| {
-            const base = w1.offset + row * h1_size;
-            for (0..h1_size) |h| {
-                self.indices[n] = @intCast(base + h);
-                n += 1;
-            }
-        }
-        inline for (.{ "b1", "w2", "b2", "w3", "b3" }) |field| {
-            const block = blockOf(field);
-            for (0..block.len) |i| {
-                self.indices[n] = @intCast(block.offset + i);
-                n += 1;
-            }
-        }
-        if (comptime feature_count > 0) {
-            const block = blockOf("wf");
-            for (0..block.len) |i| {
-                self.indices[n] = @intCast(block.offset + i);
-                n += 1;
-            }
-        }
-        std.debug.assert(n == self.indices.len);
+        fillTouched(self.indices, rows);
     }
 
     /// Remember the weights this update can move, before the plain step takes them.
@@ -9769,6 +9795,47 @@ test "the Monte-Carlo mix moves the drawn start and stays reproducible (#417)" {
     try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&on), std.mem.asBytes(&off)));
     // ...and the same seed reproduces it.
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&on), std.mem.asBytes(&again));
+}
+
+test "the touched-weights pass matches a full scan of the net (#502)" {
+    var init_rng = std.Random.DefaultPrng.init(502);
+    const base = Net.init(init_rng.random());
+    var net_a = base;
+    var net_b = base;
+    var cache_a: Cache = .{};
+    var cache_b: Cache = .{};
+
+    var state = try TemporalCoherence.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+    const dense_signed = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_signed);
+    const dense_absolute = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_absolute);
+    @memset(dense_signed, 0);
+    @memset(dense_absolute, 0);
+
+    for (0..4) |step| {
+        _ = forward(&net_a, sample_board, &cache_a);
+        _ = forward(&net_b, sample_board, &cache_b);
+        const before = net_b;
+        state.save(&net_a, cache_a.rows);
+        trainCappedInner(&net_a, &cache_a, 1.0 + @as(f64, @floatFromInt(step)), 0.01, 0);
+        trainCappedInner(&net_b, &cache_b, 1.0 + @as(f64, @floatFromInt(step)), 0.01, 0);
+        // The reference scans every weight, including the `w1` rows this board never touches.
+        for (flat(&net_b), flatConst(&before), dense_signed, dense_absolute) |*w, start, *e, *a| {
+            const delta = w.* - start;
+            const scale = TemporalCoherence.scaleOf(e.*, a.*);
+            if (scale != 1) w.* = start + delta * scale;
+            e.* += delta;
+            a.* += @abs(delta);
+        }
+        state.apply(&net_a);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
+        for (0..weight_count) |k| {
+            try std.testing.expectEqual(dense_signed[k], state.signed[k]);
+            try std.testing.expectEqual(dense_absolute[k], state.absolute[k]);
+        }
+    }
 }
 
 test "clamp bounds the TD target (#234)" {

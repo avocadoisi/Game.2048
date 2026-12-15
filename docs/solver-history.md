@@ -5101,6 +5101,45 @@ recipe 候補を測り直した。#437 の screen は `GAME2048_EVAL_POOL=$DUMP`
 **判定**: 不採用。#504 を閉じる。TC（#439）の +5,691.1 も同じ計装（学習 pool）での数字なので、採否は #502 で
 評価専用 pool の未使用 tape に取り直す。
 
+## 2026-12-15: temporal coherence の走査を触れた重みだけにすると 4.8 倍で済み、効果は評価専用 pool でも残るが lr に劣る（#502）
+
+#439 の TC は 1 更新ごとに全 37,057 重みを退避して走査していて、5,000 games に 810.9 s（ctl 57.7 s の 14.1 倍）
+かかっていた。`w1` の 256 行のうち盤面のタイルが触るのは 16 行なので、触れた重み（`w1` の 16 行 + 密な block、
+6,337 重み）だけを退避して走査する版に変えた（`fillTouched` を per-move Adam と共有）。全走査版と bit-identical で
+あることをテストで固定し、実 run でも moves が全桁一致した（14,528,748 / 14,374,265 / 14,451,600）。
+
+| | 5,000 games の wall（seed 2/3/4） | ctl 比 |
+| --- | --- | --- |
+| 全走査（#439） | 810.9 / 801.9 / 807.0 s | 14.1 倍 |
+| 触れた重みだけ（本節） | 310.0 / 305.5 / 311.6 s | 4.8 倍 |
+
+採否の判定は #408 の評価専用 pool の 3 tape（29000 / 29320 / 29960、各 320 局、rung 2048）で行った
+（5,000 games × seed 2/3/4、直列、3 本の重み平均）:
+
+| arm | 29000 | 29320 | 29960 | 平均 | ctl 比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ctl（lr 3e-4） | 119,621.4 | 117,585.9 | 116,160.2 | **117,789.2** | — | 847/960 |
+| TC | 121,213.6 | 120,185.5 | 118,774.8 | **120,058.0** | **+2,268.8** | 847/960 |
+| lr 1e-4 | 120,199.1 | 121,363.1 | 120,262.3 | **120,608.2** | +2,819.0 | 862/960 |
+| lr 3e-5 | 122,472.9 | 123,493.6 | 125,670.4 | **123,879.0** | **+6,089.8** | 863/960 |
+
+- TC の効果は計装を変えても残る（#439 の学習 pool では +5,691.1 → 評価専用 pool では +2,268.8、3 tape とも同符号）。
+  ただし同じ直列 recipe では lr を下げるだけの腕が上（1e-4 で +2,819.0、3e-5 で +6,089.8）で、TC は 4.8 倍の wall を
+  払うだけ
+- ところが `par`（ハーネスの実行経路。TC は拒否される）では lr を下げると**悪化する**:
+
+| arm（`par`） | 29000 | 29320 | 29960 | 平均 | ctl 比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ctl（lr 3e-4、#504 の腕） | 123,022.9 | 122,969.6 | 121,633.8 | **122,542.1** | — |
+| lr 1e-4 | 121,821.2 | 121,360.4 | 121,670.6 | **121,617.4** | −924.7 |
+| lr 3e-5 | 118,651.2 | 119,673.0 | 123,254.2 | **120,526.1** | −2,016.0 |
+
+  `par` は 8 局の delta を 1 step にまとめる（5,000 games で約 833 step）ので step 数が桁違いに少なく、lr を下げる
+  と更新が足りなくなる。lr の最適値は実行経路で動く
+
+**判定**: TC は採用しない（既定 off、knob と触れた重みだけの走査は残す）。「lr を下げると直列では +6,089.8、par では
+−2,016.0」は本 issue の範囲外の新しい軸なので follow-up に回す。
+
 再現:
 
 ```sh
@@ -5110,4 +5149,11 @@ GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT
 python3 scripts/nn_avg.py /tmp/issue504-frozen1ply.bin /tmp/issue504-frozen1ply-seed2.bin /tmp/issue504-frozen1ply-seed3.bin /tmp/issue504-frozen1ply-seed4.bin
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
   zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue504-frozen1ply.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+
+cp ai/solver/nn_weights.bin /tmp/issue502-tc-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TEMPORAL_COHERENCE=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue502-tc-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue502-tc.bin /tmp/issue502-tc-seed2.bin /tmp/issue502-tc-seed3.bin /tmp/issue502-tc-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue502-tc.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
 ```
