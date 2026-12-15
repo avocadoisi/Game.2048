@@ -5216,3 +5216,34 @@ python3 scripts/nn_avg.py /tmp/issue508-ser1e-5.bin /tmp/issue508-ser1e-5-seed2.
 GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
   zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue508-ser1e-5.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
 ```
+
+## 2026-12-15: 直列の knob の verdict は lr 3e-5 の control でも変わらない（#509）
+
+#508 で直列 recipe の control は lr 3e-5 が最適（3e-4 より +6,089.8）と分かったので、lr 3e-4 の control で
+不採用にした 2 つの knob を lr 3e-5 の control と並べ直した（5,000 games × seed 2/3/4、直列、3 本の重み平均、
+#408 の評価専用 pool の 3 tape = 29000 / 29320 / 29960、各 320 局、rung 2048）:
+
+| arm | 29000 | 29320 | 29960 | 平均 | control 比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| control（lr 3e-5） | 122,472.9 | 123,493.6 | 125,670.4 | **123,879.0** | — | 863/960 |
+| priority replay（lr 3e-5） | 124,595.1 | 123,621.0 | 120,990.1 | 123,068.7 | −810.2 | 878/960 |
+| temporal coherence（lr 3e-5） | 119,735.7 | 120,126.4 | 121,053.0 | 120,305.0 | **−3,573.9** | 850/960 |
+
+- priority replay は control と同等（−810.2、tape ごとに符号が逆: +2,122.2 / +127.4 / −4,680.3）。#438 の
+  「効かない」はベースラインの lr に依らない
+- TC は **−3,573.9、3 tape とも負**（−2,737.2 / −3,367.2 / −4,617.4）。lr 3e-4 の control では +2,268.8 だった
+  ので、TC の効果は「lr を下げたこと」そのものの代理でしかなく、実際に lr を下げた control には劣る。#439 /
+  #502 の不採用はベースラインの lr に依らないどころか、lr を揃えると負けが明確になる
+
+**判定**: 2 つの knob とも不採用のまま。直列の screen は lr 3e-5 の control を使う（#508）。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue509-tc325-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TEMPORAL_COHERENCE=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 3e-5 1 riskmix 30 /tmp/issue509-tc325-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue509-tc325.bin /tmp/issue509-tc325-seed2.bin /tmp/issue509-tc325-seed3.bin /tmp/issue509-tc325-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue509-tc325.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
