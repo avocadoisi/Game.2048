@@ -1630,6 +1630,21 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         opts.adam = state;
         opts.adam_lr = lr;
     }
+    // The off-policy afterstates (#499): `GAME2048_OFFPOLICY=<scale>` gives the three afterstates the
+    // greedy policy did not take one TD update per move, at `scale` of the taken move's step. The
+    // search the net feeds ranks all four moves, so those boards are evaluated by the eval and trained
+    // by nobody. Unset (the default 0) draws nothing and keeps every older seed bit-identical.
+    if (map.get("GAME2048_OFFPOLICY")) |scale| {
+        opts.offpolicy_scale = try envFloat("GAME2048_OFFPOLICY", "a number in (0, 1]", scale, usage);
+        try envRange("GAME2048_OFFPOLICY must be in (0, 1], got {d}\n{s}", opts.offpolicy_scale > 0 and opts.offpolicy_scale <= 1, .{ opts.offpolicy_scale, usage });
+    }
+    // The value convention (#499): `GAME2048_VALUE_EXCLUSIVE=1` trains `V(after)` as the score still
+    // to come *after* the move that produced the afterstate, so the `reward + V(after)` the policy and
+    // every level of the search rank by is the true expected score. Unset keeps the historical
+    // convention, where that ranking counts the immediate merge twice.
+    if (map.get("GAME2048_VALUE_EXCLUSIVE")) |on| {
+        opts.value_exclusive = !std.mem.eql(u8, on, "0");
+    }
 }
 
 /// `GAME2048_TARGET_EVERY=N` (#489): refresh a frozen copy of the net every N merged batches and use it

@@ -3408,6 +3408,20 @@ pub const Options = struct {
     /// Self-play move of the per-move path. `greedy1` is the 1-ply argmax; `deep2` plays the eval's
     /// 2-ply search (`.deep`: same tie-break, spawns enumerated, no rng use).
     selfplay: SelfPlay = .greedy1,
+    /// `true` prices an afterstate without the reward of the move that produced it (#499): the TD
+    /// target becomes `next.reward + V(next.after)` and a terminal one becomes `0`. The default
+    /// (`false`) trains `V(after) = its own move's reward + V(next after)`, so the value already
+    /// contains that reward while the policy and the search rank moves by `reward + V(after)` -- the
+    /// immediate merge is counted twice. A net trained the exclusive way makes that ranking the true
+    /// expected score, so every level of the search becomes consistent with the value function.
+    value_exclusive: bool = false,
+    /// Step scale of the TD updates on the afterstates of the moves the greedy policy did not take
+    /// (#499). The search the net feeds ranks all four moves, so those three afterstates are evaluated
+    /// by the eval and trained by nobody. `0` (the default) draws nothing and keeps every older seed
+    /// bit-identical; a positive scale gives each of them one update per move, with a spawn drawn from
+    /// the game's own stream (which shifts the tape) and the same 1-ply greedy bootstrap the taken
+    /// move uses.
+    offpolicy_scale: f64 = 0,
     /// Distillation. When set, the per-move target is the search value of the post-spawn board under
     /// this mode (`teacherValue`: the mode's phase row, `ply` own moves and the eval's `V` at the leaf)
     /// and the self-play move is that mode's move (`pickTeacherValue`), so policy and target look at one
@@ -4916,7 +4930,7 @@ fn expectedSpawnValue(net: *const Net, after: Board, cells_k: u8) f64 {
 /// (this move has not been applied yet), the board the `search2` and `teacher` targets evaluate.
 fn tdUpdate(net: *Net, cache: *Cache, p: Pick, next: Pick, spawned: GameState, lr: f64, rng: std.Random, opts: Options, trace: *Net) f64 {
     const sym = updateSym(rng, opts);
-    const reward = shapedReward(p, next, opts);
+    const reward = if (opts.value_exclusive) next.reward else shapedReward(p, next, opts);
     const bootstrap = if (opts.expected_spawn) expectedSpawnValue(net, p.after, opts.expected_spawn_cells) else tdBootstrap(net, next, spawned, opts, sym.next);
     const target = clampTarget(reward + bootstrap, opts);
     trainStep(net, cache, symBoard(p.after, sym.after), target, tailWeight(opts, spawned.board, lr), opts, trace);
@@ -4931,7 +4945,8 @@ fn tdUpdate(net: *Net, cache: *Cache, p: Pick, next: Pick, spawned: GameState, l
 fn tdTerminalUpdate(net: *Net, cache: *Cache, p: Pick, spawned: GameState, lr: f64, rng: std.Random, opts: Options, trace: *Net) f64 {
     const sym = updateSym(rng, opts);
     const reward = shapedTerminalReward(p, opts);
-    const target = if (opts.expected_spawn) reward + expectedSpawnValue(net, p.after, opts.expected_spawn_cells) else reward;
+    // Exclusive pricing (#499): a terminal afterstate has no next move, so nothing is left to earn.
+    const target = if (opts.value_exclusive) 0 else if (opts.expected_spawn) reward + expectedSpawnValue(net, p.after, opts.expected_spawn_cells) else reward;
     trainStep(net, cache, symBoard(p.after, sym.after), target, tailWeight(opts, spawned.board, lr), opts, trace);
     return target;
 }
@@ -5127,6 +5142,30 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
             return .{ .score = state.score, .moves = moves, .capped = true, .timed_out = true, .max_tile = core.maxTile(state.board) };
         }
         var pick = selfplayPick(vfn, state, opts.death, opts.selfplay, opts.teacher, opts.sym_leaf) orelse break;
+        // The afterstates of the moves this state did not take (#499). The greedy pick's own afterstate
+        // is the one the pending update below trains; the other three are what the eval's search ranks
+        // against it, and they only ever get a value the net generalizes to. Each takes one TD step
+        // here, priced the way the taken move's is: a spawn from the game's own stream, then the
+        // 1-ply greedy continuation. A board with no empty cell, or one the spawn leaves dead, is a
+        // terminal transition and takes the reward alone.
+        if (opts.offpolicy_scale > 0 and !opts.distill_only and nstep <= 1) {
+            for ([_]Direction{ .up, .left, .down, .right }) |d| {
+                if (d == pick.dir) continue;
+                var branch = state;
+                const moved = branch.slideTrusted(d);
+                if (!moved.changed) continue;
+                const after = branch.board;
+                // the same convention the taken move's update uses (`tdUpdate`): inclusive prices the
+                // afterstate as its own reward plus the value of the next afterstate.
+                var target = if (opts.value_exclusive) 0 else rewardOf(moved.score_delta, state.board, after);
+                if (branch.spawnRandomTile(rng)) {
+                    if (pickMoveValue(vfn, branch, opts.death)) |cont| {
+                        target += if (opts.value_exclusive) cont.reward + cont.value else cont.value;
+                    }
+                }
+                trainStep(net, &cache, after, target, tailWeight(opts, state.board, lr * opts.offpolicy_scale), opts, &trace);
+            }
+        }
         //: with probability `explore` play a uniformly random legal move, so the self-play walks
         // through boards the greedy policy would never visit. `0` (the default) draws nothing from the
         // rng, so every older seed still spawns the same tiles. Trained targets then include the random
@@ -9010,6 +9049,68 @@ test "game time limits are deterministic at their boundaries (#336)" {
     try std.testing.expect(!gameTimeLimitReached(start, null));
     try std.testing.expect(gameTimeLimitReached(start, 0));
     try std.testing.expect(!gameTimeLimitReached(start, std.math.maxInt(u64)));
+}
+
+test "the exclusive value convention prices an afterstate without its own move's reward (#499)" {
+    var init_rng = std.Random.DefaultPrng.init(499);
+    const start = Net.init(init_rng.random());
+    // A board whose greedy move merges now, and the board one spawn later with a different reward.
+    const board: Board = .{
+        .{ 2, 2, 4, 8 },
+        .{ 4, 8, 16, 32 },
+        .{ 8, 16, 32, 64 },
+        .{ 16, 32, 64, 128 },
+    };
+    const state: GameState = .{ .board = board };
+    var spawn_rng = std.Random.DefaultPrng.init(7);
+    const p = pickMoveValue(.{ .single = &start }, state, false).?;
+    var spawned = state;
+    _ = spawned.slideTrusted(p.dir);
+    _ = spawned.spawnRandomTile(spawn_rng.random());
+    const next = pickMoveValue(.{ .single = &start }, spawned, false).?;
+    try std.testing.expect(p.reward != next.reward);
+
+    const v_before = valueOf(&start, p.after);
+    const v_next = valueOf(&start, next.after);
+    const inclusive_target = p.reward + v_next;
+    const exclusive_target = next.reward + v_next;
+
+    var inclusive = start;
+    var exclusive = start;
+    var cache: Cache = undefined;
+    var trace: Net = undefined;
+    var rng_a = std.Random.DefaultPrng.init(11);
+    var rng_b = std.Random.DefaultPrng.init(11);
+    _ = tdUpdate(&inclusive, &cache, p, next, spawned, 0.01, rng_a.random(), .{}, &trace);
+    _ = tdUpdate(&exclusive, &cache, p, next, spawned, 0.01, rng_b.random(), .{ .value_exclusive = true }, &trace);
+    // each step moves the afterstate's own value toward its convention's target
+    try std.testing.expect(@abs(valueOf(&inclusive, p.after) - inclusive_target) < @abs(v_before - inclusive_target));
+    try std.testing.expect(@abs(valueOf(&exclusive, p.after) - exclusive_target) < @abs(v_before - exclusive_target));
+
+    // a terminal transition has no next move, so the exclusive target is 0 and not the reward
+    var terminal = start;
+    var rng_c = std.Random.DefaultPrng.init(11);
+    _ = tdTerminalUpdate(&terminal, &cache, p, spawned, 0.01, rng_c.random(), .{ .value_exclusive = true }, &trace);
+    try std.testing.expect(@abs(valueOf(&terminal, p.after)) < @abs(v_before));
+}
+
+test "the off-policy afterstates train the moves the greedy pick did not take (#499)" {
+    var init_rng = std.Random.DefaultPrng.init(499);
+    const start = Net.init(init_rng.random());
+    var plain = start;
+    var rng = std.Random.DefaultPrng.init(500);
+    _ = try trainGameOpts(&plain, rng.random(), 0.003, null, .{});
+    // scale 0 is the historical path: the same seed reproduces the same weights bit for bit.
+    var again = start;
+    var rng_again = std.Random.DefaultPrng.init(500);
+    _ = try trainGameOpts(&again, rng_again.random(), 0.003, null, .{});
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plain), std.mem.asBytes(&again));
+    // a positive scale moves the weights and leaves them finite.
+    var off = start;
+    var rng_off = std.Random.DefaultPrng.init(500);
+    _ = try trainGameOpts(&off, rng_off.random(), 0.003, null, .{ .offpolicy_scale = 0.25 });
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&plain), std.mem.asBytes(&off)));
+    try std.testing.expect(weightsFinite(&off));
 }
 
 test "a zero time limit rejects an unfinished game on every training path (#336)" {
