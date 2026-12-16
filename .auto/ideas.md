@@ -970,3 +970,7 @@ run #520（future weight 0.8）は control と **完全に同じ数値**（128,7
 
 **w_r = 1 が山頂で両側が下る**。以前の単一 artifact の読み（+511 / −2,454）は両方とも seed 運だった。
 理論（V の定義と `reward + V(after)` の順位付けが一致する点が最良）と実測が一致した。
+
+## #499 replay は riskmix のノブではない（run #522 は即 crash）
+
+`riskmix` は arg 7（replay_k）を読まない（`unreadSlot` が拒否、既定 30 のまま）。replay の再読は不要。
