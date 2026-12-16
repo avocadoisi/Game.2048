@@ -4739,3 +4739,41 @@ paired diff（A − B）は平均 −16,215.9 ± 6,970.4（stderr）、better=15
 採用判定の門（paired の 95% 下限が −1% を上回る）を 1 seed で 2σ 超えて外したので、4 シードのゲートは
 回さない（`#433` の Do の「劣化しない」が 40 局で既に否定）。行 58 は残す — 別のカット値や 4-ply 行だけに
 絞った版を同じ row 機構で試せる。
+
+## 2026-12-16: V の規約（自分の手の報酬を二重に数えない）と、計器の分解能（#499）
+
+TD の目標は `p.reward + V(next.after)` なので、**`V(afterstate)` は「その afterstate を作った手の報酬」を
+すでに含んでいる**（`V(a_t) = r_t + r_{t+1} + ...`）。ところが方策（`pickMoveValue`）も探索の各層
+（`valueResultChildren` / `rootMoveScore`）も `reward + V(after)` で順位を付けるので、**直前のマージ報酬が
+2 回数えられていた**（葉の 1 手前では `2r + future`）。
+
+`Options.value_exclusive`（既定 off、`GAME2048_VALUE_EXCLUSIVE=1`）は V を「その手の**後**に得られる
+スコア」として学習する: 目標は `next.reward + V(next.after)`、終端は `0`。探索のコードは 1 行も変えない
+（`reward + V(after)` がそのまま正しい期待スコアになる）。既定 off は 30 局の重み sha が
+`448b0580...` で bit-identical。`Options.future_weight`（`GAME2048_FUTURE_WEIGHT`、`value_exclusive` を
+暗黙に on）は未来の重みを w 倍にして、山の形を測るためのノブ。
+
+**計器の分解能が結論を変えた。** 12 seed soup × 4 tape（`EVAL_SEEDS='29000 29320 29640 29960'`、
+rung 2048 開始、`tail_score_320`）は artifact ノイズ ±0.8k、tape ノイズ ±0.5k で、
+3 seed soup × 2 tape（±1.5k / ±0.7k）より情報量/分で 1.5 倍良い。
+
+| 読み | 差 |
+| --- | ---: |
+| 3 seed × 2 tape、6 artifact（inclusive vs exclusive） | +887 ± 637（1.4σ） |
+| 12 seed × 4 tape、2 soup（同上） | **+3,281 ± 700 / +2,196 ± 904** |
+| 規約単独（7,000 局同士、未使用 seed） | +818 |
+| 合計（元レシピ vs 排他 + 7,000 局、未使用 seed 2 組） | **+3,426 / +3,483** |
+
+future weight の山（12 seed × 4 tape）: 0.8 → −3,590、**1.0 → 0（山頂）**、1.5 → −16（reach −21）。
+予算の山（排他規約の下）: 5,000 127.5k / 7,000 128.7k / 8,500 129.9k / 10,000 127.1k（標準 seed 集合）だが、
+8,500 は未使用 seed で −1,705 と再現しなかったので **7,000 局が採用**。
+
+落ちたもの（すべて 12 seed × 4 tape か、その前段の計器）: 終盤だけ 2-ply 自己対戦（p2:3、1 seed 判定で
+−5,049）、soup からの 2 周目（−1,846）、凍結 bootstrap target（`GAME2048_TARGET_EVERY=50`、−27,843）、
+∫lr 固定でのデータとステップ幅の入れ替え（10,000@1.5e-4 −949 / 2,500@6e-4 −989）、batch 4（−806）、
+lr floor 0.2（−390）、lr hold 0.8（+297、reach −6）、死にリワインド（−3,148）、
+取らなかった手の afterstate 学習（ゲームが 1,470 → 205 手/局に崩壊）、future weight 0.8 / 1.5。
+
+**教訓**: 1〜2k の効果を 3 seed soup 1 本で判定すると、±1.5k の artifact ノイズが判定を決めてしまう
+（このセッションで keep になった 1 件と、tie 扱いだった複数件がこれに当たる）。同じ計器でも
+artifact を増やす（soup を大きくする）か tape を増やすと、効果は見えるようになる。
