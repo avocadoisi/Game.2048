@@ -978,3 +978,11 @@ run #520（future weight 0.8）は control と **完全に同じ数値**（128,7
 ## #499 lr floor 0.2 は 12 seed 計器でも中立（run #524）
 
 128,344.6 vs control 128,734.6（−390）。3 seed の −59 と同じで、**floor は 0.1 のまま**（山の形は平ら）。
+
+## #499 採用レシピの artifact を保存した（2026-12-16 最終）
+
+- `/tmp/kept-exclusive-7000-seeds29-40.bin`（sha256 `2b8fe3…` は shasum の出力を参照）:
+  排他規約・7,000 局・batch 6・seed 29〜40 の 12 seed soup。標準の 4 tape で 128,734.6。
+- `/tmp/exclusive7000-seeds77-88.bin`（sha256 `2d8e986cb9100eb1…`）: seed 77〜88。4 tape で 128,481.1、
+  元レシピ（inclusive、5,000 局）の 124,997.9 に対して +3,483。
+- 出荷するには soup を `ai/solver/nn_weights.bin` に置き、golden と f32 artifact を再生成する（製品判断）。
