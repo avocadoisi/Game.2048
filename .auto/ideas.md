@@ -1011,3 +1011,13 @@ EMA（−1,256）、future weight 0.8/1.5（−3,590 / −16）。
 規約と予算（5,000 → 7,000）だけが正で、どちらも未使用 seed の検証を通った。
 これ以上は 1) 新しい機構（priority replay、MC mix、per-move Adam: 実装が重く事前確率が低い）、
 2) net の形（容量は 2 回閉じた）、3) 出荷判断、のいずれかで、同じ計器でのノブ探索は終わり。
+
+## #499 momentum（β 0.5、スケール正規化）も 12 seed 計器で −2,582（run #527）
+
+- 仕組み: `GAME2048_MOMENTUM=<beta>`（`ai/solver/nn_main.zig` の `momentumStep`）。
+  `vel = β·vel + (1−β)·Δ`、`net = before + vel`（(1−β) で定常状態のスケールを SGD と同じに保つ）。
+  既定 0 は bit-identical（30 局の重み sha `448b0580…`）。
+- 結果: β=0.5 で **126,152.2 vs control 128,734.6（−2,582）**。**closed**。
+- まとめ: 最適化器の軸（batch サイズ、Adam、重みの EMA、ステップの momentum）はすべて SGD batch 6 に負ける。
+  このレシピでは「1 バッチ 1 ステップの素の SGD」が最良で、方向の平滑化も位置の平滑化も効かない。
+  コードは run #527 の試行（`git cherry-pick -n 650d47a`）に保存。
