@@ -8,18 +8,31 @@ x=/tmp/game2048-mix-eval-candidate.log
 [[ -f "$c" && -f "$x" ]]
 zig build test-nn -Dslow-tests=false
 python3 - <<'PY'
-import re
+import glob, re
+
+
 def read(p):
     line = next(x for x in open(p) if x.startswith('nn 2-ply'))
     return (float(re.search(r'avg score=([0-9.]+)', line).group(1)),
             int(re.search(r'reach4096=(\d+)', line).group(1)),
             int(re.search(r'reach8192=(\d+)', line).group(1)))
-c = read('/tmp/game2048-mix-eval-control.log')
-n = read('/tmp/game2048-mix-eval-candidate.log')
-print('control  ', c[0], c[1], c[2])
-print('candidate', n[0], n[1], n[2])
-assert n[1] >= c[1] - 4, 'reach4096 regression'
-assert n[2] >= c[2] - 4, 'reach8192 regression'
+
+
+# One screen can play several spawn tapes (#499: four, since the instrument moved to twelve-seed
+# soups). The gate reads every one of them and keeps the tolerance the campaign set per 320-game
+# tape (4 games), so one tape's noise cannot fail a recipe that is level on the aggregate -- the
+# single-tape read was 1 sigma wide and failed a quarter of level runs.
+tapes = sorted(glob.glob('/tmp/game2048-mix-eval-candidate-*.log'))
+assert tapes, 'no candidate eval logs'
+c = [read('/tmp/game2048-mix-eval-control-' + t.rsplit('-', 1)[1]) for t in tapes]
+n = [read(t) for t in tapes]
+tol = 4 * len(tapes)
+c4, c8 = sum(x[1] for x in c), sum(x[2] for x in c)
+n4, n8 = sum(x[1] for x in n), sum(x[2] for x in n)
+print('control  ', '%.1f' % (sum(x[0] for x in c) / len(c)), c4, c8, '(%d tapes)' % len(tapes))
+print('candidate', '%.1f' % (sum(x[0] for x in n) / len(n)), n4, n8, '(%d tapes)' % len(tapes))
+assert n4 >= c4 - tol, 'reach4096 regression'
+assert n8 >= c8 - tol, 'reach8192 regression'
 
 # The start census (#414): the recipe names shares, but the boards the net actually starts from are what
 # it learns; a deep pool that quietly fell back (risk_min_tile found nothing at that tile) or a draw that
