@@ -931,3 +931,13 @@ inclusive 126,514.4 vs exclusive **127,332.6**。5,000 局での +2,739 より�
   runner の best 129,894 は選択 seed 上の 8,500 局の数字なので、判定は同じ run の control との差で行う。
 - 残る未試: priority replay（par の実装が要る）、MC target mix、per-move Adam。
   いずれも期待効果 1k 前後で、12 seed × 4 tape の計器（±0.9k）でも 2 回の検証が要る。
+
+## #499 残課題の精査（2026-12-16）
+
+- **priority replay**: #56 で 5 seed の平均 +525 ± 1,224（t=0.4、勝敗 2/5）。par では
+  cross-game バッファが競合するため threadlocal 化が必要で、スレッド生成のたびに消える。
+  事前確率が低く実装リスクが高いので見送り。
+- **MC target mix**: n-step（有限版）が −12k（#438）。無限版も同方向と予想され、事前確率が低い。
+- **temporal coherence**: #288 で 1-ply を −18%。run-queue の項目は古い。
+- **batch 4**: #472 は 3 seed × 1 tape で −1,361（計器ノイズ ±1.4k の内側）で「閉じた」とされたが
+  実際は未解決。12 seed × 4 tape（±0.9k）で再読する価値がある。
