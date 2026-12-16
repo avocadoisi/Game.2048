@@ -981,7 +981,7 @@ run #520（future weight 0.8）は control と **完全に同じ数値**（128,7
 
 ## #499 採用レシピの artifact を保存した（2026-12-16 最終）
 
-- `/tmp/kept-exclusive-7000-seeds29-40.bin`（sha256 `2b8fe3…` は shasum の出力を参照）:
+- `/tmp/kept-exclusive-7000-seeds29-40.bin`（sha256 `b80add8dbc5c34a430ddc0dbd3008c149da7f8a26506dd9b08f5ced38d3dec7d`）:
   排他規約・7,000 局・batch 6・seed 29〜40 の 12 seed soup。標準の 4 tape で 128,734.6。
 - `/tmp/exclusive7000-seeds77-88.bin`（sha256 `2d8e986cb9100eb1…`）: seed 77〜88。4 tape で 128,481.1、
   元レシピ（inclusive、5,000 局）の 124,997.9 に対して +3,483。
