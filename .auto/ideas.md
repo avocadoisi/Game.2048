@@ -974,3 +974,7 @@ run #520（future weight 0.8）は control と **完全に同じ数値**（128,7
 ## #499 replay は riskmix のノブではない（run #522 は即 crash）
 
 `riskmix` は arg 7（replay_k）を読まない（`unreadSlot` が拒否、既定 30 のまま）。replay の再読は不要。
+
+## #499 lr floor 0.2 は 12 seed 計器でも中立（run #524）
+
+128,344.6 vs control 128,734.6（−390）。3 seed の −59 と同じで、**floor は 0.1 のまま**（山の形は平ら）。
