@@ -907,3 +907,27 @@ runner の best 129,894 は選択 seed 上の数字なので、以後の比較�
 元のレシピ（inclusive、5,000 局）124,997.9 vs 採用レシピ（exclusive、7,000 局）**128,481.1**。
 seed 53〜64 の +3,426 とほぼ同値で、**合計の効果は seed 運ではなくレシピの性質**と確定した。
 artifact は `/tmp/exclusive7000-seeds77-88.bin` に保存した。
+
+## #499 規約単独（7,000 局同士、未使用 seed 89〜100）: +818（run #517）
+
+inclusive 126,514.4 vs exclusive **127,332.6**。5,000 局での +2,739 より小さいが正で、
+合計（+3,426 / +3,483 の 2 回の検証）と合わせると効果の内訳は
+「規約 +0.8〜2.7k、予算 5,000→7,000 +0.8k、残りは seed 集合間の差（±0.9k）」と読むのが正直。
+内訳の分解そのものが計器ノイズの内側にあるので、**採用判断は合計の 2 回の検証（+3.4k × 2）で行う**。
+
+## #499 セッション最終状態（2026-12-16、run #486〜#517）
+
+- **採用レシピ: 排他的な価値規約（`GAME2048_VALUE_EXCLUSIVE=1`）+ 7,000 局**（batch 6、lr 3e-4、
+  restart 70、mid share 30、3 seed soup → 12 seed soup）。
+  元のレシピ比 **+3,426 / +3,483**（未使用の 12 seed soup 2 組、4 tape、reach gate 緑）。
+- 棄却したもの: 予算 8,500（選択 seed 上 +1,159 → 未使用 seed で −1,705）、lr hold 0.8、終盤だけ
+  2-ply 自己対戦、soup からの 2 周目、凍結 bootstrap target（−27.8k）、∫lr 固定の入替え、
+  取らなかった手の afterstate 学習、死にリワインド（−3,148）、deep start の空き数フィルタ（中立）、
+  future weight 1.5 / 0.8（山頂は artifact 固有）、lr floor 0.2（−59）。
+- **出荷ネット（`ai/solver/nn_weights.bin`）は未変更。** 採用するなら
+  `/tmp/exclusive7000-seeds77-88.bin`（sha256 `2d8e986c…`）相当の soup を生成して
+  golden と f32 を再生成する製品判断が要る。
+- 標準画面（`.auto/screen.env`）: seed 29〜40 を固定し、control は採用レシピ。
+  runner の best 129,894 は選択 seed 上の 8,500 局の数字なので、判定は同じ run の control との差で行う。
+- 残る未試: priority replay（par の実装が要る）、MC target mix、per-move Adam。
+  いずれも期待効果 1k 前後で、12 seed × 4 tape の計器（±0.9k）でも 2 回の検証が要る。
