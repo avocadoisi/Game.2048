@@ -951,3 +951,11 @@ inclusive 126,514.4 vs exclusive **127,332.6**。5,000 局での +2,739 より�
 
 128,719.0 vs control 128,734.6（−16、同点）だが reach8192 は 1,167 vs 1,188（−21、許容 16 を超える）。
 学習手数も 122.8M vs 129.7M。**w_r = 1（整合的な規約）が山頂**であることがこれで 12 seed の計器で確定。
+
+## 罠: 非 keep の後は tree が採用コードに戻り、未採用コードの env ノブは黙って無視される
+
+run #520（future weight 0.8）は control と **完全に同じ数値**（128,734.6、学習手数も同一）になった。
+理由: #519 が checks_failed で tree が採用コード（future_weight 無し）に戻り、`GAME2048_FUTURE_WEIGHT` は
+読み手が居ないので無視された。**env ノブを使う実験は、そのノブが今の tree にあることを run の直前に確かめる**
+（`grep` するか、code を checkout し直す）。measure.sh の control cache は候補の env を見ないので、
+この無効な run は control と同じ数字が出ることで分かる。
