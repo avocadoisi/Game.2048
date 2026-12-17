@@ -23,8 +23,10 @@ measured by **whole-game score**, without overfitting to any one seed set or spa
   (seeds 29..40 on the standard screen), `par` + batch_scale 2, replay_k 30.
 - Measured on 4 full-game tapes vs the previous recipe (inclusive, 5,000 games): **+2,993**
   (convention +1,761, budget +1,231). Tail instrument agreed (+3,483).
-- Artifacts: `/tmp/kept-exclusive-7000-seeds29-40.bin` (sha `b80add8d…`),
-  `/tmp/exclusive7000-seeds77-88.bin` (sha `2d8e986c…`). The shipped `nn_weights.bin` is unchanged.
+- **Shipped** on 2026-12-18 (commit 4f24f28): `ai/solver/nn_weights.bin` is this soup (sha
+  `b80add8d…`), `nn_weights.f32.bin` regenerated, the nn / nn2 goldens in `solver.zig` re-recorded.
+  Full-game four-tape average 152,422.7 against the previous shipped net's 149,550.7 (+2,872).
+  Every screen now warm-starts from this new net, so the old control cache entries miss.
 
 ## How to Run
 - `./.auto/measure.sh` — trains both arms, evaluates on `EVAL_SEEDS`, prints `METRIC full_score_320=…`.
