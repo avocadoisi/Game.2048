@@ -1258195,3 +1258195,11 @@ sha で確定した 3 つの 12 seed soup を 4 tape で測った:
   予算は 3/4 tape で正（29000 −447 / 29320 +3,210 / 29640 +2,618 / 29960 −456）。
 - 計器はフルゲーム（`EVAL_RUNG=0`、`full_score_320`）に切り替えた。1 tape 320 局 ≈ 3.5 分/腕（速い箱）。
   画面は 2 tape で screening、確認は 4 tape。
+
+## 罠: `restart_percent + shallow_percent > 100` は usage で拒否（run #529 は失敗）
+
+`riskmix 30` の arg 7（30）は replay_k、arg 13（70）が deep share = `restart_percent`、
+env の `GAME2048_SHALLOW_PERCENT` が mid share。両者の和は 100 以下でなければならず、
+`CANDIDATE_SHARE=35` だけだと 70+35=105 で `validateOptions` が拒否して usage を出す
+（候補腕が訓練されず、古い eval ログで checks が落ちた）。
+mid 35% を試すには `CANDIDATE_RESTART=65` も要る。
