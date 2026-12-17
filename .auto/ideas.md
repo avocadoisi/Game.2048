@@ -1258285,3 +1258285,10 @@ seed 29..40 の +543 は運だった。**tier フィルタは不採用**（中�
 
 candidate 151,940.8 vs control 153,309.4（フルゲーム 2 tape）、reach8192 587 vs 601、reach4096 632 vs 640。
 学習ゲームは長くなる（30 局で 47,940 → 48,870 手）が点数は落ちる。**報酬系の軸も closed**。
+
+## #413 reservoir pool の A/B（run #539）: 中立（−523）
+
+control（先着順の v2/v1 pool）153,309.4 vs candidate（reservoir で録り直した risk-v3-res / shallow-both-v2-res）
+152,786.8（フルゲーム 2 tape）。プールの偏り（先着順 → 全体一様）は点数を動かさない。
+記録: reservoir 録画は 1,000 局 60.8 s、freeze_share=1.000、replaced は risk 75,956/83,279/53,361、
+shallow 6,072 / mid 17,055。**#413 のキューの項目はこれで close**。
