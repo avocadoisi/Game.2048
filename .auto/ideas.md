@@ -1258304,3 +1258304,9 @@ shallow 6,072 / mid 17,055。**#413 のキューの項目はこれで close**。
   `zig build wasm` すべて緑。ranking.json と README の表は旧 net のまま（nn3 の再取得に 1 時間超）。
 - **注意**: 以後の画面の warm start（arm_start）は新しい同梱 net になる。control cache のキーは
   `arm_start_sha256` を含むので全 control が miss になり、新しい基準を取るところから始まる。
+
+## #499 第 2 世代（同梱 soup からの再微調整）は −2,875（run #540）
+
+control = 同梱 net そのもの（`CONTROL_GAMES=0`、153,309.4）vs candidate = 同レシピをもう一度
+（exclusive、7,000 局、12 seed 29..40、150,434.8、reach8192 587 vs 601）。
+**soup からの再微調整は効かない**（#496 の tail −857 と同方向）。出荷した soup がこのレシピの到達点。
