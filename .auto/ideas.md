@@ -1258203,3 +1258203,10 @@ env の `GAME2048_SHALLOW_PERCENT` が mid share。両者の和は 100 以下で
 `CANDIDATE_SHARE=35` だけだと 70+35=105 で `validateOptions` が拒否して usage を出す
 （候補腕が訓練されず、古い eval ログで checks が落ちた）。
 mid 35% を試すには `CANDIDATE_RESTART=65` も要る。
+
+## #499 フルゲーム計器: mid share 35% / deep 65% は −670（run #530）
+
+2 tape（29000/29320）で control 153,039 / 153,580、candidate 152,686 / 152,593 → 平均 **−670**、
+reach8192 も 602 → 594。**70/30 のまま**。反対側（mid 25% / deep 75%）を次に読む。
+（checks が前 run の 3・4 番目の古いログを拾って落ちたので、`measure.sh` が腕ごとに古い
+`/tmp/game2048-mix-eval-$arm-*.log` を消すように直した。）

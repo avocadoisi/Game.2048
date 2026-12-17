@@ -137,6 +137,9 @@ arm_run() { # arm variant
       fi
     else
       : > "$train_log"
+      # The eval logs of a previous run can outnumber this run's tapes (three vs two), and the gate
+      # globs them: clear this arm's old logs so a check can only ever read what this run played.
+      rm -f "/tmp/game2048-mix-eval-$arm.log" "/tmp/game2048-mix-eval-$arm"-*.log
     fi
     # A seed list trains several fine-tunes and scores their weight average (#424): one realization of the
     # recipe is a ±5k lottery at 80 games, so the average is the stable object to compare.
@@ -258,9 +261,11 @@ mode=${ARM:-all}
 [[ "$mode" == all || "$mode" == control ]] && arm_run control "${CONTROL_VARIANT:-riskmix}"
 [[ "$mode" == all || "$mode" == candidate ]] && arm_run candidate "${CANDIDATE_VARIANT:-riskmix}"
 # the primary metric is the candidate's holdout score; the control number is the same-run reference
+# The headline metric's name follows the eval mode: full games emit `full_score_320` (the name the
+# full-game campaign used for the same 4-tape mean), rung starts emit `tail_score_320`.
 if [[ -n "${score_candidate:-}" ]]; then
   printf 'METRIC holdout_score=%s\n' "$score_candidate"
-  if [[ "${EVAL_RUNG:-2048}" = 0 ]]; then printf 'METRIC score_320g=%s\n' "$score_candidate"; else printf 'METRIC tail_score_320=%s\n' "$score_candidate"; fi
+  if [[ "${EVAL_RUNG:-2048}" = 0 ]]; then printf 'METRIC full_score_320=%s\n' "$score_candidate"; else printf 'METRIC tail_score_320=%s\n' "$score_candidate"; fi
 fi
 if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$score_control"; fi
 # Staged arc check (#495): opt-in (`ARC=1`). The cheap rungs answer "did the mid game survive?" and
