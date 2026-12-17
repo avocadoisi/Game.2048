@@ -1258319,3 +1258319,21 @@ control = 同梱 net そのもの（`CONTROL_GAMES=0`、153,309.4）vs candidate
 **本来の warm start（差し替え前の旧同梱 net `fc7655f5…`）で 7,000 局レシピに載せて再試験する。**
 （実装: `Options.priority_m`、`runBatchGame` がゲームごとに `Priority` を持ち、
 `value_exclusive` のときはバッファの reward を次の手の報酬に直した。テスト追加済み。）
+
+## #438 per-game priority replay: 本来の recipe では −3,813（run #542）— closed
+
+第 1 世代（pre-ship net `/tmp/shipped-v1.bin`、sha `fc7655f5…` から 7,000 局レシピ）:
+control 153,309.4 vs candidate（`GAME2048_PRIORITY_M=32`）**149,496.5**、reach8192 584 vs 601、
+学習手数も 129.7M → 124.7M（−3.9%）。第 2 世代の +1,441 は運。**優先度付き replay は closed**。
+実装（`Options.priority_m`、`runBatchGame` のゲームごとバッファ、`value_exclusive` 時の reward 修正）は
+run #541 の試行（`git cherry-pick -n 261a7a1`）に残る（未採用）。
+
+## 現在の状態（2026-12-18、シップ後）
+
+- 同梱 net = 排他規約 7,000 局の 12-seed soup（sha `b80add8d…`）。フルゲーム 4 tape 平均 152,422.7
+  （旧同梱 149,550.7 比 +2,872）。
+- **warm start を pre-ship net にする画面**は `CONTROL_START=/tmp/shipped-v1.bin`
+  （git からは `git show ffb8284:ai/solver/nn_weights.bin`）で再現できる。control は 153,309.4（2 tape）。
+- 同梱 net からの再微調整は −2,875（#540）、priority replay は −3,813（#542）。
+  **このレシピ族の到達点は同梱 soup。**
+- 未試は per-move Adam と MC target mix のみ（どちらも実装が重く、事前確率は低い）。
