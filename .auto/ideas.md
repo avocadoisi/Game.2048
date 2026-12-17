@@ -1258310,3 +1258310,12 @@ shallow 6,072 / mid 17,055。**#413 のキューの項目はこれで close**。
 control = 同梱 net そのもの（`CONTROL_GAMES=0`、153,309.4）vs candidate = 同レシピをもう一度
 （exclusive、7,000 局、12 seed 29..40、150,434.8、reach8192 587 vs 601）。
 **soup からの再微調整は効かない**（#496 の tail −857 と同方向）。出荷した soup がこのレシピの到達点。
+
+## #438 per-game priority replay: 同じ条件の control 比 +1,441（run #541）
+
+`GAME2048_PRIORITY_M=32`（par でもゲームごとの 1024 ring バッファで動くよう実装）を、出荷 net からの
+7,000 局レシピ（第 2 世代）に載せた: control 150,434.8 → candidate 151,875.4（**+1,441**、2 tape）。
+ただし control（第 2 世代）自体が出荷 net（153,309.4）より 2,875 低いので、出荷 net を超えてはいない。
+**本来の warm start（差し替え前の旧同梱 net `fc7655f5…`）で 7,000 局レシピに載せて再試験する。**
+（実装: `Options.priority_m`、`runBatchGame` がゲームごとに `Priority` を持ち、
+`value_exclusive` のときはバッファの reward を次の手の報酬に直した。テスト追加済み。）
