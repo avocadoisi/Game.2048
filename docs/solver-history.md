@@ -4795,3 +4795,49 @@ tail の +3,483 と整合。予算 5,000→7,000 はフルゲーム 6 tape で *
 **合計のフルゲーム検証（未使用 seed 2 組、2 tape）**: seed 53..64 で 148,825.4 → 153,640.2（+4,815）、
 seed 77..88 で 148,819.5 → 153,539.6（+4,720）。選択 seed 29..40 の +2,993（4 tape）と合わせ、
 **採用レシピの利得は seed 集合を変えても +3k〜+4.8k** で再現する。
+
+## 2026-12-18: 同梱 net を差し替え — 排他的な価値規約 + 7,000 局（#499）
+
+同梱の `ai/solver/nn_weights.bin` を、**排他的な価値規約**（`GAME2048_VALUE_EXCLUSIVE=1`）で 7,000 局
+微調整した 12 seed soup（seed 29〜40、batch 6、lr 3e-4→10%、riskmix 70 deep / 30 mid、`par` +
+batch_scale 2）に差し替えた。sha256 `b80add8db...`、`ai/solver/nn_weights.f32.bin` も再生成
+（`zig build nn-f32`、round trip 0 不一致、62465 盤面で f32 と f64 の手の食い違い 0）。
+
+**何が変わったか**: TD の目標は `p.reward + V(next.after)` なので `V(afterstate)` はその盤面を作った手の
+報酬をすでに含む。ところが方策と探索は `reward + V(after)` で順位を付けるので、直前のマージ報酬を
+2 回数えていた。排他規約は目標を `next.reward + V(next.after)`、終端を 0 にして、V を「その手の後に
+得られるスコア」にする。探索のコードは 1 行も変えずに `reward + V(after)` が正しい期待スコアになる。
+規約の山（future weight w_r: 0.8 → −3,590 / 1.0 → 0 / 1.5 → −16・reach −21）も 12 seed で確認。
+
+**フルゲームでの比較**（320 局 × tape、2-ply、`EVAL_RUNG=0`）:
+
+| net | 29000 | 29320 | 29640 | 29960 | 平均 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 旧同梱 net（70/30 mix、`fc7655f5…`） | 150,274.1 | 150,319.2 | 148,379.2 | 149,230.3 | 149,550.7 |
+| 新同梱 soup（排他規約、7,000 局、`b80add8d…`） | 153,038.6 | 153,580.1 | 152,369.0 | 150,703.0 | **152,422.7** |
+
+**+2,872（4 tape、すべての tape で正）**。元のレシピ（inclusive、5,000 局）の soup に対しては
+同一 seed で +2,993（4 tape）、未使用 seed 53〜64 で +4,815、77〜88 で +4,720 と再現した。
+tail 計器（rung 2048 開始）でも +3,483 と整合。予算は 5,000 → 7,000 が両計器で +700〜1,250、
+8,500 は未使用 seed で −1,705、10,000 は −2,756 で 7,000 が山。
+
+**golden の再記録**: `solver.zig` の nn / nn2 の golden（seed 20240601）を新 net で取り直した
+（nn: 158,840 / 8192 / 6,633 手 / checksum 7782616980775768952、nn2: 165,492 / 8192 / 6,798 手 /
+checksum 8161605060409306280）。決定性のピンであり強さのピンではない。`zig build test
+-Dslow-tests=false`、`zig build test-slow`、`scripts/gate.sh fast`、`scripts/gate.sh test-node`、
+`zig build wasm -Doptimize=ReleaseFast` はすべて緑。
+
+**残した注意**: `src/web/ranking.json` と README の表は旧 net の数字のまま（nn3 の 3-ply 行は
+再取得に 1 時間以上かかる）。再取得は `zig build ranking -Doptimize=ReleaseFast -- 1 40 1000
+nn,nn2,nn3,expectimax_tt,expectimax,mcts,nnbeam,ga,beam,nnmcts,greedy,random`。
+
+### このセッションで測って落ちたもの（フルゲーム計器、12 seed × 4 tape、±0.7〜0.9k）
+
+batch 4（−806）、lr floor 0.2（−390）、lr hold 0.8（+297・reach −6）、deep tier を 4096 以上に
+絞る（選択 seed +543 → 未使用 seed −2,723）、重みの EMA（−1,256）、ステップの momentum（−2,582）、
+future weight 0.8 / 1.5（−3,590 / −16・reach −21）、24 seed soup（−1,067）、mid share 35% / 25%
+（−670 / −1,684）、opening 10%（−4,557）、1 手ごとの定数報酬 `-Dstep=0.002`（−1,369）、
+reservoir pool（−523）、2 周目（−1,846）、凍結 bootstrap target（−27,843）、∫lr 固定での
+データとステップの入れ替え（10,000@1.5e-4 −949 / 2,500@6e-4 −989）、死にリワインド（−3,148）、
+終盤だけ 2-ply 自己対戦（−5,049）、取らなかった手の afterstate 学習（ゲーム崩壊）、
+探索側だけの二重計上除去（`pairleaf`、−1,588 ± 2,290）。

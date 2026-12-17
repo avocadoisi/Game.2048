@@ -1258292,3 +1258292,15 @@ control（先着順の v2/v1 pool）153,309.4 vs candidate（reservoir で録り
 152,786.8（フルゲーム 2 tape）。プールの偏り（先着順 → 全体一様）は点数を動かさない。
 記録: reservoir 録画は 1,000 局 60.8 s、freeze_share=1.000、replaced は risk 75,956/83,279/53,361、
 shallow 6,072 / mid 17,055。**#413 のキューの項目はこれで close**。
+
+## #499 同梱 net を差し替えた（2026-12-18）
+
+- `ai/solver/nn_weights.bin` ← `/tmp/kept-exclusive-7000-seeds29-40.bin`（sha256 `b80add8d…`）
+- `ai/solver/nn_weights.f32.bin` ← `zig build nn-f32 -- ai/solver/nn_weights.bin ai/solver/nn_weights.f32.bin 20 1`
+- golden（solver.zig）を新 net で再記録: nn 158,840 / 8192 / 6,633 / 7782616980775768952、
+  nn2 165,492 / 8192 / 6,798 / 8161605060409306280
+- 旧同梱 net のフルゲーム 4 tape 平均 149,550.7 → 新 soup 152,422.7（**+2,872**、4/4 tape 正）
+- テスト: `zig build test -Dslow-tests=false` / `test-slow` / `gate.sh fast` / `gate.sh test-node` /
+  `zig build wasm` すべて緑。ranking.json と README の表は旧 net のまま（nn3 の再取得に 1 時間超）。
+- **注意**: 以後の画面の warm start（arm_start）は新しい同梱 net になる。control cache のキーは
+  `arm_start_sha256` を含むので全 control が miss になり、新しい基準を取るところから始まる。
