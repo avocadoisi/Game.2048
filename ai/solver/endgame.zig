@@ -21,7 +21,7 @@ const Board = core.Board;
 const Direction = core.Direction;
 
 const usage =
-    \\usage: endgame [pool] [tier=4096] [samples=200] [seed=1] [weights=ai/solver/nn_weights.bin] [strategy=baseline]
+    \\usage: endgame [pool] [tier=4096] [samples=200] [seed=1] [weights=ai/solver/nn_weights.bin] [strategy=baseline] [mode=deep]
     \\
     \\  pool     a risk/shard dump (default /tmp/game2048-risk-v2.dmp)
     \\  tier     exact max tile of the start boards: 1024, 2048, 4096 (or 8192 = "8192 or deeper")
@@ -41,6 +41,9 @@ const Options = struct {
     /// from the start board and then continue with the baseline policy (same spawn stream), so the
     /// paired difference is that one choice.
     strategy: Strategy = .baseline,
+    /// Search mode played after the optional first-move override: `deep` (2-ply), `deep3` (3-ply),
+    /// `phase_h4` (3-ply, 4-ply at <=2 empties), etc. — any `nn.Mode` name.
+    mode: nn.Mode = .deep,
 };
 
 const Strategy = enum { baseline, corner, smooth, young };
@@ -233,6 +236,10 @@ fn playFromBoard(vfn: nn.Value, board: Board, seed: u64) Outcome {
 }
 
 fn playFromBoardStrategy(vfn: nn.Value, board: Board, seed: u64, strategy: Strategy) Outcome {
+    return playFromBoardMode(vfn, board, seed, strategy, .deep);
+}
+
+fn playFromBoardMode(vfn: nn.Value, board: Board, seed: u64, strategy: Strategy, mode: nn.Mode) Outcome {
     var prng = std.Random.DefaultPrng.init(seed);
     var state = core.GameState{ .board = board, .score = 0 };
     var cache: nn.ValueCache = .{};
@@ -248,7 +255,7 @@ fn playFromBoardStrategy(vfn: nn.Value, board: Board, seed: u64, strategy: Strat
     var vcache: nn.Cache = .{};
     const v = nn.forward(vfn.single, board, &vcache);
     while (true) {
-        const dir = nn.bestMoveWithCacheValueOpts(vfn, state, .deep, &stats, &cache, .{ .leaf_scale = leaf_scale }) orelse break;
+        const dir = nn.bestMoveWithCacheValueOpts(vfn, state, mode, &stats, &cache, .{ .leaf_scale = leaf_scale }) orelse break;
         _ = state.move(dir, prng.random());
         moves += 1;
     }
@@ -281,6 +288,12 @@ pub fn main(init: std.process.Init) !void {
             return;
         };
     }
+    if (args.next()) |t| {
+        opts.mode = std.meta.stringToEnum(nn.Mode, t) orelse {
+            std.debug.print("{s}\n{s}\n", .{ usage, "mode must be a search mode name (deep, deep3, phase_h4, ...)" });
+            return;
+        };
+    }
 
     var dump: nn.Dump = .{};
     try dump.load(init.io, allocator, opts.pool);
@@ -308,11 +321,11 @@ pub fn main(init: std.process.Init) !void {
     // threads per game, which is wrong when games themselves are the unit of parallelism.
     nn.root_pool_enabled = false;
     const outcomes = try allocator.alloc(Outcome, n_take);
-    const Ctx = struct { vfn: nn.Value, boards: []const Board, found: usize, n_take: usize, seed: u64, strategy: Strategy };
-    parallel.map(Outcome, outcomes, Ctx{ .vfn = vfn, .boards = boards, .found = found, .n_take = n_take, .seed = opts.seed, .strategy = opts.strategy }, struct {
+    const Ctx = struct { vfn: nn.Value, boards: []const Board, found: usize, n_take: usize, seed: u64, strategy: Strategy, mode: nn.Mode };
+    parallel.map(Outcome, outcomes, Ctx{ .vfn = vfn, .boards = boards, .found = found, .n_take = n_take, .seed = opts.seed, .strategy = opts.strategy, .mode = opts.mode }, struct {
         fn f(c: Ctx, k: usize) Outcome {
             const idx = (k * c.found) / c.n_take;
-            return playFromBoardStrategy(c.vfn, c.boards[idx], c.seed + @as(u64, @intCast(k)), c.strategy);
+            return playFromBoardMode(c.vfn, c.boards[idx], c.seed + @as(u64, @intCast(k)), c.strategy, c.mode);
         }
     }.f);
     for (outcomes, 0..) |o, k| {
