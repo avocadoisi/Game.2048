@@ -45,6 +45,9 @@ const Options = struct {
 
 const Strategy = enum { baseline, corner, smooth, young };
 
+/// Leaf multiplier for the search (#501), from GAME2048_LEAF_SCALE; 1 is the plain net value.
+var leaf_scale: f64 = 1.0;
+
 fn levelOf(tile: core.Tile) u8 {
     return if (tile == 0) 0 else @intCast(@ctz(tile));
 }
@@ -245,7 +248,7 @@ fn playFromBoardStrategy(vfn: nn.Value, board: Board, seed: u64, strategy: Strat
     var vcache: nn.Cache = .{};
     const v = nn.forward(vfn.single, board, &vcache);
     while (true) {
-        const dir = nn.bestMoveWithCacheValueOpts(vfn, state, .deep, &stats, &cache, .{}) orelse break;
+        const dir = nn.bestMoveWithCacheValueOpts(vfn, state, .deep, &stats, &cache, .{ .leaf_scale = leaf_scale }) orelse break;
         _ = state.move(dir, prng.random());
         moves += 1;
     }
@@ -286,6 +289,9 @@ pub fn main(init: std.process.Init) !void {
     if (found == 0) {
         std.debug.print("error: pool {s} holds no board with max tile {d}\n", .{ opts.pool, opts.tier });
         return;
+    }
+    if (init.environ_map.get("GAME2048_LEAF_SCALE")) |text| {
+        leaf_scale = std.fmt.parseFloat(f64, text) catch 1.0;
     }
     var net: nn.Net = undefined;
     try nn.load(&net, init.io, allocator, opts.weights);

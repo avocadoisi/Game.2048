@@ -1638,6 +1638,11 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         opts.offpolicy_scale = try envFloat("GAME2048_OFFPOLICY", "a number in (0, 1]", scale, usage);
         try envRange("GAME2048_OFFPOLICY must be in (0, 1], got {d}\n{s}", opts.offpolicy_scale > 0 and opts.offpolicy_scale <= 1, .{ opts.offpolicy_scale, usage });
     }
+    // Leaf scale (#501): `GAME2048_LEAF_SCALE=<s>` multiplies every search leaf's value by s.
+    if (map.get("GAME2048_LEAF_SCALE")) |text| {
+        opts.leaf_scale = try envFloat("GAME2048_LEAF_SCALE", "a number in (0, 10]", text, usage);
+        try envRange("GAME2048_LEAF_SCALE must be in (0, 10], got {d}\n{s}", opts.leaf_scale > 0 and opts.leaf_scale <= 10, .{ opts.leaf_scale, usage });
+    }
     // The value convention (#499): `GAME2048_VALUE_EXCLUSIVE=1` trains `V(after)` as the score still
     // to come *after* the move that produced the afterstate, so the `reward + V(after)` the policy and
     // every level of the search rank by is the true expected score. Unset keeps the historical

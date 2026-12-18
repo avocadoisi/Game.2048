@@ -1071,6 +1071,10 @@ pub const Depth = struct {
     /// nothing, so the pair count prices the structure V is blind to. `0` keeps every pre-#152 tree.
     tail_weight: f64 = 0,
     omit_leaf_reward: bool = false,
+    /// Multiply every leaf's value by this (#501): the net prices the 1-ply greedy continuation, the
+    /// search continues with 2-ply play (which lives 2-3x longer), so a value above 1 restores the
+    /// trade-off between an immediate reward and the future the leaf represents. 1 = off.
+    leaf_scale: f64 = 1.0,
     recover_cut_branches: bool = false,
     /// At most this many spawn branches per chance node, drawn by weighted sampling without replacement.
     /// `0` (the default) keeps every branch.
@@ -1631,6 +1635,8 @@ pub const Search = struct {
     ply: u8 = 0,
     /// : omit the reward of a move whose following chance node resolves directly to a leaf.
     omit_leaf_reward: bool = false,
+    /// Scale applied to every leaf's value (#501); 1 is the plain value.
+    leaf_scale: f64 = 1.0,
     /// : evaluate cutoff spawn children one own-move layer shallower instead of dropping their mass.
     recover_cut_branches: bool = false,
     /// : average every leaf over the 8 dihedral transforms instead of one forward pass.
@@ -1659,7 +1665,7 @@ pub const Search = struct {
             return 0;
         }
         self.nodes_left -= 1;
-        return self.cache.getValueAtDepthSym(self.vfn, board, .{
+        const v = self.cache.getValueAtDepthSym(self.vfn, board, .{
             .ply = self.ply,
             .cutoff = self.cutoff,
             .mass_cutoff = self.mass_cutoff,
@@ -1667,6 +1673,7 @@ pub const Search = struct {
             .tail_weight = self.tail_weight,
             .transpose_leaf = self.transpose_leaf,
         }, self.sym_leaf, &self.stats);
+        return if (self.leaf_scale == 1) v else v * self.leaf_scale;
     }
 
     /// Completed-node lookup in the table; null when this search has no table or the slot holds
@@ -2259,6 +2266,7 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .mass_cutoff = if (depth.stratified_cells > 0) 0 else depth.mass_cutoff,
         .ply = depth.ply,
         .omit_leaf_reward = depth.omit_leaf_reward,
+        .leaf_scale = depth.leaf_scale,
         .recover_cut_branches = depth.recover_cut_branches,
         .sym_leaf = sym_leaf,
         .transpose_leaf = depth.transpose_leaf,
@@ -2310,7 +2318,7 @@ pub fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCach
     var best_ply: u8 = 0;
     var ply: u8 = @max(start.ply, 2);
     while (ply <= max_id_ply) : (ply += 1) {
-        var search = newSearch(vfn, cache, nodes, .{ .ply = ply, .cutoff = start.cutoff, .mass_cutoff = start.mass_cutoff, .omit_leaf_reward = start.omit_leaf_reward, .recover_cut_branches = start.recover_cut_branches, .sample = start.sample, .sample_seed = start.sample_seed, .sample_min_depth = start.sample_min_depth, .stratified_cells = start.stratified_cells }, sym_leaf, risk_weight);
+        var search = newSearch(vfn, cache, nodes, .{ .ply = ply, .cutoff = start.cutoff, .mass_cutoff = start.mass_cutoff, .omit_leaf_reward = start.omit_leaf_reward, .leaf_scale = start.leaf_scale, .recover_cut_branches = start.recover_cut_branches, .sample = start.sample, .sample_seed = start.sample_seed, .sample_min_depth = start.sample_min_depth, .stratified_cells = start.stratified_cells }, sym_leaf, risk_weight);
         // what this iteration may still spend: the budget minus every iteration before it
         search.nodes_left = budget -| @as(usize, @intCast(spent));
         const root = rootMove(&search, state, order, rerank);
@@ -2732,6 +2740,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
             if (opts.tail_weight != 0) depth.tail_weight = opts.tail_weight;
             if (opts.pad_margin != 0) depth.pad_margin = opts.pad_margin;
             depth.transpose_leaf = opts.transpose_leaf;
+            depth.leaf_scale = opts.leaf_scale;
             if (opts.sample) |sample| depth.sample = sample;
             depth.sample_seed = opts.sample_seed;
             depth.sample_min_depth = opts.sample_min_depth;
@@ -3469,6 +3478,10 @@ pub const Options = struct {
     start_score: u32 = 0,
     /// Omit only a move reward whose next chance node resolves directly to a leaf.
     omit_leaf_reward: bool = false,
+    /// Multiply every search leaf's value by this (#501); 1 is the plain value. The net prices the
+    /// 1-ply greedy continuation while the search plays 2-ply (which lives 2-3x longer), so a value
+    /// above 1 restores the reward-versus-future trade-off in `reward + V(after)`.
+    leaf_scale: f64 = 1.0,
     /// Reuse completed `Search.value` / `Search.chance` nodes inside one top-level search. The table is
     /// cleared per move, so the same board/depth/cprob gives the same value as without it. `null` turns
     /// it on for a search whose phase row is 3-ply or deeper and leaves 2-ply (`deep`) without it, so
