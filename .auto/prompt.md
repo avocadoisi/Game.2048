@@ -53,6 +53,12 @@ measured by **whole-game score**, without overfitting to any one seed set or spa
   frozen bootstrap target (−27,843), data/step swap at fixed ∫lr (10k@1.5e-4 −949, 2.5k@6e-4 −989),
   death rewind (−3,148), tail-only 2-ply self-play (p2:3, −5,049 on one seed), off-policy afterstate
   updates (games collapse), mid share 35% (−670) and 25% (−1,684), opening starts 10% (−4,557).
-- **Untried**: priority replay (weak prior #56: +525 ± 1,224, needs thread-local buffer under `par`),
-  MC target mix (the n-step family lost 12k), per-move Adam, non-uniform deep-bucket weights on full
-  games (was −2.3k on tail).
+- **Untried**: MC target mix (#417; the n-step family lost 12k and full-MC backward collapsed),
+  non-uniform deep-bucket weights on full games (was −2.3k on tail) — both low prior.
+- **Closed after the ship (2026-12-18)**: per-game priority replay (`GAME2048_PRIORITY_M`, −3,813 on
+  the first-generation recipe), per-move Adam (`GAME2048_ADAM_MOVE_MULT`, 82.6k against 153.3k),
+  model-soup top-6 selection (−637), reservoir pools (−523), a flat per-move reward bonus (−1,369).
+- **The shipped soup is the recipe's high point**: a second generation from it loses 2,875, so
+  screening a recipe change needs `CONTROL_START=/tmp/shipped-v1.bin` (the pre-ship net; regain with
+  `git show ffb8284:ai/solver/nn_weights.bin`), where the recipe's control is 153,309.4 on the two
+  standard tapes.

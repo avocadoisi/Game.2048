@@ -1258337,3 +1258337,21 @@ run #541 の試行（`git cherry-pick -n 261a7a1`）に残る（未採用）。
 - 同梱 net からの再微調整は −2,875（#540）、priority replay は −3,813（#542）。
   **このレシピ族の到達点は同梱 soup。**
 - 未試は per-move Adam と MC target mix のみ（どちらも実装が重く、事前確率は低い）。
+
+## #430 per-move Adam: 壊滅（82,596.6 vs 153,309.4、run #543）— closed
+
+`GAME2048_ADAM_MOVE_MULT=0.01`（step = 0.01 × scheduled lr = 開始 3e-6、各ゲームの自前の
+moment state で 1 手ごとに Adam）を 7,000 局レシピに載せた:
+candidate **82,596.6** vs control 153,309.4、reach8192 142/640、学習手数 73.7M vs 129.7M（−43%、
+正常に死んでいる）。1 手ごとの Adam はこの系では不適（勾配の RMS 正規化が TD の誤差スケール差を
+吸収しきれず、方策を壊す）。`Options.adam_per_move` / `GAME2048_ADAM_MOVE_MULT` の実装は
+run #543 の試行（`git cherry-pick -n 252c05c`）に残る（未採用）。
+
+## バックログの残り（2026-12-18）
+
+- priority replay（#438）: closed（第 1 世代 −3,813）。
+- per-move Adam（#430）: closed（−70.7k）。
+- MC target mix（#417）: 未実装だが、n-step（#438 −12k）と full-MC backward（#33 で崩壊）から
+  事前確率は非常に低い。
+- quota（#415）、temporal coherence（#439）: 前者は未定義、後者は #288 で −18%。
+これで、実装済み・未試のバックログ項目はすべて消化した。
