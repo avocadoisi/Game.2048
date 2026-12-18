@@ -446,6 +446,25 @@ pub fn build(b: *std.Build) void {
     const conv_step = b.step("conv", "Train the learned-representation (conv) value net by TD(0) self-play");
     conv_step.dependOn(&conv_cmd.step);
 
+    const endgame_exe = b.addExecutable(.{
+        .name = "endgame",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/endgame.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+                .{ .name = "parallel", .module = parallel_mod },
+            },
+        }),
+    });
+    const endgame_cmd = b.addRunArtifact(endgame_exe);
+    endgame_cmd.addPassthruArgs();
+
+    const endgame_step = b.step("endgame", "Survey endgame start boards: shape features and tail score per board");
+    endgame_step.dependOn(&endgame_cmd.step);
+
     const diag_exe = b.addExecutable(.{
         .name = "diag-play",
         .root_module = b.createModule(.{
