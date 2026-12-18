@@ -21,7 +21,7 @@ const Board = core.Board;
 const Direction = core.Direction;
 
 const usage =
-    \\usage: endgame [pool] [tier=4096] [samples=200] [seed=1] [weights=ai/solver/nn_weights.bin]
+    \\usage: endgame [pool] [tier=4096] [samples=200] [seed=1] [weights=ai/solver/nn_weights.bin] [strategy=baseline]
     \\
     \\  pool     a risk/shard dump (default /tmp/game2048-risk-v2.dmp)
     \\  tier     exact max tile of the start boards: 1024, 2048, 4096 (or 8192 = "8192 or deeper")
@@ -37,7 +37,13 @@ const Options = struct {
     samples: usize = 200,
     seed: u64 = 1,
     weights: []const u8 = "ai/solver/nn_weights.bin",
+    /// First-move rule: `baseline` lets the 2-ply search pick; the others override the FIRST move
+    /// from the start board and then continue with the baseline policy (same spawn stream), so the
+    /// paired difference is that one choice.
+    strategy: Strategy = .baseline,
 };
+
+const Strategy = enum { baseline, corner, smooth, young };
 
 fn levelOf(tile: core.Tile) u8 {
     return if (tile == 0) 0 else @intCast(@ctz(tile));
@@ -191,12 +197,51 @@ const Outcome = struct {
     v: f64,
 };
 
+/// The first move a fixed rule picks from `board`, ranked by its afterstate (slide only, no spawn):
+/// `corner` prefers a cornered max, `smooth` the lowest roughness, `young` the lowest second tile.
+fn ruleDir(board: Board, which: Strategy, vfn: nn.Value, cache: *nn.ValueCache, stats: *nn.Stats) ?Direction {
+    var best: ?Direction = null;
+    var best_key: [3]i32 = .{ std.math.minInt(i32), std.math.minInt(i32), std.math.minInt(i32) };
+    for ([_]Direction{ .up, .left, .down, .right }) |d| {
+        var next = core.GameState{ .board = board };
+        const moved = next.slide(d);
+        if (!moved.changed) continue;
+        const after = next.board;
+        var key: [3]i32 = undefined;
+        switch (which) {
+            .baseline => unreachable,
+            .corner => key = .{ cornerMax(after), -@as(i32, roughness(after)), -@as(i32, secondLevel(after)) },
+            .smooth => key = .{ -@as(i32, roughness(after)), cornerMax(after), -@as(i32, secondLevel(after)) },
+            .young => key = .{ -@as(i32, secondLevel(after)), -@as(i32, roughness(after)), cornerMax(after) },
+        }
+        if (best == null or std.mem.order(i32, &key, &best_key) == .gt) {
+            best = d;
+            best_key = key;
+        }
+    }
+    _ = vfn;
+    _ = cache;
+    _ = stats;
+    return best;
+}
+
 fn playFromBoard(vfn: nn.Value, board: Board, seed: u64) Outcome {
+    return playFromBoardStrategy(vfn, board, seed, .baseline);
+}
+
+fn playFromBoardStrategy(vfn: nn.Value, board: Board, seed: u64, strategy: Strategy) Outcome {
     var prng = std.Random.DefaultPrng.init(seed);
     var state = core.GameState{ .board = board, .score = 0 };
     var cache: nn.ValueCache = .{};
     var stats: nn.Stats = .{};
     var moves: u32 = 0;
+    if (strategy != .baseline) {
+        if (nn.bestMoveWithCacheValueOpts(vfn, state, .deep, &stats, &cache, .{}) == null) return .{ .score = 0, .moves = 0, .final_max = core.maxTile(state.board), .v = 0 };
+        if (ruleDir(board, strategy, vfn, &cache, &stats)) |d| {
+            _ = state.move(d, prng.random());
+            moves += 1;
+        }
+    }
     var vcache: nn.Cache = .{};
     const v = nn.forward(vfn.single, board, &vcache);
     while (true) {
@@ -227,6 +272,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     };
     if (args.next()) |t| opts.weights = t;
+    if (args.next()) |t| {
+        opts.strategy = std.meta.stringToEnum(Strategy, t) orelse {
+            std.debug.print("{s}\n{s}\n", .{ usage, "strategy must be baseline, corner, smooth or young" });
+            return;
+        };
+    }
 
     var dump: nn.Dump = .{};
     try dump.load(init.io, allocator, opts.pool);
@@ -251,11 +302,11 @@ pub fn main(init: std.process.Init) !void {
     // threads per game, which is wrong when games themselves are the unit of parallelism.
     nn.root_pool_enabled = false;
     const outcomes = try allocator.alloc(Outcome, n_take);
-    const Ctx = struct { vfn: nn.Value, boards: []const Board, found: usize, n_take: usize, seed: u64 };
-    parallel.map(Outcome, outcomes, Ctx{ .vfn = vfn, .boards = boards, .found = found, .n_take = n_take, .seed = opts.seed }, struct {
+    const Ctx = struct { vfn: nn.Value, boards: []const Board, found: usize, n_take: usize, seed: u64, strategy: Strategy };
+    parallel.map(Outcome, outcomes, Ctx{ .vfn = vfn, .boards = boards, .found = found, .n_take = n_take, .seed = opts.seed, .strategy = opts.strategy }, struct {
         fn f(c: Ctx, k: usize) Outcome {
             const idx = (k * c.found) / c.n_take;
-            return playFromBoard(c.vfn, c.boards[idx], c.seed + @as(u64, @intCast(k)));
+            return playFromBoardStrategy(c.vfn, c.boards[idx], c.seed + @as(u64, @intCast(k)), c.strategy);
         }
     }.f);
     for (outcomes, 0..) |o, k| {
