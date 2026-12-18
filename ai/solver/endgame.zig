@@ -46,7 +46,7 @@ const Options = struct {
     mode: nn.Mode = .deep,
 };
 
-const Strategy = enum { baseline, corner, smooth, young };
+const Strategy = enum { baseline, corner, smooth, young, corner4, corner4share };
 
 /// Leaf multiplier for the search (#501), from GAME2048_LEAF_SCALE; 1 is the plain net value.
 var leaf_scale: f64 = 1.0;
@@ -82,6 +82,24 @@ fn legalMoves(board: Board) u8 {
         if (state.slide(d).changed) n += 1;
     }
     return n;
+}
+
+/// The largest level sum over the four 2x2 corner blocks (the "collect the big tiles in the corner
+/// four cells" shape the user asked about).
+fn cornerBlock(board: Board) u8 {
+    const blocks = [_][4]usize{
+        .{ 0, 1, 4, 5 }, // top-left
+        .{ 2, 3, 6, 7 }, // top-right
+        .{ 8, 9, 12, 13 }, // bottom-left
+        .{ 10, 11, 14, 15 }, // bottom-right
+    };
+    var best: u8 = 0;
+    for (blocks) |cells| {
+        var s: u8 = 0;
+        for (cells) |cell| s += levelOf(board[cell / 4][cell % 4]);
+        if (s > best) best = s;
+    }
+    return best;
 }
 
 /// 1 when the largest tile sits in a corner.
@@ -219,6 +237,14 @@ fn ruleDir(board: Board, which: Strategy, vfn: nn.Value, cache: *nn.ValueCache, 
             .corner => key = .{ cornerMax(after), -@as(i32, roughness(after)), -@as(i32, secondLevel(after)) },
             .smooth => key = .{ -@as(i32, roughness(after)), cornerMax(after), -@as(i32, secondLevel(after)) },
             .young => key = .{ -@as(i32, secondLevel(after)), -@as(i32, roughness(after)), cornerMax(after) },
+            // "collect the big tiles in the corner four cells": the level sum of the best corner 2x2
+            // block (corner4), or its share of the board's mass (corner4share), then smoothness.
+            .corner4 => key = .{ cornerBlock(after), -@as(i32, roughness(after)), cornerMax(after) },
+            .corner4share => key = .{
+                @intCast(@as(u32, cornerBlock(after)) * 100 / @max(1, sumLevel(after))),
+                -@as(i32, roughness(after)),
+                cornerMax(after),
+            },
         }
         if (best == null or std.mem.order(i32, &key, &best_key) == .gt) {
             best = d;
