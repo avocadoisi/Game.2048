@@ -4965,3 +4965,48 @@ first-move ルールで測った。
 2-ply は 93% で同じ手を選び、差の出た 7% でもわずかに上。**角 2×2 への集中は 2-ply が既に
 選んでいる**。有意な形の特徴は依然として「最大タイルが角（1 セル）」「全体の滑らかさ」
 「質量の少なさ」で、角 2×2 の質量そのものではない。
+
+## 2026-12-20: フルゲーム計器の総当たり — 採用レシピ（排他規約 + 7,000 局 × 12 seed soup）は全軸の山（#499）
+
+出荷後（2026-12-18）に full-game 計器（12 seed soup、`EVAL_RUNG=0`、2 tape 29000/29320、320 局/tape、
+control 153,309.4）で残っていたノブを総当たりした。**採用レシピが変わっていない**ことと、両側を
+挟んで閉じた軸の一覧が結論。
+
+| 軸 | 変更 | 結果（control 153,309.4） |
+| --- | --- | ---: |
+| deep 段の重み | 2048 寄り `2,1,1`（`GAME2048_RISK_WEIGHTS`、attempt `ae99fc6`） | −1,966（reach8192 −13、gate 失敗） |
+| deep 段 | 4096+ のみに絞る（既報 #537、未使用 seed） | −2,723 |
+| mid 半分 | deeper のみ `0,1`（選択 seed +503）→ fresh seed 53..64 | **−3,856** / −2,161（shallow のみ） |
+| mid バンド | 6..8 空きで再録（`GAME2048_MID_EMPTIES=6`） | −1,613（reach −12） |
+| mid バンド | max tile 4096 に拡大（`GAME2048_MID_TILE=4096`） | −3,303（reach −12） |
+| lr スケジュール | 床 0 / 5% / 20%（`GAME2048_LR_END=0` / `=0.05` / `=0.2`） | −2,068（reach −12）/ −1,122 / −1,554 |
+| 層別 lr | 第 1 層のみ ×2 / ×0.5（`GAME2048_W1_LR_MULT`、attempt `0611931`） | −631 / **−2,244** |
+| batch | `par` batch 4 / 8（`CANDIDATE_BATCH`、scale 2） | −347（reach −12）/ −978 |
+| batch 汎化 | `par` の merged scale 4（`CANDIDATE_SCALE=4`） | −1,135（reach −14） |
+| 学習経路 | serial 最適 lr 3e-5（`measure.sh` の `*_PAR=0`、2 tape・fresh seed で再確認） | 選択 +19 → **−1,947**（fresh） |
+| 空き重み | `GAME2048_TAIL_ALPHA=1`（+133）→ fresh 検証 | **−2,125** |
+| 空き重み | 等ステップ質量 α=2 + lr 1.16e-4 | −1,105 |
+| tile 重み | 等ステップ質量 `GAME2048_TILE_ALPHA=0.5` + lr 1.955e-4（+666）→ fresh 検証 | **−1,907**（commit `f459fa1`、既定 0） |
+| 損失形状 | Huber δ=1（`GAME2048_HUBER_DELTA`、attempt `b81d6ec`） | **42,345**（reach4096 421/640 崩壊） |
+| target | 修正版・排他の期待 spawn（env 未配線バグ + 報酬二重計上を修正、attempt `ba0238a`） | −2,809（5.4 倍コスト） |
+| target | MC mix 50%（`GAME2048_MC_MIX`、attempt `f32556d`） | 18,708（崩壊、#417 も close） |
+| target | off-policy afterstate 更新・等ステップ質量（`GAME2048_OFFPOLICY=0.5` + lr 1.2e-4） | 52,662（崩壊） |
+| soup 設計 | 16 seed × 5,250 局（総 84,000 局固定） | −2,315 |
+| soup 設計 | 同梱 soup からの低 lr ポリッシュ（12 seed × 1,000 局 @ 3e-5） | −919（reach −14） |
+| pool 方策 | deep pool を同梱 soup（`b80add8d`）から再録（sha `73354ea5…`） | −68、fresh −52（tie、分布は動くが性能は不変） |
+
+- **fresh seed での検証を必須にした**: 選択 seed 29..40 の ±500 級の正読みは 6 連続で fresh seed
+  53..64 で負に反転した（+133→−2,125、+503→−3,856、+19→−1,947、+666→−1,907 など）。
+  2-tape の stderr ±1.3k では +700 は判定不能。
+- **レプリケーション**: 採用レシピ（排他 + 7,000 局）のオリジナル（inclusive 5,000 局）に対する
+  利得は、未使用 seed 3 組で +4,815（53..64）/ +4,720（77..88）/ **+4,085（89..100、未使用 tape
+  29640/29960）** と一貫。出荷 soup の control 出力は同梱 net `b80add8d…` とバイト一致。
+- **pool の運用**: macOS の `/tmp` 掃除で `/tmp/game2048-risk-v2.dmp` が消えた。control cache の
+  `material` の `dump_sha256` を手掛かりに、pre-ship net `fc7655f5` からの
+  `riskdump 1,000 局 / lr 0 / seed 1` で**完全一致（f0801cb1…）で復元可能**と確認。
+  両 pool のバックアップは `.auto/pools/`（gitignored）に置いた。
+- **残した opt-in ノブ**（既定で bit-identical）: `GAME2048_TAIL_ALPHA`（commit `4ff9d25`）、
+  `GAME2048_TILE_ALPHA` / `tileLevel`（commit `f459fa1`）。harness 側は `measure.sh` に
+  `CONTROL_SCALE` / `CANDIDATE_SCALE` / `CONTROL_PAR` / `CANDIDATE_PAR`（既定は `par` / 2、既存
+  control cache の argv 不変）。serial の argv は `- <dump> <restart>`（arg 12 は restart であって
+  batch_scale ではない）。
