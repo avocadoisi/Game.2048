@@ -1653,6 +1653,14 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
     // `GAME2048_TAIL_ALPHA=<a>` (#232, never screened on the full-game instrument): multiply each
     // per-move TD step by `1 + a * (15 - empties) / 15`, so the near-full boards the 8192 rate is
     // decided on take up to `1 + a` times the step. `0` (the default) is bit-identical.
+    // `GAME2048_TILE_ALPHA=<a>` (#499): multiply each per-move TD step by `1 + a * tileLevel`
+    // (0 up to max tile 2048, 1 at 4096, 2 at 8192+), tilting the step toward the endgame tiles.
+    // `0` (the default) is bit-identical.
+    if (map.get("GAME2048_TILE_ALPHA")) |text| {
+        const alpha = try envFloat("GAME2048_TILE_ALPHA", "a number in [0, 8]", text, "");
+        try envRange("GAME2048_TILE_ALPHA must be in [0, 8], got {d}\n", alpha >= 0 and alpha <= 8, .{alpha});
+        opts.tile_alpha = alpha;
+    }
     if (map.get("GAME2048_TAIL_ALPHA")) |text| {
         const alpha = try envFloat("GAME2048_TAIL_ALPHA", "a number in [0, 8]", text, "");
         try envRange("GAME2048_TAIL_ALPHA must be in [0, 8], got {d}\n", alpha >= 0 and alpha <= 8, .{alpha});

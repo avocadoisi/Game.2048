@@ -3390,6 +3390,11 @@ pub const Options = struct {
     /// per-sample loss weight *is* an `lr` multiplier, so this scales the step (`1 + alpha` at 0 empties,
     /// 1 at 15) instead of touching the loss.
     tail_alpha: f64 = 0,
+    /// Weight each per-move sample by the tile it is training on: `1 + tile_alpha * level` where
+    /// `level` is 0 up to max tile 2048, 1 at 4096 and 2 at 8192+ (capped). At equal total step
+    /// mass (`lr / mean_weight`) this tilts the update toward the endgame states where the score
+    /// is won; 0 (the default) keeps every older seed bit-identical.
+    tile_alpha: f64 = 0,
     /// Ceiling on the TD target, in `reward_scale` units (0 = off). TD(0) with function approximation
     /// has no fixed point when the bootstrapped value runs away, and the 128/32 net did exactly that on
     /// training seed 2 (|w| 1e86, 6,334 NaN between 100,000 and 300,000 games). A score is bounded by
@@ -3583,7 +3588,7 @@ fn expectedSpawnIsPlainTd1(opts: Options) bool {
         // policy and recording
         opts.selfplay == .greedy1 and !opts.dump_record and !opts.risk_dump_record and
         opts.explore == 0 and opts.warm_open == 0 and opts.sample == null and !opts.symmetry and
-        !opts.sym_batch and !opts.midgame and !opts.midmix and opts.tail_alpha == 0 and
+        !opts.sym_batch and !opts.midgame and !opts.midmix and opts.tail_alpha == 0 and opts.tile_alpha == 0 and
         opts.clamp == 0 and opts.grad_clip == 0 and opts.step_clip == 0 and opts.adam == null and
         opts.risk_weight == 0 and opts.corner_weight == 0 and opts.rerank == null and
         opts.omit_leaf_reward == false and opts.sym_leaf == false and opts.sweep_lambda == 0;
@@ -4797,12 +4802,27 @@ fn clampTarget(target: f64, opts: Options) f64 {
     return std.math.clamp(target, -opts.clamp, opts.clamp);
 }
 
+/// The tile level of a board for `Options.tile_alpha`: 0 up to a max tile of 2048, 1 at 4096,
+/// 2 at 8192 or more (capped).
+pub fn tileLevel(board: Board) f64 {
+    const max = core.maxTile(board);
+    if (max <= 2048) return 0;
+    const lg = std.math.log2_int(core.Tile, max);
+    return @min(@max(@as(f64, @floatFromInt(lg)) - 11, 0), 2);
+}
+
 /// The step size of one per-move TD sample: `lr` itself, or up to `lr * (1 + tail_alpha)` when the
-/// board the target bootstrapped from is nearly full. Exact SGD loss weighting, see `Options.tail_alpha`.
+/// board the target bootstrapped from is nearly full, times the tile weighting `1 + tile_alpha *
+/// tileLevel(board)`. Exact SGD loss weighting, see `Options.tail_alpha` / `Options.tile_alpha`.
 pub fn tailWeight(opts: Options, board: Board, lr: f64) f64 {
-    if (opts.tail_alpha <= 0) return lr;
-    const empty: f64 = @floatFromInt(core.countEmpty(board));
-    return lr * (1 + opts.tail_alpha * (15 - empty) / 15);
+    if (opts.tail_alpha <= 0 and opts.tile_alpha <= 0) return lr;
+    var w: f64 = 1;
+    if (opts.tail_alpha > 0) {
+        const empty: f64 = @floatFromInt(core.countEmpty(board));
+        w += opts.tail_alpha * (15 - empty) / 15;
+    }
+    if (opts.tile_alpha > 0) w += opts.tile_alpha * tileLevel(board);
+    return lr * w;
 }
 
 /// Empty-cell potential `Phi(board) = shape_c * countEmpty(board) / 15`: 0 on a full board,
@@ -6642,6 +6662,28 @@ test "train step matches the numerical gradient" {
         const analytic = old[idx] - new[idx];
         try std.testing.expectApproxEqAbs(numeric, analytic, 1e-5);
     }
+}
+
+test "the tile step weighting ramps over 4096..8192+ and 0 is the plain step (#499)" {
+    var low: Board = @splat(@splat(2));
+    low[0][0] = 2048;
+    var mid = low;
+    mid[0][0] = 4096;
+    var high = low;
+    high[0][0] = 8192;
+    var huge = low;
+    huge[0][0] = 16384;
+    try std.testing.expectEqual(@as(f64, 0), tileLevel(low));
+    try std.testing.expectEqual(@as(f64, 1), tileLevel(mid));
+    try std.testing.expectEqual(@as(f64, 2), tileLevel(high));
+    try std.testing.expectEqual(@as(f64, 2), tileLevel(huge));
+    try std.testing.expectEqual(@as(f64, 0.01), tailWeight(.{}, low, 0.01));
+    try std.testing.expectEqual(@as(f64, 0.01), tailWeight(.{ .tile_alpha = 0.5 }, low, 0.01));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.015), tailWeight(.{ .tile_alpha = 0.5 }, mid, 0.01), 1e-15);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.02), tailWeight(.{ .tile_alpha = 0.5 }, high, 0.01), 1e-15);
+    // The two weightings compose multiplicatively into their sum of shifts.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.01 * (1 + 0.5 * (15.0 - 0.0) / 15.0 + 0.5 * 2.0)), tailWeight(.{ .tile_alpha = 0.5, .tail_alpha = 0.5 }, high, 0.01), 1e-15);
+    try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .tile_alpha = 0.5 }));
 }
 
 test "one training step reduces loss on a fixed sample" {
