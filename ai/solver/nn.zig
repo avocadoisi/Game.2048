@@ -730,6 +730,10 @@ pub fn stageOfEmpties(empties: usize) usize {
 /// default.
 /// Two nets averaged at a leaf (#361). Each forward runs its own net, so the leaf costs twice as
 /// much as `.single`; the buffers are thread-local, so the value stays a pure function of the board.
+/// The mean value of several f32 nets, for the ensemble-vs-soup measurement (#499): the function
+/// ensemble of the soup's members, evaluated through the same f32 path the shipped net uses.
+pub const Ens32 = struct { nets: []const *const Net32 };
+
 pub const Pair = struct { a: *const Net, b: *const Net };
 
 /// The same pair for the f32 weight path (the shipped default, `-Dnn-f32`), so the ensemble does not
@@ -745,6 +749,7 @@ pub const Value = union(enum) {
     tail_head32: *const TailHead32,
     pair: *const Pair,
     pair32: *const Pair32,
+    ens32: *const Ens32,
 };
 
 threadlocal var pair_cache_a: Cache = undefined;
@@ -762,6 +767,11 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
         .tail_head32 => |tail| tail.forward(board),
         .pair => |p| 0.5 * (forward(p.a, board, &pair_cache_a) + forward(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardF32(p.a, board) + forwardF32(p.b, board)),
+        .ens32 => |e| blk: {
+            var sum: f64 = 0;
+            for (e.nets) |n| sum += forwardF32(n, board);
+            break :blk sum / @as(f64, @floatFromInt(e.nets.len));
+        },
     };
 }
 
@@ -1313,6 +1323,11 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
         .tail_head32 => |tail| tail.forwardLeaf(board, cache),
         .pair => |p| 0.5 * (forwardLeaf(p.a, board, &pair_cache_a) + forwardLeaf(p.b, board, &pair_cache_b)),
         .pair32 => |p| 0.5 * (forwardLeafF32(p.a, board, &pair_cache_a) + forwardLeafF32(p.b, board, &pair_cache_b)),
+        .ens32 => |e| blk: {
+            var sum: f64 = 0;
+            for (e.nets) |n| sum += forwardLeafF32(n, board, cache);
+            break :blk sum / @as(f64, @floatFromInt(e.nets.len));
+        },
         else => valueAt(vfn, board, cache),
     };
 }
@@ -6684,6 +6699,23 @@ test "the tile step weighting ramps over 4096..8192+ and 0 is the plain step (#4
     // The two weightings compose multiplicatively into their sum of shifts.
     try std.testing.expectApproxEqAbs(@as(f64, 0.01 * (1 + 0.5 * (15.0 - 0.0) / 15.0 + 0.5 * 2.0)), tailWeight(.{ .tile_alpha = 0.5, .tail_alpha = 0.5 }, high, 0.01), 1e-15);
     try std.testing.expectError(error.ExpectedSpawnRequiresPlainTd1, validateOptions(.{ .expected_spawn = true, .tile_alpha = 0.5 }));
+}
+
+test "the f32 ensemble value is the mean of its nets (#499)" {
+    var prng = std.Random.DefaultPrng.init(77);
+    var a = Net.init(prng.random());
+    var b = Net.init(prng.random());
+    const a32 = toF32(&a);
+    const b32 = toF32(&b);
+    var ptrs = [_]*const Net32{ &a32, &b32 };
+    const ens: Ens32 = .{ .nets = &ptrs };
+    const got = valueAt(.{ .ens32 = &ens }, sample_board, undefined);
+    const want = 0.5 * (forwardF32(&a32, sample_board) + forwardF32(&b32, sample_board));
+    try std.testing.expectApproxEqAbs(want, got, 1e-12);
+    const single = valueAt(.{ .f32 = &a32 }, sample_board, undefined);
+    try std.testing.expectApproxEqAbs(forwardF32(&a32, sample_board), single, 1e-12);
+    _ = &a;
+    _ = &b;
 }
 
 test "one training step reduces loss on a fixed sample" {

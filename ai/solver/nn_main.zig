@@ -2445,7 +2445,35 @@ pub fn main(init: std.process.Init) !void {
     // hands the shipped policies (`-Dnn-f32`). Measuring anything else would measure unused code.
     var net32: nn.Net32 = undefined;
     var tail_head32: nn.TailHead32 = undefined;
-    const eval_value: nn.Value = if (spec.staged)
+    // `GAME2048_ENSEMBLE=<comma list of weight files>` (#499): evaluate the *function ensemble*
+    // (mean of the nets' f32 values) instead of the single weights file, so the 12 fine-tune
+    // members can be compared against their weight soup. Eval only; never set by training paths.
+    var ens_storage: [16]*const nn.Net32 = undefined;
+    var ens_len: usize = 0;
+    var ens_value: nn.Ens32 = .{ .nets = ens_storage[0..0] };
+    if (init.environ_map.get("GAME2048_ENSEMBLE")) |list| {
+        var ens_it = std.mem.splitScalar(u8, list, ',');
+        while (ens_it.next()) |ens_path| {
+            if (ens_path.len == 0) continue;
+            if (ens_len >= ens_storage.len) {
+                std.debug.print("GAME2048_ENSEMBLE takes at most {d} nets\n", .{ens_storage.len});
+                std.process.exit(1);
+            }
+            var ens_src: nn.Net = undefined;
+            nn.load(&ens_src, init.io, init.gpa, ens_path) catch {
+                std.debug.print("error: cannot load ensemble net {s}\n", .{ens_path});
+                std.process.exit(1);
+            };
+            const ens_f32 = try init.gpa.create(nn.Net32);
+            ens_f32.* = nn.toF32(&ens_src);
+            ens_storage[ens_len] = ens_f32;
+            ens_len += 1;
+        }
+        if (ens_len > 0) ens_value = .{ .nets = ens_storage[0..ens_len] };
+    }
+    const eval_value: nn.Value = if (ens_len > 0)
+        .{ .ens32 = &ens_value }
+    else if (spec.staged)
         .{ .staged = staged }
     else if (is_tail_model) blk: {
         if (comptime nn.f32_weights) {

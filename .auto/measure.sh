@@ -69,7 +69,7 @@ arm_eval_metrics() { # arm
 # shellcheck disable=SC2206 # the env and build-flag blocks expand to words (NAME=value, -Dword)
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_lr
+  local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_lr arm_scale arm_par_arg
   if [[ "$arm" == control ]]; then
     arm_share=${CONTROL_SHARE:-$share}
     arm_games=${CONTROL_GAMES:-$games}
@@ -77,6 +77,8 @@ arm_run() { # arm variant
     arm_restart=${CONTROL_RESTART:-70}
     arm_replay=${CONTROL_REPLAY:-30}
     arm_lr=${CONTROL_LR:-0.0003}
+    arm_scale=${CONTROL_SCALE:-2}
+    arm_par_arg=par; if [[ "${CONTROL_PAR:-1}" == 0 ]]; then arm_par_arg='-'; fi
     arm_build=${CONTROL_BUILD:-}
     arm_start=${CONTROL_START:-ai/solver/nn_weights.bin}
     arm_soup_start=${CONTROL_SOUP_START:-0}
@@ -91,6 +93,8 @@ arm_run() { # arm variant
     arm_restart=${CANDIDATE_RESTART:-70}
     arm_replay=${CANDIDATE_REPLAY:-30}
     arm_lr=${CANDIDATE_LR:-0.0003}
+    arm_scale=${CANDIDATE_SCALE:-2}
+    arm_par_arg=par; if [[ "${CANDIDATE_PAR:-1}" == 0 ]]; then arm_par_arg='-'; fi
     arm_build=${CANDIDATE_BUILD:-}
     arm_start=${CANDIDATE_START:-ai/solver/nn_weights.bin}
     arm_soup_start=${CANDIDATE_SOUP_START:-0}
@@ -166,7 +170,13 @@ arm_run() { # arm variant
       local pass_shallow=$shallow
       for ((pass = 1; pass <= passes; pass++)); do
         cmd_env=("${census_env[@]}" ${SPLIT_ENV:-} ${arm_env:-} GAME2048_BATCH_SIZE="$arm_batch" GAME2048_SHALLOW_DUMP="$pass_shallow" GAME2048_SHALLOW_PERCENT="$arm_share")
-        cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" 2 "$arm_restart")
+        # Serial (`-` par slot) has no batch_scale slot: the restart percent sits right after the
+        # dump path at arg 12 instead (#499).
+        if [[ $arm_par_arg == par ]]; then
+          cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" par "$pass_dump" "$arm_scale" "$arm_restart")
+        else
+          cmd_argv=(zig build nn -Doptimize=ReleaseFast -Dnn-simd ${arm_build:-} -- "$arm_games" 0 9000 "$arm_lr" 1 "$variant" "$arm_replay" "$target" "$seed" - "$pass_dump" "$arm_restart")
+        fi
         if [[ $phase == record ]]; then
           cc_material_add train_env "${cmd_env[@]}"
           cc_material_add train_argv "${cmd_argv[@]}"
@@ -226,6 +236,11 @@ arm_run() { # arm variant
     local rung_env=()
     if [[ "$eval_rung" != 0 ]]; then
       rung_env=(GAME2048_EVAL_RUNG="$eval_rung" GAME2048_EVAL_POOL="$dump")
+    fi
+    # Optional per-arm eval env (`CANDIDATE_ENSEMBLE`, #499): evaluate a function ensemble of the
+    # arm's member weight files instead of its soup, without touching the training command.
+    if [[ "$arm" == candidate && -n "${CANDIDATE_ENSEMBLE:-}" ]]; then
+      rung_env+=(GAME2048_ENSEMBLE="$CANDIDATE_ENSEMBLE")
     fi
     i=0
     for tape in $tapes; do
