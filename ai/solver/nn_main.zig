@@ -2524,6 +2524,9 @@ pub fn main(init: std.process.Init) !void {
                     // `leaf` is eval-only: rows 2 and 4 take its omit-leaf option, and row 4
                     // keeps its TT-off baseline from the table.
                     if (row.leaf_override) row_opts.omit_leaf_reward = c.opts.omit_leaf_reward;
+                    // Search-side env knobs (#501) apply to every eval row: `GAME2048_LEAF_SCALE`
+                    // arrives in `c.opts.leaf_scale` (default 1 = bit-identical).
+                    row_opts.leaf_scale = c.opts.leaf_scale;
                     break :blk nn.playValueOpts(c.vfn, prng.random(), row.mode, row_opts);
                 },
             };
