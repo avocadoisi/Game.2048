@@ -5014,3 +5014,28 @@ control 153,309.4）で残っていたノブを総当たりした。**採用レ�
   `CONTROL_SCALE` / `CANDIDATE_SCALE` / `CONTROL_PAR` / `CANDIDATE_PAR`（既定は `par` / 2、既存
   control cache の argv 不変）。serial の argv は `- <dump> <restart>`（arg 12 は restart であって
   batch_scale ではない）。
+
+## 2026-12-20: 探索側 — 2-ply のまま終盤だけ深く読む `phase_e3` / `phase_e4`（+3.9% / +12%、#501）
+
+既存の phase 行はどれも「2-ply の後に 3-ply を中盤（空き 5〜10 以下）から」で、
+**2-ply を維持したまま最後の空き ≤2 だけ 3-ply / 4-ply に上げる**行が無かった。深盤面サーベイ
+（#501: 空き 2 で 2-ply 48.5k → h4 99.6k）に基づき `Mode.phase_e3` / `phase_e4` を追加
+（空き ≥3: 2-ply full width、空き ≤2: 3-ply / 4-ply、cutoff 1e-2、node TT は深さ≥3 で既定 on）。
+eval 行 59/60、`measure.sh` に `CANDIDATE_EVAL_ROW` / `CANDIDATE_EVAL_ENV` を追加（commit `cb4f805`）。
+
+全ゲーム・同梱 net・同 seed の評価（40 局プローブは seed 29000..29039、本計測は 320 局または
+160 局）：
+
+| mode | 40 局プローブ | 本計測（seeds 29..40） | fresh seed 53..64 | 葉/手 | 時間/手 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `deep`（2-ply、現行） | 149,491.0 | 150,973.6（160 局） | 150,826.7（160 局） | 823 | 1x |
+| `phase_e3`（≤2 空きで 3-ply） | 158,699.0 | **159,117.4**（640 局、+5,808） | **159,649.9**（+6,009） | 1,951（2.4x） | 2.6x |
+| `phase_e4`（≤2 空きで 4-ply） | 173,518.8 | **169,233.0**（160 局、+18,259） | **168,293.1**（+17,466） | 9,819（11.9x） | ~15x |
+
+- **`phase_e3` は 2 つの seed 集合で +5.8k / +6.0k（+3.9%）**、`phase_e4` は **+18.3k / +17.5k（+12%）**。
+  同じ trained net・同じゲームなので探索だけの差（学習は不変）。
+- 費用対効果の階段: `deep` → `e3`（+3.9%、2.6 倍）→ `e4`（+12%、15 倍）。既存の `nn3`（deep3、
+  葉 ~22 倍・+13% 前後）や `nn3e`（phase_h4、3-ply 全面 + 4-ply 終盤）と比べ、`phase_e4` は
+  同等以上の点を安く取る候補。製品の既定ポリシー（`nn2` = deep 等）は変更せず、eval 行として opt-in。
+- 同様に `GAME2048_LEAF_SCALE` を eval 行へ配線して s=0.8 を screen したが、選択 seed +1,671 →
+  fresh seed −2,148 で不採用（s=1 が山）。
