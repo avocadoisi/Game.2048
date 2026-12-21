@@ -10,7 +10,7 @@ const instances = await Promise.all(Array.from({ length: 6 }, async () => (await
 const [serial, replica, ...branches] = instances;
 const text = (ptr, len) => new TextDecoder().decode(new Uint8Array(serial.memory.buffer, ptr, len));
 const algo = Array.from({ length: serial.algo_count() }, (_, i) => text(serial.algo_name(i), serial.algo_name_len(i))).indexOf(policy);
-assert.ok(algo >= 0 && (policy === "nn2" || policy === "nn3"), "unknown NN policy");
+assert.ok(algo >= 0 && ["nn2", "nn3", "nn2e3", "nn2e4"].includes(policy), "unknown NN policy");
 for (const wasm of [serial, replica]) wasm.init(Number(seed), 0);
 const board = (wasm) => Array.from(new Uint32Array(wasm.memory.buffer, wasm.board_ptr(), 16));
 let moves = 0;

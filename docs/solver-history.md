@@ -5070,3 +5070,7 @@ eval 行 59/60、`measure.sh` に `CANDIDATE_EVAL_ROW` / `CANDIDATE_EVAL_ENV` �
   nn2e3 3.43（中央値 2.01、p95 11.3、max 37）、nn2e4 17.38（中央値 2.11、p95 89.6、max 428）、
   nn3e 27.43（中央値 24.15）。e4 は 2-ply のままなので通常手は 2 ms 台、終盤だけ伸びる。
 - wasm 2,429,413 B（5 方針）。`wasm-smoke.mjs` / `wasm-root.test.mjs` / `gate.sh fast` 緑。
+- **ranking.json を現行 net で再生成**（`zig build ranking -- 8 5 1000` の 11 ranked 方針 + フィルタ実行の
+  nn2e3/nn2e4/nn3/nn3e、同じ seed 1000・8 run × 5 局、計 15 エントリ、score 降順）。静的ページの
+  score 詳細が新方針でも出る。ルート並列（worker 4 本）と serial の手一致を `wasm-root.test.mjs` /
+  `wasm-sequence.mjs` に nn2e3/nn2e4 を足して確認（nn2e4 100 手一致）。
