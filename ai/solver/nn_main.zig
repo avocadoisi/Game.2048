@@ -1173,6 +1173,10 @@ const all_rows = [_]EvalRow{
     // `deep3_mass` (#373) took 30% of the leaves off `deep3` for no measurable strength; the 4-ply
     // endgame row is the one that costs 20x a 2-ply move (#433), so the cut is tried on it too.
     .{ .name = "nn phase h4 + mass cutoff 0.05 (#433)", .spec = .{ .nn = .{ .mode = .phase_h4_mass } } },
+    // #501: cheap endgame depth. 2-ply everywhere (the shipped cost class), then 3-ply or 4-ply
+    // once 2 or fewer empty cells are left, where the tree is narrowest.
+    .{ .name = "nn 2-ply + end 3-ply (#501)", .spec = .{ .nn = .{ .mode = .phase_e3 } } },
+    .{ .name = "nn 2-ply + end 4-ply (#501)", .spec = .{ .nn = .{ .mode = .phase_e4 } } },
 };
 
 const Eval = struct {
@@ -2627,7 +2631,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 59), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 61), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -2654,6 +2658,12 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn phase h4 + post-8192 snake rerank 0.2 (#391)", all_rows[57].name);
     try std.testing.expectEqual(@as(core.Tile, 8192), all_rows[57].spec.nn.opts.rerank.?.min_max_tile);
     try std.testing.expectEqualStrings("nn phase h4 + mass cutoff 0.05 (#433)", all_rows[58].name);
+    try std.testing.expectEqualStrings("nn 2-ply + end 3-ply (#501)", all_rows[59].name);
+    try std.testing.expectEqual(@as(u8, 0), @as(u8, switch (all_rows[59].spec) {
+        .nn => |r| @backingInt(r.mode),
+        else => unreachable,
+    }) - @as(u8, @backingInt(nn.Mode.phase_e3)));
+    try std.testing.expectEqualStrings("nn 2-ply + end 4-ply (#501)", all_rows[60].name);
     try std.testing.expectEqual(nn.Mode.phase_h4_mass, all_rows[58].spec.nn.mode);
 }
 

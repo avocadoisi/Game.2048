@@ -2502,6 +2502,13 @@ pub const Mode = enum {
     /// left. The tree is small there, so the cut may be dropping the 4-tile branch that ends the game
     /// rather than the leaves it was meant to save (#137).
     phase_h4f,
+    /// 2-ply everywhere, then 3-ply once 2 or fewer empty cells are left (#501): the deep-start
+    /// survey showed the endgame is where depth pays (+16k for 3-ply over 2-ply), and the last 2
+    /// empty cells are where the branching is small enough to pay it cheaply.
+    phase_e3,
+    /// Same 2-ply start, 4-ply in the last 2 empty cells: the endgame ply `phase_h4` adds, without
+    /// its 3-ply midgame.
+    phase_e4,
     /// `phase_h4` with a tighter endgame cut (3e-3 instead of 1e-2), i.e. pruning less than `phase_h4`
     /// and more than `phase_h4f`: the same probe in the other direction (#137).
     phase_h4c3,
@@ -2596,6 +2603,14 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = full_width_cutoff },
     };
+    const phase_e3 = [_]Phase{
+        .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 3, .cutoff = deep3_cutoff },
+    };
+    const phase_e4 = [_]Phase{
+        .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
     const phase_h4c3 = [_]Phase{
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-3 },
@@ -2640,6 +2655,8 @@ fn schedule(mode: Mode) []const Phase {
         .phase_h2 => &phase_schedules.phase_h2,
         .phase_h3 => &phase_schedules.phase_h3,
         .phase_h4 => &phase_schedules.phase_h4,
+        .phase_e3 => &phase_schedules.phase_e3,
+        .phase_e4 => &phase_schedules.phase_e4,
         .phase_h4_mass => &phase_schedules.phase_h4_mass,
         .phase_h5 => &phase_schedules.phase_h5,
         .phase_h4f => &phase_schedules.phase_h4f,
@@ -2776,7 +2793,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2785,7 +2802,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -7132,7 +7149,7 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
+pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);
@@ -7335,6 +7352,17 @@ test "sample_min_depth 2 keeps the last spawn layer exact (#320)" {
     // a depth-2 chance node is inside the sample in both settings, but the layer below it is not
     try std.testing.expect(sampled.chance(mid_board, 2, 1) != plain.chance(mid_board, 2, 1));
     try std.testing.expect(last_full.chance(mid_board, 2, 1) != plain.chance(mid_board, 2, 1));
+}
+
+test "phase_e3 and phase_e4 keep 2-ply until 2 empty cells then deepen (#501)" {
+    const mid = boardWithEmpties(3);
+    const end = boardWithEmpties(2);
+    try std.testing.expectEqual(@as(u8, 2), phaseDepth(.phase_e3, mid).ply);
+    try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_e3, end).ply);
+    try std.testing.expectEqual(@as(u8, 2), phaseDepth(.phase_e4, mid).ply);
+    try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_e4, end).ply);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.01), phaseDepth(.phase_e3, end).cutoff, 1e-15);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.01), phaseDepth(.phase_e4, end).cutoff, 1e-15);
 }
 
 test "phase_h4 leaves the earlier schedules alone (#171)" {
