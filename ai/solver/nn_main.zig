@@ -1177,6 +1177,9 @@ const all_rows = [_]EvalRow{
     // once 2 or fewer empty cells are left, where the tree is narrowest.
     .{ .name = "nn 2-ply + end 3-ply (#501)", .spec = .{ .nn = .{ .mode = .phase_e3 } } },
     .{ .name = "nn 2-ply + end 4-ply (#501)", .spec = .{ .nn = .{ .mode = .phase_e4 } } },
+    .{ .name = "nn 2-ply + end 3-ply wide (#501)", .spec = .{ .nn = .{ .mode = .phase_e3w } } },
+    .{ .name = "nn 2-ply + end 4-ply narrow (#501)", .spec = .{ .nn = .{ .mode = .phase_e4n } } },
+    .{ .name = "nn 2-ply + end 3/4-ply stair (#501)", .spec = .{ .nn = .{ .mode = .phase_e34 } } },
 };
 
 const Eval = struct {
@@ -2631,7 +2634,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 61), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 64), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);

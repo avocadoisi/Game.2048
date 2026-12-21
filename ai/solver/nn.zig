@@ -2509,6 +2509,12 @@ pub const Mode = enum {
     /// Same 2-ply start, 4-ply in the last 2 empty cells: the endgame ply `phase_h4` adds, without
     /// its 3-ply midgame.
     phase_e4,
+    /// `phase_e3` one step wider: 2-ply down to 4 empty cells, then 3-ply (#501).
+    phase_e3w,
+    /// `phase_e4` one step narrower: 2-ply down to 2 empty cells, then 4-ply only at ≤1 (#501).
+    phase_e4n,
+    /// Staircase: 2-ply above 3 empties, 3-ply at exactly 3, and 4-ply at ≤2 (#501).
+    phase_e34,
     /// `phase_h4` with a tighter endgame cut (3e-3 instead of 1e-2), i.e. pruning less than `phase_h4`
     /// and more than `phase_h4f`: the same probe in the other direction (#137).
     phase_h4c3,
@@ -2611,6 +2617,19 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
     };
+    const phase_e3w = [_]Phase{
+        .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 3, .cutoff = deep3_cutoff },
+    };
+    const phase_e4n = [_]Phase{
+        .{ .min_empty = 2, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
+    const phase_e34 = [_]Phase{
+        .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
     const phase_h4c3 = [_]Phase{
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-3 },
@@ -2657,6 +2676,9 @@ fn schedule(mode: Mode) []const Phase {
         .phase_h4 => &phase_schedules.phase_h4,
         .phase_e3 => &phase_schedules.phase_e3,
         .phase_e4 => &phase_schedules.phase_e4,
+        .phase_e3w => &phase_schedules.phase_e3w,
+        .phase_e4n => &phase_schedules.phase_e4n,
+        .phase_e34 => &phase_schedules.phase_e34,
         .phase_h4_mass => &phase_schedules.phase_h4_mass,
         .phase_h5 => &phase_schedules.phase_h5,
         .phase_h4f => &phase_schedules.phase_h4f,
@@ -2793,7 +2815,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -2802,7 +2824,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -7149,7 +7171,7 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
+pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);
@@ -7363,6 +7385,20 @@ test "phase_e3 and phase_e4 keep 2-ply until 2 empty cells then deepen (#501)" {
     try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_e4, end).ply);
     try std.testing.expectApproxEqAbs(@as(f64, 0.01), phaseDepth(.phase_e3, end).cutoff, 1e-15);
     try std.testing.expectApproxEqAbs(@as(f64, 0.01), phaseDepth(.phase_e4, end).cutoff, 1e-15);
+}
+
+test "phase_e3w, phase_e4n and phase_e34 split the endgame at their thresholds (#501)" {
+    const three = boardWithEmpties(3);
+    const two = boardWithEmpties(2);
+    const one = boardWithEmpties(1);
+    const four = boardWithEmpties(4);
+    try std.testing.expectEqual(@as(u8, 2), phaseDepth(.phase_e3w, four).ply);
+    try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_e3w, three).ply);
+    try std.testing.expectEqual(@as(u8, 2), phaseDepth(.phase_e4n, two).ply);
+    try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_e4n, one).ply);
+    try std.testing.expectEqual(@as(u8, 2), phaseDepth(.phase_e34, four).ply);
+    try std.testing.expectEqual(@as(u8, 3), phaseDepth(.phase_e34, three).ply);
+    try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_e34, two).ply);
 }
 
 test "phase_h4 leaves the earlier schedules alone (#171)" {
