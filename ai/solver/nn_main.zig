@@ -1673,6 +1673,24 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
         try envRange("GAME2048_TAIL_ALPHA must be in [0, 8], got {d}\n", alpha >= 0 and alpha <= 8, .{alpha});
         opts.tail_alpha = alpha;
     }
+    // The line head's step (`-Dline-head` builds only): `GAME2048_LINE_LR=<s>` multiplies the per-move
+    // step the eight line entries take relative to the MLP's lr. Ignored when the build has no head.
+    if (comptime nn.line_head) {
+        if (map.get("GAME2048_LINE_LR")) |text| {
+            const scale = try envFloat("GAME2048_LINE_LR", "a number in [0, 1000]", text, "");
+            try envRange("GAME2048_LINE_LR must be in [0, 1000], got {d}\n", scale >= 0 and scale <= 1000, .{scale});
+            nn.line_lr_scale = scale;
+        }
+    }
+    // The relative input block's step (`-Drel-input` builds only): `GAME2048_REL_LR=<s>` multiplies
+    // the per-move step the new rows take relative to the MLP's lr.
+    if (comptime nn.rel_input) {
+        if (map.get("GAME2048_REL_LR")) |text| {
+            const scale = try envFloat("GAME2048_REL_LR", "a number in [0, 1000]", text, "");
+            try envRange("GAME2048_REL_LR must be in [0, 1000], got {d}\n", scale >= 0 and scale <= 1000, .{scale});
+            nn.rel_lr_scale = scale;
+        }
+    }
 }
 
 /// `GAME2048_TARGET_EVERY=N` (#489): refresh a frozen copy of the net every N merged batches and use it
@@ -2380,6 +2398,10 @@ pub fn main(init: std.process.Init) !void {
         // The start census (#414): silent unless `GAME2048_START_STATS=1`, and it names the shares the
         // recipe asked for, so a check compares the realization to the setting.
         nn.printStartStats(opts);
+        if (comptime nn.line_head) {
+            const ls = nn.lineTableStats(&net);
+            std.debug.print("line head: lr_scale={d} table rms={d:.4} max={d:.4}\n", .{ nn.line_lr_scale, ls.rms, ls.max });
+        }
         if (spec.popart != .none) std.debug.print("PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
             popart_state.mu,
             popart_state.variance(),

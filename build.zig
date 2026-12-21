@@ -25,6 +25,13 @@ pub fn build(b: *std.Build) void {
     // 256-input net and file format, 1..6 adds that many of `nn.featureNames` to the input layer.
     const feat_count = b.option(u32, "feat", "global board features 0..6 (default 0)") orelse 0;
     const nn_simd = b.option(bool, "nn-simd", "experiment with SIMD first-layer accumulation (#317)") orelse false;
+    // Shared row/column pattern table on the value output (a new board evaluation): 8 four-cell lines
+    // (4 rows + 4 columns) look up one 16^4 table, canonicalised under reversal. Off by default so the
+    // shipped net, file format and wasm build are unchanged; its own weight file carries the table.
+    const nn_line_head = b.option(bool, "line-head", "add the shared row/column pattern table head to the value net (default false)") orelse false;
+    // Level-relative input block: a second one-hot per cell over `max level - level` (empty = last
+    // row), so the layout of the top tiles is encoded independently of the absolute tile level.
+    const nn_rel_input = b.option(bool, "rel-input", "add the level-relative/top-tile layout input block to the value net (default false)") orelse false;
     // Leaky-ReLU slope for the value MLP. 0 (default) is the plain ReLU the shipped net was trained
     // with, so the default build and the weight files are unchanged; a positive slope keeps the
     // 32-wide second layer from dying, which is one candidate explanation for its capacity ceiling.
@@ -49,6 +56,8 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(u32, "h2", h2_width);
     width_opts.addOption(u32, "feat", feat_count);
     width_opts.addOption(bool, "simd", nn_simd);
+    width_opts.addOption(bool, "line_head", nn_line_head);
+    width_opts.addOption(bool, "rel_input", nn_rel_input);
     width_opts.addOption(f64, "leaky", nn_leaky);
     width_opts.addOption(bool, "f32_weights", nn_f32);
     width_opts.addOption(f64, "shaping", nn_shaping);
@@ -63,6 +72,8 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(u32, "h2", h2_width);
     wasm_width_opts.addOption(u32, "feat", feat_count);
     wasm_width_opts.addOption(bool, "simd", true);
+    wasm_width_opts.addOption(bool, "line_head", false);
+    wasm_width_opts.addOption(bool, "rel_input", false);
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", false);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);

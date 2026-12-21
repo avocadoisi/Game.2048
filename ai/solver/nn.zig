@@ -26,6 +26,29 @@ pub const simd_enabled = width.simd;
 /// weights file; `zig build nn -Dfeat=6` adds the first `feature_count` of `feature_all` as extra input rows
 /// (`Net.wf`), so the net need not learn empty-count/monotonicity from scratch.
 pub const feature_count: u32 = width.feat;
+/// Line head (`-Dline-head`, default off): a shared four-cell row/column pattern table added to the
+/// value output. 4 rows + 4 columns, one table of 16^4 entries indexed by the four cell levels, with
+/// each line canonicalised under reversal (min of the code and its reverse), so the factor is
+/// dihedral-symmetric by construction and shared across every position on the board. The default
+/// build has a zero-length table and every lookup below is compiled out.
+pub const line_head: bool = width.line_head;
+pub const line_len: usize = if (line_head) 1 << 16 else 0;
+const LineWeights = if (line_head) [line_len]f64 else [0]f64;
+const LineWeights32 = if (line_head) [line_len]f32 else [0]f32;
+const LineCodes = if (line_head) [8]usize else [0]usize;
+/// Set from `GAME2048_LINE_LR`: the line table's per-move step as a multiple of the MLP's lr.
+pub var line_lr_scale: f64 = 1.0;
+/// Level-relative input block (`-Drel-input`, default off): a second one-hot row per cell indexing
+/// the cell's level relative to the board's maximum tile (`max_level - level`), with every empty
+/// cell taking the last row. The absolute block stays: the two blocks are summed into the same first
+/// layer, so a warm start from the shipped net leaves the new rows zero and learns a level-invariant
+/// description of where the top tiles sit (including a corner block).
+pub const rel_input: bool = width.rel_input;
+const RelWeights = if (rel_input) [input_count][h1_size]f64 else [0]f64;
+const RelWeights32 = if (rel_input) [input_count][h1_size]f32 else [0]f32;
+const RelRows = if (rel_input) [core.BoardCellCount]usize else [0]usize;
+/// Set from `GAME2048_REL_LR`: the relative block's per-move step as a multiple of the MLP's lr.
+pub var rel_lr_scale: f64 = 1.0;
 /// Every feature is normalised to 0..1 so one learning rate serves all of them, in this order:
 /// empties, max level, monotonicity, smoothness, max tile in a corner, total level mass.
 pub const feature_all = 6;
@@ -109,6 +132,10 @@ pub const Net = extern struct {
     b3: f64,
     /// One row per global feature; zero width unless the build sets `-Dfeat`.
     wf: [feature_count][h1_size]f64,
+    /// The level-relative input block; zero length unless the build sets `-Drel-input`.
+    wrel: RelWeights,
+    /// The row/column pattern table; zero length unless the build sets `-Dline-head`.
+    line: LineWeights,
 
     pub fn init(rng: std.Random) Net {
         var net = std.mem.zeroes(Net);
@@ -188,11 +215,92 @@ pub const Cache = struct {
     out: f64 = 0,
     /// The global features of the same board (empty array unless the build sets `-Dfeat`).
     feat: [feature_count]f64 = undefined,
+    /// The eight canonical line codes of the same board (empty unless `-Dline-head`); `trainCapped`
+    /// reads them so one step updates every line the afterstate actually shows.
+    line_codes: LineCodes = undefined,
+    /// The active relative-level rows of the same board (empty unless `-Drel-input`).
+    rel_rows: RelRows = undefined,
 };
 
 pub fn levelOf(value: core.Tile) usize {
     if (value == 0) return 0;
     return @min(levels - 1, std.math.log2_int(core.Tile, value));
+}
+
+/// Four cell levels (0..15) packed into one 16-bit code, canonical under reversal.
+inline fn lineCode(a: usize, b: usize, c: usize, d: usize) usize {
+    const fwd = a | (b << 4) | (c << 8) | (d << 12);
+    const rev = d | (c << 4) | (b << 8) | (a << 12);
+    return @min(fwd, rev);
+}
+
+/// The board's eight lines: four rows then four columns, each canonical under reversal.
+inline fn lineCodes(board: Board) [8]usize {
+    var codes: [8]usize = undefined;
+    for (0..core.BoardSize) |i| {
+        codes[i] = lineCode(
+            levelOf(board[i][0]),
+            levelOf(board[i][1]),
+            levelOf(board[i][2]),
+            levelOf(board[i][3]),
+        );
+        codes[4 + i] = lineCode(
+            levelOf(board[0][i]),
+            levelOf(board[1][i]),
+            levelOf(board[2][i]),
+            levelOf(board[3][i]),
+        );
+    }
+    return codes;
+}
+
+inline fn lineSumF64(net: *const Net, board: Board) f64 {
+    var sum: f64 = 0;
+    for (lineCodes(board)) |code| sum += net.line[code];
+    return sum;
+}
+
+inline fn lineSumF32(net: *const Net32, board: Board) f32 {
+    var sum: f32 = 0;
+    for (lineCodes(board)) |code| sum += net.line[code];
+    return sum;
+}
+
+/// The board's maximum tile level (0 when empty).
+inline fn maxLevelOf(board: Board) usize {
+    var m: usize = 0;
+    for (0..core.BoardCellCount) |cell| {
+        m = @max(m, levelOf(board[cell / core.BoardSize][cell % core.BoardSize]));
+    }
+    return m;
+}
+
+/// The relative-level row of a cell: `max_level - level`, or the last row for an empty cell, so
+/// every cell activates exactly one row of the relative block.
+inline fn relRow(cell: usize, level: usize, max_level: usize) usize {
+    const rel = if (level == 0) levels - 1 else max_level - level;
+    return cell * levels + rel;
+}
+
+inline fn relRowsOf(board: Board) [core.BoardCellCount]usize {
+    const mx = maxLevelOf(board);
+    var rows: [core.BoardCellCount]usize = undefined;
+    for (0..core.BoardCellCount) |cell| {
+        rows[cell] = relRow(cell, levelOf(board[cell / core.BoardSize][cell % core.BoardSize]), mx);
+    }
+    return rows;
+}
+
+/// Root-mean-square and max of the line table (diagnostics for the training log).
+pub fn lineTableStats(net: *const Net) struct { rms: f64, max: f64 } {
+    if (comptime !line_head) return .{ .rms = 0, .max = 0 };
+    var sum2: f64 = 0;
+    var hi: f64 = 0;
+    for (net.line) |w| {
+        sum2 += w * w;
+        hi = @max(hi, @abs(w));
+    }
+    return .{ .rms = @sqrt(sum2 / @as(f64, @floatFromInt(line_len))), .max = hi };
 }
 
 /// The global features of `board`, in `feature_all` order, each in 0..1.
@@ -369,6 +477,16 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
             }
         },
     }
+    if (comptime rel_input) {
+        cache.rel_rows = relRowsOf(board);
+        for (cache.rel_rows) |row| {
+            if (comptime rows_mode != .scalar) {
+                accumulateRowsSimd(&cache.z1, &net.wrel[row]);
+            } else {
+                for (0..h1_size) |i| cache.z1[i] += net.wrel[row][i];
+            }
+        }
+    }
     if (comptime feature_count > 0) {
         cache.feat = features(board);
         for (cache.feat, 0..) |f, k| {
@@ -388,7 +506,7 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         }
     }
     if (comptime width.simd) {
-        if (comptime rows_mode != .leaf or feature_count != 0) {
+        if (comptime rows_mode != .leaf or feature_count != 0 or rel_input) {
             const V = @Vector(4, f64);
             var i: usize = 0;
             while (i + 4 <= h1_size) : (i += 4) {
@@ -419,6 +537,10 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         if (comptime dot_mode == .scalar) out += net.w3[j] * cache.a2[j];
     }
     if (comptime dot_mode != .scalar) out += dotSimd(&net.w3, &cache.a2);
+    if (comptime line_head) {
+        cache.line_codes = lineCodes(board);
+        for (cache.line_codes) |code| out += net.line[code];
+    }
     cache.out = out;
     return out;
 }
@@ -438,6 +560,12 @@ fn capStep(delta: f64, cap: f64) f64 {
 /// two places that apply a step, and both pass their `step_clip` here.
 pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
     const d = cache.out - target;
+    if (comptime line_head) {
+        if (d != 0 and line_lr_scale != 0) {
+            const rate = lr * d * line_lr_scale;
+            for (cache.line_codes) |code| net.line[code] -= rate;
+        }
+    }
     var dz2: [h2_size]f64 = undefined;
     var da1: [h1_size]f64 = undefined;
     if (comptime width.simd) {
@@ -540,6 +668,17 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
                     net.w1[row][i..][0..8].* = weight - delta;
                 }
             }
+            if (comptime rel_input) {
+                const rel_scale: V = @splat(rel_lr_scale);
+                for (cache.rel_rows) |row| {
+                    i = 0;
+                    while (i + 8 <= h1_size) : (i += 8) {
+                        const weight: V = net.wrel[row][i..][0..8].*;
+                        const delta: V = step[i..][0..8].*;
+                        net.wrel[row][i..][0..8].* = weight - delta * rel_scale;
+                    }
+                }
+            }
             if (comptime feature_count > 0) {
                 for (0..feature_count) |k| if (cache.feat[k] != 0) {
                     const scale: V = @splat(cache.feat[k]);
@@ -558,6 +697,9 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         const dz1 = actGrad(cache.z1[i], da1[i]);
         net.b1[i] -= capStep(lr * dz1, step_clip);
         for (cache.rows) |row| net.w1[row][i] -= capStep(lr * dz1, step_clip);
+        if (comptime rel_input) {
+            for (cache.rel_rows) |row| net.wrel[row][i] -= capStep(lr * dz1 * rel_lr_scale, step_clip);
+        }
         if (comptime feature_count > 0) {
             for (0..feature_count) |k| if (cache.feat[k] != 0) {
                 net.wf[k][i] -= capStep(lr * dz1 * cache.feat[k], step_clip);
@@ -5583,14 +5725,17 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     std.debug.assert(games >= 1 and games <= parallel.max_threads);
     // the priority buffer is cross-game state shared by pointer: batching it would be a data race
     std.debug.assert(opts.priority == null);
-    var units: [parallel.max_threads]BatchGame = undefined;
+    // The batch copies live on the heap: a `-Dline-head` Net carries a 512 KiB table and eight of
+    // them on the main stack overflow macOS's 8 MiB stack.
+    const units = std.heap.page_allocator.alloc(BatchGame, games) catch @panic("out of memory");
+    defer std.heap.page_allocator.free(units);
     // the per-game nets train with plain SGD; Adam acts once on the merged gradient below
     var thread_opts = opts;
     thread_opts.adam = null;
     // a batch applies one step: the per-game nets accumulate the gradient, and the merge below
     // caps that single step. Capping inside the games would cap 8 sub-steps instead of one.
     thread_opts.step_clip = 0;
-    parallel.map(BatchGame, units[0..games], BatchGameCtx{
+    parallel.map(BatchGame, units, BatchGameCtx{
         .net = net,
         .seed = seed,
         .first_game = first_game,
@@ -5606,7 +5751,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     var timed_out_score: u32 = 0;
     var timed_out_moves: u32 = 0;
     var timed_out_max_tile: core.Tile = 0;
-    for (units[0..games], 0..) |u, i| {
+    for (units, 0..) |u, i| {
         moves += u.moves;
         if (u.timed_out and timed_out_game == null) {
             timed_out_game = i;
@@ -5645,7 +5790,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
             }
             o.* = start + delta * scale;
         }
-        if (diag) |d| for (units[0..games]) |u| mergeDiag(d, &u.diag);
+        if (diag) |d| for (units) |u| mergeDiag(d, &u.diag);
         return outcome;
     }
     const start = net.*;
@@ -5670,7 +5815,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     } else if (opts.grad_clip > 0 or opts.step_clip > 0) {
         clipMergedDelta(out_w, start_w, opts);
     }
-    if (diag) |d| for (units[0..games]) |u| mergeDiag(d, &u.diag);
+    if (diag) |d| for (units) |u| mergeDiag(d, &u.diag);
     return outcome;
 }
 
@@ -5764,7 +5909,33 @@ fn fnv1a64(bytes: []const u8) u64 {
 pub threadlocal var parse_count: usize = 0;
 
 pub fn parse(bytes: []const u8) !Net {
+    var net: Net = undefined;
+    try parseInto(bytes, &net);
+    return net;
+}
+
+/// `parse` writing into the caller's slot: a `-Dline-head` Net is ~800 KiB, so returning one by value
+/// puts several copies on the 8 MiB main stack and crashes inside the loader.
+pub fn parseInto(bytes: []const u8, net: *Net) !void {
     parse_count += 1;
+    // A `-Dline-head` build also reads the plain MLP file (the shipped warm start) and leaves the
+    // table zero, so every candidate starts from exactly the control's value function.
+    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights);
+    if (comptime (line_head or rel_input)) {
+        if (bytes.len == plain_len) {
+            try checkVersionedHeader(bytes, file_magic, file_version, .{
+                .magic = error.BadWeightMagic,
+                .version = error.UnsupportedWeightVersion,
+                .endian = error.WrongWeightEndianness,
+            });
+            net.* = std.mem.zeroes(Net);
+            var r = blob.Reader.init(bytes[header_len..]);
+            const weights = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
+            const plain_weights = (plain_len - header_len) / @sizeOf(f64);
+            for (weights[0..plain_weights]) |*weight| weight.* = try r.readF64();
+            return;
+        }
+    }
     if (bytes.len != file_len) return error.WrongWeightFileSize;
     try checkVersionedHeader(bytes, file_magic, file_version, .{
         .magic = error.BadWeightMagic,
@@ -5772,7 +5943,7 @@ pub fn parse(bytes: []const u8) !Net {
         .endian = error.WrongWeightEndianness,
     });
     var r = blob.Reader.init(bytes[header_len..]);
-    return readWeights(&r);
+    for (std.mem.bytesAsSlice(f64, std.mem.asBytes(net))) |*weight| weight.* = try r.readF64();
 }
 
 pub fn save(net: *const Net, io: std.Io, path: []const u8) !void {
@@ -5783,7 +5954,7 @@ pub fn save(net: *const Net, io: std.Io, path: []const u8) !void {
 pub fn load(net: *Net, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(file_len + 1));
     defer gpa.free(bytes);
-    net.* = try parse(bytes);
+    try parseInto(bytes, net);
 }
 
 /// Source width the widen expansion reads by default: the shipped file's 128/32.
@@ -6118,6 +6289,8 @@ pub const Net32 = extern struct {
     w3: [h2_size]f32,
     b3: f32,
     wf: [feature_count][h1_size]f32,
+    wrel: RelWeights32,
+    line: LineWeights32,
 };
 
 /// f32 evaluation twin of `TailHead`; the base and terminal head are narrowed once when loaded.
@@ -6159,6 +6332,14 @@ pub fn toF32(net: *const Net) Net32 {
     for (0..feature_count) |k| for (0..h1_size) |i| {
         out.wf[k][i] = @floatCast(net.wf[k][i]);
     };
+    if (comptime rel_input) {
+        for (0..input_count) |r| for (0..h1_size) |i| {
+            out.wrel[r][i] = @floatCast(net.wrel[r][i]);
+        };
+    }
+    if (comptime line_head) {
+        for (0..line_len) |k| out.line[k] = @floatCast(net.line[k]);
+    }
     return out;
 }
 
@@ -6214,6 +6395,16 @@ fn forwardF32HeadImpl(net: *const Net32, board: Board, comptime simd: bool, w3: 
             for (0..h1_size) |i| z1[i] += net.w1[row][i];
         }
     }
+    if (comptime rel_input) {
+        const rows = relRowsOf(board);
+        for (rows) |row| {
+            if (comptime simd) {
+                accumulateRowsSimdF32(&z1, &net.wrel[row]);
+            } else {
+                for (0..h1_size) |i| z1[i] += net.wrel[row][i];
+            }
+        }
+    }
     if (comptime feature_count > 0) {
         const feat = features(board);
         for (feat, 0..) |f, k| {
@@ -6235,6 +6426,7 @@ fn forwardF32HeadImpl(net: *const Net32, board: Board, comptime simd: bool, w3: 
         }
         out += w3[j] * act32(z);
     }
+    if (comptime line_head) out += lineSumF32(net, board);
     return out;
 }
 
@@ -6350,7 +6542,7 @@ pub fn setPairLutTable(table: ?[]const f32) void {
 /// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
 /// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
 pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
-    if (pair_lut_table) |table| return forwardLeafF32PairLut(net, table, board);
+    if (comptime !rel_input) if (pair_lut_table) |table| return forwardLeafF32PairLut(net, table, board);
     return forwardLeafF32Head(net, board, cache, &net.w3, net.b3);
 }
 
@@ -6402,7 +6594,9 @@ pub fn forwardLeafF32PairLut(net: *const Net32, table: []const f32, board: Board
         const z = (acc[0] + acc[1]) + (acc[2] + acc[3]);
         a1[c..][0..4].* = @max(z, @as(V, @splat(0)));
     }
-    return layer2LeafF32Head(net, &a1, &net.w3, net.b3);
+    var out = layer2LeafF32Head(net, &a1, &net.w3, net.b3);
+    if (comptime line_head) out += lineSumF32(net, board);
+    return out;
 }
 
 /// The table index of pair `pair`: the two cells' levels, low nibble first.
@@ -6425,26 +6619,37 @@ fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, compti
         cache.rows[cell] = cell * levels + levelOf(value);
     }
     var a1: [h1_size]f32 = undefined;
-    if (comptime feature_count == 0) {
+    if (comptime feature_count == 0 and !rel_input) {
         layer1LeafF32Into(net, &cache.rows, &a1, true);
     } else {
         var z1: [h1_size]f32 = undefined;
         layer1LeafF32(net, &cache.rows, &z1);
-        cache.feat = features(board);
-        for (cache.feat, 0..) |f, k| {
-            if (f == 0) continue;
-            const fk: f32 = @floatCast(f);
-            for (0..h1_size) |i| z1[i] += net.wf[k][i] * fk;
+        if (comptime rel_input) {
+            const rel_rows = relRowsOf(board);
+            for (rel_rows) |row| accumulateRowsSimdF32(&z1, &net.wrel[row]);
+        }
+        if (comptime feature_count > 0) {
+            cache.feat = features(board);
+            for (cache.feat, 0..) |f, k| {
+                if (f == 0) continue;
+                const fk: f32 = @floatCast(f);
+                for (0..h1_size) |i| z1[i] += net.wf[k][i] * fk;
+            }
         }
         for (0..h1_size) |i| a1[i] = act32(z1[i]);
     }
 
-    if (comptime batched) return layer2LeafF32Head(net, &a1, w3, b3);
+    if (comptime batched) {
+        var out = layer2LeafF32Head(net, &a1, w3, b3);
+        if (comptime line_head) out += lineSumF32(net, board);
+        return out;
+    }
     var out: f32 = b3;
     for (0..h2_size) |j| {
         const z = net.b2[j] + dotLeafF32(&net.w2[j], &a1);
         out += w3[j] * act32(z);
     }
+    if (comptime line_head) out += lineSumF32(net, board);
     return out;
 }
 
@@ -6666,6 +6871,32 @@ test "levelOf maps tiles to log2 levels and clamps large tiles" {
     try std.testing.expectEqual(@as(usize, 1), levelOf(2));
     try std.testing.expectEqual(@as(usize, 11), levelOf(2048));
     try std.testing.expectEqual(@as(usize, levels - 1), levelOf(65536));
+}
+
+test "a line code is canonical under reversal and the eight codes follow the board dihedral (#new)" {
+    try std.testing.expectEqual(lineCode(1, 2, 3, 4), lineCode(4, 3, 2, 1));
+    try std.testing.expect(lineCode(1, 2, 3, 4) < lineCode(2, 3, 4, 5));
+    const base = lineCodes(sample_board);
+    for (0..symmetry_count) |k| {
+        var got = lineCodes(transformBoard(k, sample_board));
+        var want = base;
+        std.mem.sort(usize, &got, {}, std.sort.asc(usize));
+        std.mem.sort(usize, &want, {}, std.sort.asc(usize));
+        try std.testing.expectEqualSlices(usize, &want, &got);
+    }
+}
+
+test "the line-head build keeps the plain MLP file readable and zero-fills the table (#new)" {
+    // The legacy MLP layout is the struct minus the trailing line table; `parse` accepts both.
+    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights);
+    const encoded = encode(&std.mem.zeroes(Net));
+    const loaded = try parse(encoded[0..@min(encoded.len, plain_len)]);
+    if (comptime line_head) {
+        for (loaded.line) |w| try std.testing.expectEqual(@as(f64, 0), w);
+    } else {
+        try std.testing.expectEqual(@as(usize, plain_len), encoded.len);
+        try std.testing.expectEqual(@as(f64, 0), loaded.b3);
+    }
 }
 
 test "same seed gives identical weights" {

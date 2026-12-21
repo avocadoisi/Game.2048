@@ -46,11 +46,14 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
     var handles: [max_threads]std.Thread = undefined;
     var spawned: usize = 0;
     switch (mode) {
+        // Every chunk runs on a spawned worker (16 MiB stack) rather than on the caller: a
+        // `-Dline-head` Net is ~800 KiB, and the caller's 8 MiB main stack cannot hold the batch
+        // frames. A spawn failure still falls back to running that chunk inline.
         .static => {
             const per = (n + threads - 1) / threads;
             var first: usize = 0;
-            while (first + per < n) : (first += per) {
-                const end = first + per;
+            while (first < n) : (first += per) {
+                const end = @min(first + per, n);
                 if (std.Thread.spawn(.{}, Work.run, .{ ctx, out[first..end], first })) |h| {
                     handles[spawned] = h;
                     spawned += 1;
@@ -58,17 +61,16 @@ pub fn map(comptime R: type, out: []R, ctx: anytype, comptime play: anytype) voi
                     Work.run(ctx, out[first..end], first);
                 }
             }
-            Work.run(ctx, out[first..n], first);
         },
         .dynamic => {
             var queue: Queue = .{ .ctx = ctx, .slots = out };
-            while (spawned < threads - 1) {
+            while (spawned < threads) {
                 if (std.Thread.spawn(.{}, Queue.run, .{&queue})) |h| {
                     handles[spawned] = h;
                     spawned += 1;
                 } else |_| break;
             }
-            queue.run();
+            if (spawned == 0) queue.run();
         },
     }
     for (handles[0..spawned]) |h| h.join();
