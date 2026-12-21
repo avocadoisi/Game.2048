@@ -1258420,3 +1258420,446 @@ tier 4096・400 盤面で `GAME2048_LEAF_SCALE`s を測った: 1.5 → −2,844 
 - 戦略: `endgame --strategy corner4` / `corner4share`（tier 4096・400 盤面、paired）:
   corner4 −1,060 ± 844、corner4share −740 ± 782（2-ply と違う手は 28〜29/400 = 7%）。
   **2-ply が既にその手を選んでいる**。
+
+## #499 フルゲーム計器: mid-depth pool を深い半分だけにするのは +503（run #544、ノイズ内）
+
+`GAME2048_SHALLOW_HALF=0,1`（max 1024..2048 / 空き 7..8 の deeper 半分だけを 30% 枠で引く）:
+candidate 153,812.2 vs control 153,309.4（フルゲーム 2 tape）。reach8192 も同じ。学習手数 −2.3%。
+**mid プールの半分の偏りは点数を動かさない**（±1.3k の内側）。run #536 を ignored にした
+（選択 seed で keep → 未使用 seed で −2,723、#537 で overturn 済みの値 153,851.9 が runner の
+best に残っていた）。
+
+## #499 フルゲーム計器: deep 段の重みを 2048 寄りに傾けると −1,966・reach8192 −13（run #545、gate 失敗）
+
+新ノブ `GAME2048_RISK_WEIGHTS`（既定 `1,1,1` は rng stream 不変、テスト付き）で `2,1,1`
+（deep 開始の半分を max 2048 に）: candidate 151,343.0 vs control 153,309.4、reach8192 588 vs 601
+（checks が >4/tapes で発火）、学習 moves +6.4%（2048 帯はゲームが長い）。
+**2048 帯を落とす（#537、−2,723）のも、増やす（#545、−1,966）のも負け** — 3 段 1:1:1 が両側の山。
+`GAME2048_RISK_WEIGHTS` は run #545 の試行（`git cherry-pick -n ae99fc6`）に残る（未採用）。
+
+## 運用メモ: `/tmp` の pool が macOS の掃除で消えた（2026-12-20、復元済み）
+
+`/tmp/game2048-risk-v2.dmp` が消えていて measure.sh が即 exit 1（`[[ -f "$dump" && -f "$shallow" ]]`）。
+control cache の `material` に `dump_sha256 f0801cb1…` が残っていたので、同梱レシピ（Dec 5 出荷 net
+`fc7655f5…` を `/tmp/risk-source.bin` に置く）で `riskdump 1,000 局 / lr 0 / seed 1` を録り直したところ
+**sha256 が完全一致**（`zig build nn -Doptimize=ReleaseFast -- 1000 0 9000 0 1 riskdump 30 /tmp/risk-source.bin 1 - <out>`）。
+復元手順: `cp /tmp/shipped-v1.bin /tmp/risk-source.bin`（= `git show 1615630:ai/solver/nn_weights.bin`）→
+上の riskdump。両 pool のバックアップを `.auto/pools/`（gitignored）に置いた:
+risk-v2 = `f0801cb1…`、shallow-both-v1 = `33d68dc9…`（そのままコピーで一致）。
+
+## #499 フルゲーム計器: MC target mix 50% は崩壊（18,708 vs 153,309、run #548）— closed
+
+`GAME2048_MC_MIX=0.5`（オンライン TD を `lr*0.5`、ゲーム終了後に ring の各 afterstate を
+「残り実測スコア `(final - score_at)/1000`」を目標に `lr*0.5` で 1 ステップ）: candidate **18,708.0**、
+reach4096 12/640、学習 moves 7.97M（−93.9%、即死）。MC 帰りの分散が大きすぎ、TD の 1/2 lr と合わせて
+価値が壊れる。`n-step`（−12k）と full-MC backward（崩壊）と同じ族の結論。
+実装（`Options.mc_mix`、`GAME2048_MC_MIX`、2050 テスト付き）は run #548 の試行
+（`git cherry-pick -n f32556d`）に残る（未採用）。これで **#417 も closed、未試バックログは空**。
+
+## #499 フルゲーム計器: 空き重み TD ステップ `GAME2048_TAIL_ALPHA=1` は fresh seed で −2,125（run #550）— closed
+
+選択 seed 29..40 では +133（153,442.2 vs 153,309.4、#549 で keep されたがノイズ内）。
+未使用 seed 53..64 では control 153,640.2 vs candidate **151,515.0**（−2,125）、reach8192 593 → 582 で
+gate 失敗。#549 の keep は overturn。機構: α=1 の重みは平均 ~1.5〜1.7 倍で、実質 lr を 1.5 倍したのと
+同じ（lr 6e-4 の −2.3k と整合）。相対重みの効果ではなく lr の効果だった。
+**#549 を ignored にして best を戻し、レシピは既定 tail_alpha=0**（`GAME2048_TAIL_ALPHA` パーサだけは
+default 0 の opt-in として残る、HEAD 4ff9d25）。
+
+## #499 フルゲーム計器: mid 半分 0,1 の fresh seed 検証は −3,856（run #551）— closed
+
+選択 seed 29..40 の +503 は運。未使用 seed 53..64: control 153,640.2 vs candidate 149,784.5、
+reach8192 593 → 581（gate 失敗）。**mid プールは 50:50 が山**（0,1 −3.9k、1,0 −2.2k、両側とも負け）。
+選択 seed での +500 級の読みは 2 連続で fresh seed で −2k〜−4k に反転した（tail_alpha +133→−2,125、
+shallow_half +503→−3,856）。**±1.3k の screen で +500 は判定に使わない**。
+
+## #499 フルゲーム計器: merged scale 4 は −1,135・reach8192 −14（run #552）— closed
+
+`CANDIDATE_SCALE=4`（arg 12、`par` の merged batch delta を 2 倍）: candidate 152,174.5 vs control
+153,309.4、reach8192 587 vs 601 で gate 失敗。兄弟キャンペーン（tail 計器、3 seed × 5,000 局）の
+scale 4 +1,862 はフルゲーム十二 seed soup では再現せず、逆に reach が落ちる。
+`measure.sh` に `CONTROL_SCALE` / `CANDIDATE_SCALE`（既定 2）を足した（control の argv は "2" のまま
+なので既存 cache は変わらない）。scale 軸は par では既定 2 のまま。
+
+## #499 フルゲーム計器: serial の arg 12 は batch_scale ではなく restart_percent（run #553 は 2% risk で走った）
+
+`par` の argv は `... par <dump> <batch_scale> <restart>`（arg 12=scale, 13=restart）だが、非 `par`
+（serial, arg 10=`-`）では batch_scale スロットが無く **arg 12 が restart_percent**
+（`parseRestartPercent`: `index = if (par) 13 else 12`）。#553 は par 用 argv をそのまま `-` に
+付け替えたので candidate が `riskmix:2`（deep 2% / opening 68%）で走り、148,628.4・training moves
+243M（+88%）・reach8192 571/640。census の `start_configured_risk 0.02` が露見させた。
+`measure.sh` を serial では `... - <dump> <restart>` を渡すように直した（par は不変）。
+兄弟キャンペーンの「直列 lr 3e-5」も同じ `... 2 70` の形だったので、あれは 2% risk の recipe の
+数値であり、70/30 の serial 比較ではない。
+
+## #499 フルゲーム計器: serial lr 3e-5 は par lr 3e-4 と同等（+19、run #554）
+
+正しい 70/30 の serial（`- <dump> 70`、lr 3e-5、12 seed soup、7,000 局）: candidate 153,328.5 vs
+control 153,309.4 で **+19（ノイズ以内の引き分け）**、reach gate 通過、arc8192 0.93 vs 0.92。
+学習 moves +6.3%、学習 CPU は 2 倍（単一コア 673 s vs par 322 s）。**par 3e-4 のまま**が実用上良い。
+runner は「best 153,038.6 超え」で keep 扱いだが、control 比では tie。fresh seed で確認する。
+
+## #499 フルゲーム計器: serial 3e-5 の fresh seed 検証は −1,947（run #555）— closed
+
+seed 53..64: control（par 3e-4、kept recipe）153,640.2 vs candidate（serial 3e-5）**151,693.5**、
+−1,947（reach は gate 内）。#554 の +19 は選択 seed の運。**par 3e-4 / scale 2 のまま**（serial は
+CPU も 2 倍なので不採用）。#554 の keep は overturn し ignored にする。
+
+## #499 フルゲーム計器: mid プールを 6..8 空きに広げると −1,613（run #556）— closed
+
+`GAME2048_MID_EMPTIES=6` で pre-ship net から mid pool を録り直し（`riskdump` 1,000 局 / lr 0 / seed 1、
+sha `7666c420…`、`.auto/pools/shallow-deep6-v1.dmp` に保存）、30% 枠に使うと
+candidate 151,696.0 vs control 153,309.4、reach8192 589 vs 601（gate 失敗）。
+古い 100-game screen の「deeper へ寄せると品質 +4%」はフルゲームでは出ない。mid band は 7..8 空きが山。
+
+## #499 フルゲーム計器: off-policy afterstate 更新は等ステップ質量でも崩壊（52,662、run #557）— 確定 close
+
+`GAME2048_OFFPOLICY=0.5` + lr 1.2e-4（取った手 1.2e-4、取らなかった 3 手 6e-5 ずつ = 合計 3e-4 で
+kept recipe と同じ更新質量）: candidate **52,662.3**、reach4096 356/640、reach8192 4/640、training
+moves 16.4M（−87.3%、即死）。scale 1.0 の崩壊は lr のせいではなく、**取らなかった手の afterstate を
+その spawn+貪欲続行の target で訓練すること自体が価値を壊す**（探索がその afterstate を読むたびに
+自励的にずれる）。`Options.offpolicy_scale` / `GAME2048_OFFPOLICY` は既定 0 の opt-in のまま。
+
+## #499 フルゲーム計器: mid バンドの max tile を 4096 まで広げると −3,303（run #558）— closed
+
+`GAME2048_MID_TILE=4096` で mid pool を録り直し（504..2048 だった max 上限を 4096 に。7..8 空きは同じ。
+sha `0665291b…`、`.auto/pools/shallow-t4096-v1.dmp`）、candidate 150,006.3 vs control 153,309.4、
+reach8192 583 vs 601（gate 失敗）。録った 4096/7..8 盤面（census では `start_mid_*(4096,7/8)` 242 局）は
+mid プール全体を薄めるだけで有害。**mid バンドは max 512..2048・空き 7..8 が山**
+（6..8 −1,613、max 4096 −3,303）。実装済み knobs はすべて full-game 計器で screening 済みになった。
+
+## 次の試み: 同梱 soup からの低 lr ポリッシュ（パイプライン第 2 段、未試）
+
+`/tmp/game2048-mix-score-control.bin` は同梱 net `b80add8d…` と完全一致（control cache 復元で確認）。
+#540 の第 2 世代は **lr 3e-4・7,000 局** で −2,875、#492 の restart は **lr 3e-4 を張り直し**で −0.7%。
+**低 lr・短予算**のポリッシュ（例: 12 seed × 1,000 局 @ 3e-5、fresh seeds 41..52）は未試。
+SWA 後の低 lr 磨きに相当する。candidate は soup から開始し 12 seed の平均を返す（stage 1 は control と同一物）。
+
+## #499 フルゲーム計器: 同梱 soup からの低 lr ポリッシュ（12 seed × 1,000 局 @ 3e-5）は −919（run #559）— closed
+
+candidate 152,390.3 vs control 153,309.4、reach8192 587 vs 601（gate 失敗）。学習 54 s。低 lr・短予算でも
+soup は局所山で、2 周目（3e-4・7,000 局 −2,875 / restart −0.7%）と同じ向き。**このレシピ族は自分の出力に
+対して不動点**。3 つ目の未使用 seed・未使用 tape での確認（オリジナル inclusive 5,000 比）へ。
+
+## #499 3 つ目の完全未使用 seed・未使用 tape での確認: +4,085（run #560）
+
+seed 89..100（12 個）＋ tape 29640/29960（どちらも一度も判定に使っていない）で
+オリジナル（inclusive、5,000 局）146,590.4 vs kept（exclusive、7,000 局）**150,675.0** = **+4,085**。
+checks 通過。3 回の fresh seed 確認は +4,815（53..64）/ +4,720（77..88）/ +4,085（89..100、未使用 tape）で
+一貫。絶対値が低いのは seed・tape の Sampling で、runner は best 比で discard したが検証としては成功。
+
+## #499 フルゲーム計器: 総計算量固定 16 seed × 5,250 局は −2,315（run #561）— closed
+
+candidate 150,994.8 vs control 153,309.4（84,000 局どうし）。checks 通過の clean negative。
+seed 数を 12→16 に増やして各 seed の局数を 7,000→5,250 に落とすと、soup 分散の減少より
+per-seed 予算の減少（5,000-7,000 の山）が勝つ。**(seed 数, per-seed 局数) の固定計算量フロンティアでは
+12 × 7,000 が山**。
+
+## 診断: 同梱 recipe の TD 誤差分布（40 局、pre-ship start、exclusive、`diag`）
+
+平均 |TD error|: 通常 0.1497〜0.2587、**終盤（last 10 moves, 0..3 empties）は 1.9431**
+（mean drop −1.3921、step の 5.0%）。squared loss ではこの 5% が勾配の大部分を占める。
+→ Huber 損失（勾配を ±δ で cap、未試の損失形状軸）を `GAME2048_HUBER_DELTA` として実装し δ=1 を screening。
+
+## #499 フルゲーム計器: Huber 損失（`GAME2048_HUBER_DELTA=1`、勾配を ±1 で cap）は崩壊（42,344.9、run #562）— closed
+
+candidate 42,344.9 vs control 153,309.4、reach4096 421/640、reach8192 0、training moves 67.0M（−48%）。
+δ=1 は診断の「終盤 last-10 moves の平均 |err| 1.94」だけを削るはずが、**死に際の大きな TD 誤差こそが
+学習の主信号**で、それを 1 以下に cap すると価値が崩れて死ぬ。損失形状（Huber）の軸は closed。
+実装（`nn.huber_delta`、`GAME2048_HUBER_DELTA`、テスト付き）は run #562 の試行
+（`git cherry-pick -n b81d6ec`）に残る（未採用）。
+
+## #499 フルゲーム計器: 空き重みを等ステップ質量で再配分（TAIL_ALPHA=2 + lr 1.16e-4）は −1,105（run #563）— closed
+
+candidate 152,204.6 vs control 153,309.4、checks 通過の clean negative。平均ステップを kept の 3e-4 に
+戻しても（「濃い盤面の誤差が主信号」という Huber の示唆）、濃い盤面へ質量を寄せる方向は負。
+TAIL_ALPHA 軸は (a) 非正規化 α=1（+50% 質量）−2,125、(b) 等質量 α=2 −1,105 の両方で負で **closed**。
+
+## #499 次の試み: max-tile 段によるステップ重み（`GAME2048_TILE_ALPHA=0.5`、等ステップ質量）
+
+診断の step 分布: max tile ≤1024 5.2%、2048 18.7%、4096 45.7%、**8192+ 30.5%**、平均 |err| は
+8192+ が最大（0.2491）。得点差は 8192→16384 弧で生まれるので、重み `1 + a*level`
+（level: ≤2048=0、4096=1、8192+=2）で 8192+ を 2x、4096 を 1.5x、平均重み 1.5345 →
+lr 3e-4/1.5345 = 1.955e-4 に下げて総ステップ質量を kept と同じに保つ。空きセル重み（負）とは
+別の分割軸（max tile）。`tileLevel` / `tile_alpha` / `GAME2048_TILE_ALPHA` をテスト付きで実装。
+
+## #499 フルゲーム計器: max-tile 段のステップ重み `TILE_ALPHA=0.5`（lr 1.955e-4、等質量）は +666（run #564、要検証）
+
+candidate 153,975.1 vs control 153,309.4（**+666**、checks 通過、arc8192 0.91 vs 0.92）。
+重み `1 + 0.5*level`（≤2048=1、4096=1.5、8192+=2）で 8192+ の負の大誤差（診断 0.2491）に質量を移す。
+実装は commit `f459fa1`（`tileLevel` / `tile_alpha` / `GAME2048_TILE_ALPHA`、テスト付き、既定 0 で
+bit-identical）。ノイズ内なので fresh seed 53..64 で検証する（control は同 recipe の 153,640.2 相当）。
+
+## #499 フルゲーム計器: max-tile 重み TILE_ALPHA=0.5 の fresh seed 検証は −1,907（run #565）— closed
+
+seed 53..64: control（kept recipe）153,640.2 vs candidate（TILE_ALPHA=0.5, lr 1.955e-4）**151,733.6**、
+−1,907（gate は通過）。選択 seed の +666 は 6 回連続の選択バイアス。**tile 段のステップ重みも負**
+（Huber cap 負、空き重み負、tile 重み負）で、ステップ分布の再配分軸は空き・tile とも closed。
+`tile_alpha` / `GAME2048_TILE_ALPHA` / `tileLevel` は commit `f459fa1` に opt-in（既定 0 で
+bit-identical）として残る。#564 の keep は overturn して ignored にする。
+
+## #499 次の試み: 排他規約での期待 spawn target（`GAME2048_EXPSPAWN=1`）— 2 つの潜在バグを修正して再試験
+
+1. `GAME2048_EXPSPAWN` は `readBootEnv` で `env.expected_spawn` に入るだけで **opts に一度も
+   反映されていなかった**（no-op）。`readOptsEnv` 直後に適用するよう修正。
+2. 旧 `expected_spawn` (#321) は inclusive 規約のまま `bestAfterValue = pick.reward + V(after)` を
+   期待値に使い、`tdUpdate` が `reward + expectation` と足していた → **各手の報酬を二重計上**。
+   排他規約では `expectedSpawnValue(A)` = `E_spawn[max_d(r_d + V(A_d))]` がそのまま V(A) の正しい
+   目標なので、排他 + expected_spawn では reward を足さない（terminal も 0 ではなく期待値）。
+   テスト `exclusive expected spawn is the expectation alone` を追加。inclusive 経路は不変。
+実測: 200 局 0.6 s → 3.1 s（5.2 倍）。12 seed × 7,000 局で ~28 分の見込み。
+
+## #499 フルゲーム計器: 修正版・排他の期待 spawn target は −2,809（run #566）— closed
+
+`GAME2048_VALUE_EXCLUSIVE=1 GAME2048_EXPSPAWN=1`（上記 2 修正込み、`expected_spawn_cells=0` = 全 spawn 平均）:
+candidate 150,500.6 vs control 153,309.4（−2,809）、reach8192 0.89 vs 0.92、学習 1,494 s（5.4 倍）。
+**抽選された spawn のノイズはこの系では役に立つノイズ**で、期待値 target にすると（今度こそ数学的に
+正しい形でも）負ける。expspawn 族は排他規約でも closed。修正（env 配線 + 排他 target）は attempt
+`ba0238a` に残る（未採用、既定経路は不変）。
+
+## #499 次の試み: 第 1 層（embedding）だけ lr 倍率（`GAME2048_W1_LR_MULT=2`）
+
+第 1 層 w1 は (cell, level) の疎な表で、行はその特徴が active なときだけ動く（8192/16384 行は
+出現が稀）。一方 w2/w3 は毎サンプル密に動く。これまで lr 掃引は全層一括だったので、層別 lr は未試。
+`first_layer_lr_mult`（グローバル、既定 1.0 で bit-identical）を `trainCapped` の w1/b1 更新だけに
+掛け、`GAME2048_W1_LR_MULT` で設定。テスト付き（w3 は同一、w1/b1 の delta が倍）。まず ×2 を screen。
+
+## #499 フルゲーム計器: 第 1 層 lr ×2 は −631・reach8192 −9（run #567）— 逆側 ×0.5 を確認
+
+`GAME2048_W1_LR_MULT=2`: candidate 152,678.6 vs control 153,309.4、reach8192 592 vs 601（gate 失敗）。
+倍速側は負。層別 lr の反対側（embedding を遅く ×0.5）を同じ計器で確認する（control cache は同じ
+ソース内容なので hit 見込み）。
+
+## #499 フルゲーム計器: 第 1 層 lr ×0.5 は −2,244・reach8192 −13（run #568）— 層別 lr 軸 closed
+
+`GAME2048_W1_LR_MULT=0.5`: candidate 151,065.5 vs control 153,309.4、reach8192 588 vs 601（gate 失敗）。
+×2 が −631 / reach −9、×0.5 が −2,244 / reach −13 で **1.0 が山**。層別 lr（w1 embedding のみ変更）の軸は
+closed。実装（`nn.first_layer_lr_mult` / `GAME2048_W1_LR_MULT`、テスト付き）は attempt `bfa4cca`
+（= `0611931` と同内容）に残る（未採用、既定 1.0 で bit-identical）。
+
+## #499 次の試み: lr を最後まで 0 に減衰（`GAME2048_LR_END=0`）
+
+スケジュール軸の残る端点。既定は start 3e-4 の 10% (=3e-5) まで線形減衰、floor 0.2 は −390（#524）、
+hold 0.8 は +297・reach −6。**0 まで減衰**（終盤の微調整を止める）は未試なので 1 点だけ確認する。
+コード変更なし（control cache hit 見込み）。
+
+## #499 フルゲーム計器: lr を 0 まで減衰（`GAME2048_LR_END=0`）は −2,068（run #569）— スケジュール軸 closed
+
+candidate 151,241.3 vs control 153,309.4、reach8192 591 vs 601（gate 失敗）。checks は 2m15s 走って
+gate 失敗。終盤の 10% フロア（3e-5）は必要で、0 まで落とすと適応が止まって負ける。
+floor 0.2 −390、0.1（採用）0、0.0 −2,068、hold 0.8 +297（reach −6）。
+**スケジュール軸（floor / endpoint / hold）はすべて閉じた。**
+
+## #499 次の試み: 深い pool を同梱 soup（`b80add8d`）から再録して使う
+
+現行の deep pool (`/tmp/game2048-risk-v2.dmp`, sha f0801cb1…) は **pre-ship net `fc7655f5`（この recipe の
+warm start）** の 1-ply 方策から録ったもの（#566 で再現一致を確認済み）。recipe はその net を 7,000 局
+微調整して同梱 soup にするので、**最終的に強い方策（+2.5%）が実際に訪問する深い盤面**から pool を
+録り直すと start 分布が学習対象の方策に一致する（#492 の「現行 model で再録」は旧 recipe・3-seed
+320-game 計器の話）。同梱 net から `riskdump 1,000 局 / lr 0 / seed 1` で録り直し（sha
+`73354ea5…`、65,535 件、`.auto/pools/risk-v3-shipped.dmp`）。`CANDIDATE_DUMP` で差し替えて screen。
+
+## #499 フルゲーム計器: 同梱 soup から録った deep pool は −68（run #570、tie）— fresh seed で検証
+
+`CANDIDATE_DUMP=/tmp/game2048-risk-v3-shipped.dmp`（同梱 net から `riskdump` 1,000 局 / lr 0 / seed 1）:
+candidate 153,241.2 vs control 153,309.4 = **−68（完全な tie）**、checks 通過、training moves +0.4%。
+census の空き分布が変わる（4096_5 −35.5%、8192_5 −16.1%）だけで性能は動かない。
+runner は baseline 153,038.6 超えで keep 扱いだが control 比 tie。seed 53..64 で検証する。
+
+## #499 フルゲーム計器: 同梱 soup から録った deep pool は fresh seed でも tie（−52、run #571）— closed
+
+seed 53..64: control（既存 pool）153,640.2 vs candidate（同梱 net 由来 pool）**153,588.0** = **−52**、
+checks 通過。#570 の −68 と合わせて **pool の録画方策は性能を動かさない**（0 ± 60）。
+`CANDIDATE_DUMP` の差し替えは recipe の既定にせず、既存 `/tmp/game2048-risk-v2.dmp` のまま。
+#570/#571 は baseline 超えで runner の keep になったが tie なので ignored にして best を戻す。
+pool v3 は `.auto/pools/risk-v3-shipped.dmp`（sha `73354ea5…`）に保存。
+
+## #499 フルゲーム計器: lr 減衰の床 5%（`GAME2048_LR_END=0.05`）は −1,122（run #572）— スケジュール曲線完成
+
+candidate 152,187.5 vs control 153,309.4、checks 通過の clean negative。床の曲線: 0.0 −2,068 /
+0.05 −1,122 / **0.1（採用）0** / 0.2 −390。10% (3e-5) が山で、その下は急落する。スケジュール軸は
+両側で閉じた。
+
+## #499 フルゲーム計器: lr 減衰の床 20%（`GAME2048_LR_END=0.2`）は −1,554（run #573）— スケジュール曲線がフルゲームでも完成
+
+旧 tail 計器では −390 だった 0.2 をフルゲーム計器で初計測: candidate 151,755.5 vs control 153,309.4。床の曲線:
+0.0 −2,068 / 0.05 −1,122 / **0.1（採用）0** / 0.2 −1,554。10%（3e-5）が鋭い山。
+
+## 次の試み: `par` バッチサイズ 8（full-game 計器では未計測）
+
+batch 4 は tail 計器で −806、batch 8/10 は旧 3-seed 320-game 計器でのみ負け。exclusive 7,000 局の
+full-game 計器では batch 6 以外を測っていない（scale は 2 のまま）。`CANDIDATE_BATCH=8` で screen。
+
+## #499 フルゲーム計器: `par` batch 8 は −978（run #574）— 閉じる側、batch 4 もフルゲームで確認
+
+`CANDIDATE_BATCH=8`（scale 2 のまま）: candidate 152,331.5 vs control 153,309.4 = −978、checks 通過。
+batch 6 がフルゲームでも良い。反対側の batch 4（tail では −806）をフルゲーム計器で確認する。
+
+## #499 フルゲーム計器: `par` batch 4 は −347・reach8192 −12（run #575）— batch 軸もフルゲームで closed
+
+`CANDIDATE_BATCH=4`: candidate 152,962.7 vs control 153,309.4、reach8192 589 vs 601（gate 失敗）。
+フルゲーム計器の batch 曲線: 4 −347（reach −12）/ **6（採用）0** / 8 −978。6 が山。
+これで旧 tail 計器のみで閉じていた残りのノブ（batch 4/8、lr 床 0.2）もフルゲーム計器で直接確認済み。
+
+## #499 診断: 12 seed メンバーの関数アンサンブル vs 重み soup（tape 29000、320 局）
+
+同梱 soup の 12 メンバー（`/tmp/game2048-mix-control-seed29..40.bin`、平均すると同梱
+`b80add8d…` に完全一致することを確認）の **f32 値の平均** を、eval 専用の `GAME2048_ENSEMBLE`
+（`Value.ens32`、`leafValueFast` も `forwardLeafF32` を平均）で評価した:
+
+| 評価 | avg score | reach4096 | reach8192 | reach16384 |
+| --- | ---: | ---: | ---: | ---: |
+| 重み soup（control、29000） | 153,038.6 | 320/320 | 301/320 | 0 |
+| **12-net 関数アンサンブル** | **153,583.9 ± 1,602.6** | 315/320 | 299/320 | 1/320 |
+
+差 **+545（ノイズ内）**で、関数アンサンブルは重み soup を明確には超えない（reach4096 はむしろ
+−5 局）。**weight soup はメンバー・アンサンブルの性能をほぼ全て回収しており、蒸留で取り出せる
+上振れは ≤1k 程度**。アンサンブル→単一 net 蒸留の路線は closed。eval は 12 倍コスト（40 局 23.5s → ~5 分）で
+320 局 43 分かかった。実装（`Value.ens32` / `GAME2048_ENSEMBLE` / `measure.sh` の `CANDIDATE_ENSEMBLE`）
+は opt-in の診断機能として残す（既定経路は不変）。
+
+## #501 探索側: 葉 V スケール 0.8 は選択 seed +1,671 → fresh seed −2,148（runs #576/#577）— closed
+
+`GAME2048_LEAF_SCALE=0.8`（eval の検索のみ、`reward + 0.8*V(after)`）: seeds 29..40 で
+154,980.5 vs 153,309.4 = +1,671 だったが seeds 53..64 では 151,492.2 vs 153,640.2 = **−2,148**。
+s 曲線: 0.8 −2.1k(fresh) / 1.0 0 / 1.5 −2.8k / 2 −5.9k / 3 −6.8k（後半は #501 の 400 盤面）。1.0 が山。
+eval row に `GAME2048_LEAF_SCALE` を配線する小変更と `measure.sh` の `CANDIDATE_EVAL_ENV` は残す。
+
+## #501 探索側: 2-ply のまま終盤だけ深く読む `phase_e3` / `phase_e4`（新モード）
+
+既存の phase 行はすべて「2-ply の後に 3-ply を中盤から」で、**「2-ply のまま空き ≤2 だけ 3/4-ply」**
+は無かった。#501 の深盤面サーベイ（空き 2 で 2-ply 48.5k → h4 99.6k）に基づく新スケジュール:
+- `phase_e3`: 空き ≥3 は 2-ply、空き ≤2 で 3-ply（cutoff 1e-2、node TT 有効）
+- `phase_e4`: 同じく空き ≤2 で 4-ply
+
+40 局プローブ（seed 29000..29039、同梱 net、eval 行 59/60）:
+| mode | avg score | leaves/move | 時間 |
+| --- | ---: | ---: | ---: |
+| deep (row 2) | 149,491.0 | 822.9 | 21 s |
+| end 3-ply (row 59) | **158,699.0** (+9,208) | 1,950.8 (2.4x) | 56 s (2.6x) |
+| end 4-ply (row 60) | **173,518.8** (+24,028) | 9,818.6 (11.9x) | 331 s (15.5x) |
+
+まず end 3-ply をフルゲーム 2 tape（640 局）で screening する。
+
+## #501 探索側: `phase_e3`（2-ply、空き ≤2 だけ 3-ply）はフルゲーム 2 tape で **+5,808**（run #578）
+
+candidate 159,117.4 vs control 153,309.4（**+5,808 / +3.8%**、checks 通過、confidence 4.6× noise floor）。
+同梱 net・同ゲーム（seed 29000..29319 ×2 tape）。40 局プローブの +9.2k からやや縮んだが大きな正。
+新モード `phase_e3`（空き≥3: 2-ply full width / 空き≤2: 3-ply cutoff 1e-2・node TT）と
+`phase_e4`（同条件で 4-ply）を実装、eval 行 59/60（名前は checks のため "nn 2-ply + ..." で始まる）、
+`measure.sh` に `CANDIDATE_EVAL_ROW` を追加。commit `cb4f805`。
+fresh seed 53..64 で検証する。
+
+## #501 探索側: `phase_e3` は fresh seed でも **+6,009**（run #579）— 確定
+
+seed 53..64: control（deep 2-ply）153,640.2 vs candidate（`phase_e3`、同じ trained net）**159,649.9**
+（+6,009 / +3.9%、checks 通過）。選択 seed の +5,808 と一致。**探索側の実利得は確定**
+（コスト: 葉 2.4 倍・時間 2.6 倍、40 局プローブ）。次に `phase_e4`（空き≤2 で 4-ply）を
+160 局・1 tape（EVAL_RANGES=4）で screening する（プローブでは +24k / 12 倍コスト）。
+
+## #501 探索側: `phase_e4`（2-ply、空き ≤2 だけ 4-ply）は **+18,259 / +12.1%**（run #580、160 局）
+
+1 tape (29000) × 4 ranges = 160 局、seeds 29..40: control（deep）150,973.6 vs candidate（row 60）
+**169,233.0** = +18,259（confidence 9.7× noise floor、checks 通過）。40 局プローブ（+24k）と整合。
+コストは葉 11.9 倍・時間 ~15 倍（40 局プローブ）。既存 `phase_h4`（3-ply 全面 + 4-ply 終盤、
+deep 比 ~39-49 倍）より安く同程度以上の可能性。fresh seed 53..64 で検証する。
+
+## #501 探索側: `phase_e4` は fresh seed でも **+17,466 / +11.6%**（run #581）— 確定
+
+seed 53..64、1 tape 29000 × 4 ranges (160 局): control（deep）150,826.7 vs candidate（`phase_e4`）
+**168,293.1**（+17,466、checks 通過）。選択 seed の +18,259 と整合し、**2-ply のまま空き≤2 だけ
+4-ply にすると +12%**。コストは 40 局プローブで葉 11.9 倍・時間 ~15 倍。
+既存 `nn3`（deep3: +13%/約22倍葉）・`nn3e`（phase_h4: 3-ply 全面+4-ply 終盤、~39-49 倍時間）と比べ、
+**`phase_e4` は同等以上の伸びをより安く**取れる中間候補。`phase_e3`（+3.9%/2.4倍葉）と合わせ、
+探索側の新しい費用対効果の階段ができた（deep → e3 → e4 → h4/deep3）。
+実装: `Mode.phase_e3` / `phase_e4`（commit `cb4f805`）、eval 行 59/60、`measure.sh` の
+`CANDIDATE_EVAL_ROW` / `CANDIDATE_EVAL_ENV`。製品既定（`nn2` など）は未変更（opt-in の行のみ）。
+
+## #501 探索側: 終盤限定の深さを詰めて wasm に 2 方針を追加（2026-12-21）
+
+同じ 40 局プローブ（seed 29000..29039、同梱 net）で既存行と比較:
+
+| mode | 40 局 avg | leaves/move | 時間 |
+| --- | ---: | ---: | ---: |
+| deep (row 2) | 149,491.0 | 822.9 | 23 s |
+| phase_e3 (row 59) | 158,699.0 | 1,950.8 | 56 s |
+| phase_e3w (row 61, ≤3 で 3-ply) | — | — | — |
+| phase_e4 (row 60, ≤2 で 4-ply) | **173,518.8** | 9,818.6 | 331 s |
+| deep3+TT (row 15) | 163,087.8 | 7,474.9 | 256 s |
+| phase_h4 / nn3e (row 8) | 169,038.4 | 15,877.5 | 579 s |
+
+160 局・1 tape（29000..29159、seed 29..40、control deep 150,973.6）:
+- e3w (≤3 で 3-ply): 158,211.6（+7,238 / +4.8%）
+- e4n (≤1 のみ 4-ply): 162,730.8（+11,757 / +7.8%）— 安い中間候補
+- e34 (階段 3@3 + 4@≤2): 169,305.5 — e4 の 169,233.0 と同等（追加の 3-ply は無益）
+**e4 が nn3e より強く（+4.5k on 40 局）かつ約 6 割の葉・時間**なので、e4 を採用候補に。
+
+wasm デプロイ:
+- `solver.Policy` に `nn2e3`(phase_e3) / `nn2e4`(phase_e4) を追加、`scoreRootMove` も対応、
+  `policy_info`（score/reach/speed）、`wasm.policies` に 2 方針追加（5 方針に）、
+  `index.static.html` の worker pool 対象に追加、既定 `DEFAULT_POLICY` を `nn3e` → **`nn2e4`**。
+- 現行 net の ranking（seed 1000、8×5=40 局）: nn2 156,349.1 / nn2e3 **163,303.7** / nn3 163,510.8 /
+  nn3e 159,641.0 / nn2e4 **170,142.8**（reach16384 8%）。
+- V8 on wasm 実測（node、1 局 full）: nn2 1.39 ms/move (median 1.33)、nn2e3 3.43 (median 2.01,
+  p95 11.3, max 37)、nn2e4 17.38 (median 2.11, p95 89.6, max 428)、nn3e 27.43 (median 24.15)。
+- wasm サイズ 2,429,413 B（5 方針）、wasm-smoke OK、wasm-root.test OK、gate fast OK。
+
+## #501 探索側: wasm の選択肢追加の仕上げ（ranking.json 現行 net 化 + wasm テスト）
+
+- `src/web/ranking.json` を現行 net（同梱 `b80add8d`）で再生成（`zig build ranking -- 8 5 1000` 全 ranked 11 方針、
+  3m50s）し、フィルタ実行（`nn2,nn2e3,nn3,nn3e,nn2e4`、23 分）の 4 エントリを merge（同じ seed 1000 / 8 run × 5 局）。
+  15 エントリ、score 降順: nn2e4 170,142.8 / nn3 163,510.8 / nn2e3 163,303.7 / nn3e 159,641.0 / nn2 156,349.1 /
+  nn 137,944.3 / expectimax_tt 59,008.4 / … 静的ページの score 詳細が新 3 方針でも出るように。
+- `scripts/wasm-root.test.mjs` のルート並列一致テストに nn2e3/nn2e4 を追加（4 方針）、
+  `scripts/wasm-sequence.mjs` の許可リストにも追加。nn2e4 で 100 手の serial vs worker 一致を確認。
+- `zig build wasm -Doptimize=ReleaseFast` 2,429,413 B・5 方針、`wasm-smoke.mjs` / `wasm-root.test.mjs` /
+  `gate.sh fast` / `zig build test -Dslow-tests=false` 緑。
+
+## #501 探索効率: NodeCache を epoch 無効化 + 2^16 スロット、f32 leaf に pair LUT 既定（2026-12-21）
+
+- `NodeCache`: 2^14→2^16 スロット（48 B/entry、epoch u16 を Key に同梱してサイズ維持）、
+  `clear()` は epoch インクリメントのみ（毎手 768KB memset → ~0）。e4 40 局プローブ:
+  leaves/move 9818.6→9665.7、elapsed 330.6→312.4 s（−5.5%）、nodeTT hit 16.6%。
+- `pair_lut`（origin/main #493 / #422 をポート）: `-Dnn-pair-lut` 既定 true、f32 leaf が
+  1 MiB の pair LUT を読む。`nn_main` の eval 用 net32 でも `installPairLut` を呼ぶよう配線。
+  e4 40 局プローブ: elapsed 312.4→276.7 s（もう −11.5%、累計 −16.3%）、leaves 9664.4。
+  ただし浮動小数の足し順が変わるため **スコアは同一でない**（このプローブ 169,996.5 vs 173,518.8、
+  moves 7007 vs 7128、reach16384 2 vs 3）。160 局・fresh seed で強さ影響を確認する。
+
+## #501 探索側: 終盤 4-ply の 2 軸（カット / 帯）を掃引（2026-12-21, run 586–587）
+
+`phase_e4`（2-ply、空き≤2 で 4-ply、cut 1e-2）の閾値を 2 方向に動かした新行を足して 160 局
+（tape 29000、seeds 29..40、control deep 150,973.6、control cache はソース変更で miss → fresh）:
+
+- **row 65 `phase_e4f`（終盤を full width、cut 0）: 161,086.6（+10,113 / +6.7%）** — e4 の
+  169,233.0（+18,259）から **−8,146**。leaves/move 18,980（e4 9,819 の 1.93 倍）、eval 2,438 s
+  （e4 ~1,650 s）。1e-2 カットは費用節約ではなく**強さの一部**（低確率 spawn 枝を切るのが効く）。
+  `phase_e4` のカットは維持（run 586、discard）。
+- row 64 `phase_e4w`（2-ply ≥4 空き、4-ply ≤3 空き）: **169,503.6**（+18,530 / +12.3%）— e4
+  （169,233.0）との差 +270 は 160 局の stderr ±1,295 の内側で**同点**、leaves/move 19,992（e4 の
+  2.04 倍）、eval 2,703 s（e4 ~1,650 s）、reach8192 156/160。3 空き帯は 3-ply（e34）でも 4-ply
+  （e4w）でも上乗せなし → **終盤 4-ply の帯は ≤2 が山**（run 587、discard）。best は 169,305.5
+  （e34、row 63）のまま。
+- 続けて row 66/67（`phase_e4c30` = cut 3e-2、`phase_e4c3` = cut 3e-3）: 1e-2 の両側を掃引中。
+- row 66 `phase_e4c30`（終盤 4-ply、cut 3e-2）: **161,791.6**（+10,818 / +7.2%）、leaves/move
+  4,208、eval 538 s — e4 から **−7,441**。cut 0（e4f）も 1e-2 から −8,146 なので、**1e-2 は
+  両側の山**（コスト節約ノブではなく強さのノブ）。row 67（3e-3）を実行中（run 589）。
+- row 67 `phase_e4c3`（cut 3e-3）: **中断**（run 589、2h06m で eval 未完、ホスト負荷 25〜31 で
+  7 コア取れず 00:00 に再起動）。両隣（cut 0 = 161,086.6 / cut 3e-2 = 161,791.6）が 1e-2 の
+  169,233.0 から −7〜8k なので **終盤カット軸は閉じた**（中間点の確認に 2 時間は払わない）。
+- 次: 終盤の**深さ**を 1 段上げる 5-ply。row 68 `phase_e5n`（≤1 空きで 5-ply、2 空きは 4-ply）と
+  row 69 `phase_e5`（≤2 空きで 5-ply）。`phase_h5n` は h4 比 +4.3k だった実績あり。
+
+## #501 探索側: 終盤 4-ply 掃引の結論と 5-ply の準備（2026-12-22 深夜）
+
+- 試した 3 行（すべて discard）:
+  - row 65 `phase_e4f`（終盤 cut 0）: 161,086.6（e4 から −8,146、葉 1.93 倍）
+  - row 64 `phase_e4w`（4-ply ≤3 空き）: 169,503.6（e4 との差 +270 = 同点、葉 2.04 倍）
+  - row 66 `phase_e4c30`（終盤 cut 3e-2）: 161,791.6（−7,441、葉 0.43 倍）
+- **1e-2 終盤カットは両側の山**（cut 0 も 3e-2 も −7〜8k）。**4-ply の帯は ≤2 が山**（3 空きは
+  3-ply でも 4-ply でも上乗せなし）。row 67（cut 3e-3）と 590（row 68 5-ply ≤1）は**ホスト異常で中断**:
+  リリースビルド 40 分（通常 4〜9 分）、control 160 局 eval 27 分（通常 89 秒）、candidate 学習が 1 seed
+  8 分（通常 20 秒）、load 12〜23、夜間に 2 回再起動。回線が空いてから再開する。
+- 実装済みの行 64〜69（`phase_e4w/e4f/e4c30/e4c3/e5n/e5`）は attempt コミット
+  `5d9b8e5`（`refs/autoresearch/attempts/586`）に保存、`git cherry-pick -n 5d9b8e5` で戻せる
+  （working tree は kept `5eeb6ea` に戻してある。test-nn 200/200・test-nn-main は緑で確認済み）。
+- 次に回す: row 68 `phase_e5n`（≤1 空きで 5-ply、2 空きは 4-ply）→ 効けば row 69 `phase_e5`（≤2 で 5-ply）。
