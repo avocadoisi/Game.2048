@@ -172,7 +172,7 @@ pub fn stopRootPool() void {
     nn.stopRootPool();
 }
 
-pub const Policy = enum { random, greedy, expectimax, mcts, beam, expectimax_tt, ga, nn, nn2, nnmcts, nnbeam, expectimax_id, nn3, ntuple, nn3e };
+pub const Policy = enum { random, greedy, expectimax, mcts, beam, expectimax_tt, ga, nn, nn2, nnmcts, nnbeam, expectimax_id, nn3, ntuple, nn3e, nn2e3, nn2e4 };
 
 /// What every layer needs to know about one `Policy`; the name itself is `@tagName`. Keeping it in
 /// one table is the point of : the ranking, the HTTP UI and the WASM build used to carry three
@@ -224,6 +224,8 @@ pub const policy_info = [_]PolicyInfo{
     .{ .policy = .nn3, .depth = 0, .ranked = false, .description = "TD学習のMLP価値関数で3手先まで探索する（深い層の出現確率が1e-2未満の枝を落として再正規化）。既定のランキングには入れていない（重い）", .score = "平均 162,022 点", .speed = "4〜400 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=95,16384=1" },
     .{ .policy = .ntuple, .depth = 0, .ranked = false, .needs_table = true, .description = "n-tuple 表（量子化した int16、7 パターン）の1手先読み。表は 64 MiB あるので API と CLI 専用", .score = "平均 20,014 点" },
     .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、葉は1手あたり2倍弱で済む（#135）。wasm 版だけ葉を f64 で評価し、値と節点のキャッシュを native と同じ大きさで持つ（#166、wasm では f32 の葉が4.8倍遅かった）。score と reach は同じ net の 80 局 paired フル対局の実測（#501）", .score = "平均 167,457 点", .speed = "30〜100 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=100,16384=5" },
+    .{ .policy = .nn2e3, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ3手先まで探索する（2-ply + 終盤1手、#501）。2手読みの 2.4 倍の葉で +4% 前後。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 163,304 点", .speed = "2〜40 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=2" },
+    .{ .policy = .nn2e4, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ4手先まで探索する（2-ply + 終盤2手、#501）。葉は 2手読みの約12倍だが nn3e（3手全面+終盤4手）の約6割の葉で同等以上。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 170,143 点", .speed = "2〜430 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=8" },
 };
 
 // The table is indexed by `@intFromEnum`, so a missing, out-of-order or unexplained variant is a
@@ -302,6 +304,8 @@ pub fn scoreRootMove(policy: Policy, state: GameState, dir: Direction) ?f64 {
         .nn2 => .deep,
         .nn3 => .deep3,
         .nn3e => .phase_h4,
+        .nn2e3 => .phase_e3,
+        .nn2e4 => .phase_e4,
         else => return null,
     };
     return nn.scoreRootMoveValue(nnValue(), state, mode, dir, nn.sharedValueCache());
@@ -381,7 +385,7 @@ pub fn chooseOne(comptime policy: Policy, state: GameState, rng: std.Random, dep
         // 1-ply greedy from the quantized n-tuple table
         .ntuple => return if (ntupleTable()) |q| ntuple.bestMoveQuantized(q, state) else null,
         // The net is parsed once per thread and reused by reference, never copied per move.
-        .nn, .nn2, .nn3, .nn3e, .nnmcts, .nnbeam => {
+        .nn, .nn2, .nn3, .nn3e, .nn2e3, .nn2e4, .nnmcts, .nnbeam => {
             const net = nnNet();
             return switch (policy) {
                 .nn => nn.bestMoveValue(nnValue(), state, .chance),
@@ -391,6 +395,9 @@ pub fn chooseOne(comptime policy: Policy, state: GameState, rng: std.Random, dep
                 .nn3 => nn.bestMoveValue(nnValue(), state, .deep3),
                 // The same until 2 empties, then one more ply where the tree is narrowest (#135).
                 .nn3e => nn.bestMoveValue(nnValue(), state, .phase_h4),
+                // 2-ply everywhere, one/two extra plies only in the last 2 empty cells (#501).
+                .nn2e3 => nn.bestMoveValue(nnValue(), state, .phase_e3),
+                .nn2e4 => nn.bestMoveValue(nnValue(), state, .phase_e4),
                 .nnmcts => nnmctsMove(net, state, rng),
                 // the sampled beam stays below nn2's leaf count.
                 .nnbeam => if (nnBeamBest(net, state, rng)) |best| best.first_move else null,
@@ -1754,6 +1761,7 @@ test "Policy order is the ranking order" {
         "random",        "greedy",        "expectimax", "mcts",   "beam",
         "expectimax_tt", "ga",            "nn",         "nn2",    "nnmcts",
         "nnbeam",        "expectimax_id", "nn3",        "ntuple", "nn3e",
+        "nn2e3",         "nn2e4",
     };
     try std.testing.expectEqual(abi.len, std.enums.values(Policy).len);
     for (std.enums.values(Policy), 0..) |p, i| try std.testing.expectEqualStrings(abi[i], @tagName(p));

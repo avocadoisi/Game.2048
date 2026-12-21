@@ -5039,3 +5039,34 @@ eval 行 59/60、`measure.sh` に `CANDIDATE_EVAL_ROW` / `CANDIDATE_EVAL_ENV` �
   同等以上の点を安く取る候補。製品の既定ポリシー（`nn2` = deep 等）は変更せず、eval 行として opt-in。
 - 同様に `GAME2048_LEAF_SCALE` を eval 行へ配線して s=0.8 を screen したが、選択 seed +1,671 →
   fresh seed −2,148 で不採用（s=1 が山）。
+
+## 2026-12-21: 探索側の終盤限定深さを詰めて wasm に `nn2e3` / `nn2e4` を追加（#501）
+
+2026-12-20 の `phase_e3` / `phase_e4`（2-ply のまま空き ≤2 だけ 3-ply / 4-ply）を閾値・
+コストまで詰め、同梱 wasm に新しい選択肢として追加した。同じ 40 局プローブ（seed 29000..29039、
+同梱 net）と 160 局スクリーン（seed 29000..29159、seeds 29..40、control deep 150,973.6）:
+
+| mode | 40 局 avg | leaves/move | 時間 | 160 局差（deep 比） |
+| --- | ---: | ---: | ---: | ---: |
+| `deep`（row 2） | 149,491.0 | 823 | 23 s | — |
+| `phase_e3`（≤2 で 3-ply） | 158,699.0 | 1,951 | 56 s | +5,808（640 局）/+6,009（fresh） |
+| `phase_e3w`（≤3 で 3-ply） | — | — | — | +7,238（+4.8%） |
+| `phase_e4n`（≤1 のみ 4-ply） | — | — | — | +11,757（+7.8%） |
+| `phase_e4`（≤2 で 4-ply） | **173,518.8** | 9,819 | 331 s | +18,259（+12.1%）/+17,466（fresh） |
+| `deep3` + node TT（row 15） | 163,087.8 | 7,475 | 256 s | — |
+| `phase_h4` = `nn3e`（row 8） | 169,038.4 | 15,878 | 579 s | — |
+
+- `phase_e4` は既存最強の `nn3e`（3-ply 全面 + 終盤 4-ply）より 40 局で +4.5k 高く、葉・時間は約 6 割。
+  階段 `phase_e34`（3@3 + 4@≤2）は e4 と同等（169,305.5）で追加の 3-ply は無益。e3w は e3 より
+  +1.4k 程度で葉は増える。e4n は安い中間（+7.8%）。
+- **wasm デプロイ**: `solver.Policy` に `nn2e3`（phase_e3）と `nn2e4`（phase_e4）を追加。
+  `scoreRootMove` も対応し worker pool で並列探索。`policy_info`（score/reach/speed）、
+  `wasm.policies` を 5 方針に、`index.static.html` の worker 対象に 2 方針を追加し、ブラウザ既定
+  `DEFAULT_POLICY` を `nn3e` → `nn2e4` に変更。
+- 現行 net の `zig build ranking -- 8 5 1000 nn2,nn2e3,nn3,nn3e,nn2e4`（40 局）:
+  nn2 156,349.1 / **nn2e3 163,303.7** / nn3 163,510.8 / nn3e 159,641.0 / **nn2e4 170,142.8**
+  （nn2e4 の 16384 到達 8%）。
+- V8 on wasm（node、1 局 5,500〜7,000 手、検索のみ）: nn2 1.39 ms/手（中央値 1.33）、
+  nn2e3 3.43（中央値 2.01、p95 11.3、max 37）、nn2e4 17.38（中央値 2.11、p95 89.6、max 428）、
+  nn3e 27.43（中央値 24.15）。e4 は 2-ply のままなので通常手は 2 ms 台、終盤だけ伸びる。
+- wasm 2,429,413 B（5 方針）。`wasm-smoke.mjs` / `wasm-root.test.mjs` / `gate.sh fast` 緑。

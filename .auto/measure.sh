@@ -69,7 +69,7 @@ arm_eval_metrics() { # arm
 # shellcheck disable=SC2206 # the env and build-flag blocks expand to words (NAME=value, -Dword)
 arm_run() { # arm variant
   local arm=$1 variant=$2 out=/tmp/game2048-mix-score-$1.bin
-  local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_lr arm_scale arm_par_arg
+  local dump shallow arm_env arm_share arm_games arm_batch arm_restart arm_lr arm_scale arm_par_arg arm_row
   if [[ "$arm" == control ]]; then
     arm_share=${CONTROL_SHARE:-$share}
     arm_games=${CONTROL_GAMES:-$games}
@@ -79,6 +79,7 @@ arm_run() { # arm variant
     arm_lr=${CONTROL_LR:-0.0003}
     arm_scale=${CONTROL_SCALE:-2}
     arm_par_arg=par; if [[ "${CONTROL_PAR:-1}" == 0 ]]; then arm_par_arg='-'; fi
+    arm_row=${CONTROL_EVAL_ROW:-2}
     arm_build=${CONTROL_BUILD:-}
     arm_start=${CONTROL_START:-ai/solver/nn_weights.bin}
     arm_soup_start=${CONTROL_SOUP_START:-0}
@@ -95,6 +96,7 @@ arm_run() { # arm variant
     arm_lr=${CANDIDATE_LR:-0.0003}
     arm_scale=${CANDIDATE_SCALE:-2}
     arm_par_arg=par; if [[ "${CANDIDATE_PAR:-1}" == 0 ]]; then arm_par_arg='-'; fi
+    arm_row=${CANDIDATE_EVAL_ROW:-2}
     arm_build=${CANDIDATE_BUILD:-}
     arm_start=${CANDIDATE_START:-ai/solver/nn_weights.bin}
     arm_soup_start=${CANDIDATE_SOUP_START:-0}
@@ -242,11 +244,17 @@ arm_run() { # arm variant
     if [[ "$arm" == candidate && -n "${CANDIDATE_ENSEMBLE:-}" ]]; then
       rung_env+=(GAME2048_ENSEMBLE="$CANDIDATE_ENSEMBLE")
     fi
+    # Optional per-arm eval env (`CANDIDATE_EVAL_ENV="GAME2048_LEAF_SCALE=0.8 ..."`, #501):
+    # search-side knobs for the candidate's evaluation only; the control stays the plain kept row.
+    if [[ "$arm" == candidate && -n "${CANDIDATE_EVAL_ENV:-}" ]]; then
+      # shellcheck disable=SC2206 # the value is a whitespace list of NAME=value words
+      rung_env+=(${CANDIDATE_EVAL_ENV})
+    fi
     i=0
     for tape in $tapes; do
       i=$((i + 1))
       cmd_env=("${rung_env[@]}")
-      cmd_argv=(zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 2)
+      cmd_argv=(zig build nn -Doptimize=ReleaseFast ${arm_build:-} -- 0 40 "$tape" 0 "$eranges" "$variant" 30 "$out" 1 - "$dump" 40 "$arm_row")
       if [[ $phase == record ]]; then
         cc_material_add eval_env "${cmd_env[@]}"
         cc_material_add eval_argv "${cmd_argv[@]}"

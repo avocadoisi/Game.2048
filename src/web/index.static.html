@@ -158,11 +158,12 @@ function undoMove() {
 // Solver preview: ask the wasm solver for the move, then apply it.
 // The policy list comes straight from the module (`wasm.policies`): the page offers exactly what
 // was compiled in, so a policy the module does not ship cannot be selected by mistake (#154).
-// Default is nn3e: nn3 plus one more ply once two or fewer empty cells are left, which measured
-// 161,915 against deep3's 157,730 on 320 games of unused seeds (#135, #136), and a gain of
-// +3,952 / +4,184 / +5,276 on three disjoint seed ranges (800 games, #147, #156). nn3 is 4-400 ms per
-// move in V8 and nn3e is under 2x that; nn2 is 9-14 ms, which is why all three exist (#152).
-const DEFAULT_POLICY = "nn3e";
+// Default is nn2e4: 2-ply everywhere, 4-ply once two or fewer empty cells are left (#501). On the
+// full-game instrument it read +17,466 / +18,259 over 2-ply (160 games, seeds 53..64 / 29..40) and
+// beats nn3e (3-ply everywhere + 4-ply endgame) at ~60% of nn3e's leaves; in wasm its median move
+// is 2 ms with the endgame 4-ply showing up in the tail (mean 17 ms, p95 90 ms) against nn3e's
+// 24 ms median / 27 ms mean. nn2 stays the fastest 2-ply, nn2e3 adds one endgame ply for +4%.
+const DEFAULT_POLICY = "nn2e4";
 const FRAME_BUDGET_MS = 8;
 let running = false;
 let autoFrame = 0; // pending requestAnimationFrame id, 0 when none is queued
@@ -175,7 +176,7 @@ async function solverMove() {
   const algo = policyIndex();
   let dir;
   const policy = document.getElementById("policy").selectedOptions[0]?.textContent;
-  if (workerPool && (policy === "nn2" || policy === "nn3" || policy === "nn3e")) {
+  if (workerPool && (policy === "nn2" || policy === "nn3" || policy === "nn3e" || policy === "nn2e3" || policy === "nn2e4")) {
     const board = new Uint32Array(w.memory.buffer, w.board_ptr(), 16).slice();
     try {
       dir = await workerPool.solve(board, algo);
