@@ -1707,6 +1707,14 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
             nn.rel_lr_scale = scale;
         }
     }
+    // The all-blocks 2x2 table's step (`-Dblock-head` builds only): `GAME2048_BLOCK_LR=<s>`.
+    if (comptime nn.block_head) {
+        if (map.get("GAME2048_BLOCK_LR")) |text| {
+            const scale = try envFloat("GAME2048_BLOCK_LR", "a number in [0, 1000]", text, "");
+            try envRange("GAME2048_BLOCK_LR must be in [0, 1000], got {d}\n", scale >= 0 and scale <= 1000, .{scale});
+            nn.block_lr_scale = scale;
+        }
+    }
     // The corner-2x2 table's step (`-Dcorner-head` builds only): `GAME2048_CORNER_LR=<s>`.
     if (comptime nn.corner_head) {
         if (map.get("GAME2048_CORNER_LR")) |text| {
@@ -2434,6 +2442,15 @@ pub fn main(init: std.process.Init) !void {
                 hi = @max(hi, @abs(w));
             }
             std.debug.print("corner head: lr_scale={d} table rms={d:.4} max={d:.4}\n", .{ nn.corner_lr_scale, @sqrt(sum2 / @as(f64, @floatFromInt(nn.corner_len))), hi });
+        }
+        if (comptime nn.block_head) {
+            var sum2: f64 = 0;
+            var hi: f64 = 0;
+            for (net.block) |w| {
+                sum2 += w * w;
+                hi = @max(hi, @abs(w));
+            }
+            std.debug.print("block head: lr_scale={d} table rms={d:.4} max={d:.4}\n", .{ nn.block_lr_scale, @sqrt(sum2 / @as(f64, @floatFromInt(nn.block_len))), hi });
         }
         if (spec.popart != .none) std.debug.print("PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
             popart_state.mu,

@@ -49,6 +49,16 @@ const CornerWeights32 = if (corner_head) [corner_len]f32 else [0]f32;
 const CornerCodes = if (corner_head) [4]usize else [0]usize;
 /// Set from `GAME2048_CORNER_LR`: the corner table's per-move step as a multiple of the MLP's lr.
 pub var corner_lr_scale: f64 = 1.0;
+/// 2x2 block head (`-Dblock-head`, default off): one shared 16^4 table over all nine 2x2 blocks of
+/// the board, each block canonicalised under the full D4 symmetry of a square (min of its 8
+/// transforms), added to the value output. Generalises the corner-2x2 head to every block position.
+pub const block_head: bool = width.block_head;
+pub const block_len: usize = if (block_head) 1 << 16 else 0;
+const BlockWeights = if (block_head) [block_len]f64 else [0]f64;
+const BlockWeights32 = if (block_head) [block_len]f32 else [0]f32;
+const BlockCodes = if (block_head) [9]usize else [0]usize;
+/// Set from `GAME2048_BLOCK_LR`: the block table's per-move step as a multiple of the MLP's lr.
+pub var block_lr_scale: f64 = 1.0;
 /// Level-relative input block (`-Drel-input`, default off): a second one-hot row per cell indexing
 /// the cell's level relative to the board's maximum tile (`max_level - level`), with every empty
 /// cell taking the last row. The absolute block stays: the two blocks are summed into the same first
@@ -149,6 +159,8 @@ pub const Net = extern struct {
     line: LineWeights,
     /// The corner-2x2 pattern table; zero length unless the build sets `-Dcorner-head`.
     corner: CornerWeights,
+    /// The all-blocks 2x2 pattern table; zero length unless the build sets `-Dblock-head`.
+    block: BlockWeights,
 
     pub fn init(rng: std.Random) Net {
         var net = std.mem.zeroes(Net);
@@ -233,6 +245,8 @@ pub const Cache = struct {
     line_codes: LineCodes = undefined,
     /// The four canonical corner-block codes of the same board (empty unless `-Dcorner-head`).
     corner_codes: CornerCodes = undefined,
+    /// The nine canonical 2x2 block codes of the same board (empty unless `-Dblock-head`).
+    block_codes: BlockCodes = undefined,
     /// The active relative-level rows of the same board (empty unless `-Drel-input`).
     rel_rows: RelRows = undefined,
 };
@@ -308,6 +322,52 @@ inline fn cornerSumF64(net: *const Net, board: Board) f64 {
 inline fn cornerSumF32(net: *const Net32, board: Board) f32 {
     var sum: f32 = 0;
     for (cornerCodes(board)) |code| sum += net.corner[code];
+    return sum;
+}
+
+/// Canonical 16-bit code of one 2x2 block (a,b,c,d nibbles, row-major) under the 8 symmetries of
+/// the square: min over identity, three rotations and the four reflections.
+inline fn blockCanon(code: usize) usize {
+    const a = code & 15;
+    const b = (code >> 4) & 15;
+    const c = (code >> 8) & 15;
+    const d = (code >> 12) & 15;
+    const t0 = a | (b << 4) | (c << 8) | (d << 12);
+    const t1 = c | (a << 4) | (d << 8) | (b << 12);
+    const t2 = d | (c << 4) | (b << 8) | (a << 12);
+    const t3 = b | (d << 4) | (a << 8) | (c << 12);
+    const t4 = a | (c << 4) | (b << 8) | (d << 12);
+    const t5 = d | (b << 4) | (c << 8) | (a << 12);
+    const t6 = b | (a << 4) | (d << 8) | (c << 12);
+    const t7 = c | (d << 4) | (a << 8) | (b << 12);
+    return @min(@min(@min(t0, t1), @min(t2, t3)), @min(@min(t4, t5), @min(t6, t7)));
+}
+
+inline fn blockCodes(board: Board) [9]usize {
+    var out: [9]usize = undefined;
+    var n: usize = 0;
+    for (0..core.BoardSize - 1) |r| {
+        for (0..core.BoardSize - 1) |c| {
+            const a = levelOf(board[r][c]);
+            const b = levelOf(board[r][c + 1]);
+            const cc = levelOf(board[r + 1][c]);
+            const d = levelOf(board[r + 1][c + 1]);
+            out[n] = blockCanon(a | (b << 4) | (cc << 8) | (d << 12));
+            n += 1;
+        }
+    }
+    return out;
+}
+
+inline fn blockSumF64(net: *const Net, board: Board) f64 {
+    var sum: f64 = 0;
+    for (blockCodes(board)) |code| sum += net.block[code];
+    return sum;
+}
+
+inline fn blockSumF32(net: *const Net32, board: Board) f32 {
+    var sum: f32 = 0;
+    for (blockCodes(board)) |code| sum += net.block[code];
     return sum;
 }
 
@@ -590,6 +650,10 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         cache.corner_codes = cornerCodes(board);
         for (cache.corner_codes) |code| out += net.corner[code];
     }
+    if (comptime block_head) {
+        cache.block_codes = blockCodes(board);
+        for (cache.block_codes) |code| out += net.block[code];
+    }
     cache.out = out;
     return out;
 }
@@ -619,6 +683,12 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         if (d != 0 and corner_lr_scale != 0) {
             const rate = lr * d * corner_lr_scale;
             for (cache.corner_codes) |code| net.corner[code] -= rate;
+        }
+    }
+    if (comptime block_head) {
+        if (d != 0 and block_lr_scale != 0) {
+            const rate = lr * d * block_lr_scale;
+            for (cache.block_codes) |code| net.block[code] -= rate;
         }
     }
     var dz2: [h2_size]f64 = undefined;
@@ -6040,8 +6110,8 @@ pub fn parseInto(bytes: []const u8, net: *Net) !void {
     parse_count += 1;
     // A `-Dline-head` build also reads the plain MLP file (the shipped warm start) and leaves the
     // table zero, so every candidate starts from exactly the control's value function.
-    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights) - @sizeOf(CornerWeights);
-    if (comptime (line_head or rel_input or corner_head)) {
+    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights) - @sizeOf(CornerWeights) - @sizeOf(BlockWeights);
+    if (comptime (line_head or rel_input or corner_head or block_head)) {
         if (bytes.len == plain_len) {
             try checkVersionedHeader(bytes, file_magic, file_version, .{
                 .magic = error.BadWeightMagic,
@@ -6412,6 +6482,7 @@ pub const Net32 = extern struct {
     wrel: RelWeights32,
     line: LineWeights32,
     corner: CornerWeights32,
+    block: BlockWeights32,
 };
 
 /// f32 evaluation twin of `TailHead`; the base and terminal head are narrowed once when loaded.
@@ -6463,6 +6534,9 @@ pub fn toF32(net: *const Net) Net32 {
     }
     if (comptime corner_head) {
         for (0..corner_len) |k| out.corner[k] = @floatCast(net.corner[k]);
+    }
+    if (comptime block_head) {
+        for (0..block_len) |k| out.block[k] = @floatCast(net.block[k]);
     }
     return out;
 }
@@ -6552,6 +6626,7 @@ fn forwardF32HeadImpl(net: *const Net32, board: Board, comptime simd: bool, w3: 
     }
     if (comptime line_head) out += lineSumF32(net, board);
     if (comptime corner_head) out += cornerSumF32(net, board);
+    if (comptime block_head) out += blockSumF32(net, board);
     return out;
 }
 
@@ -6722,6 +6797,7 @@ pub fn forwardLeafF32PairLut(net: *const Net32, table: []const f32, board: Board
     var out = layer2LeafF32Head(net, &a1, &net.w3, net.b3);
     if (comptime line_head) out += lineSumF32(net, board);
     if (comptime corner_head) out += cornerSumF32(net, board);
+    if (comptime block_head) out += blockSumF32(net, board);
     return out;
 }
 
@@ -6769,6 +6845,7 @@ fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, compti
         var out = layer2LeafF32Head(net, &a1, w3, b3);
         if (comptime line_head) out += lineSumF32(net, board);
         if (comptime corner_head) out += cornerSumF32(net, board);
+        if (comptime block_head) out += blockSumF32(net, board);
         return out;
     }
     var out: f32 = b3;
@@ -6778,6 +6855,7 @@ fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, compti
     }
     if (comptime line_head) out += lineSumF32(net, board);
     if (comptime corner_head) out += cornerSumF32(net, board);
+    if (comptime block_head) out += blockSumF32(net, board);
     return out;
 }
 
@@ -7001,6 +7079,17 @@ test "levelOf maps tiles to log2 levels and clamps large tiles" {
     try std.testing.expectEqual(@as(usize, levels - 1), levelOf(65536));
 }
 
+test "the nine 2x2 block codes are D4-canonical and follow the board dihedral (#new)" {
+    try std.testing.expectEqual(blockCanon(1), blockCanon(1 << 4));
+    var base = blockCodes(sample_board);
+    std.mem.sort(usize, &base, {}, std.sort.asc(usize));
+    for (0..symmetry_count) |k| {
+        var got = blockCodes(transformBoard(k, sample_board));
+        std.mem.sort(usize, &got, {}, std.sort.asc(usize));
+        try std.testing.expectEqualSlices(usize, &base, &got);
+    }
+}
+
 test "a line code is canonical under reversal and the eight codes follow the board dihedral (#new)" {
     try std.testing.expectEqual(lineCode(1, 2, 3, 4), lineCode(4, 3, 2, 1));
     try std.testing.expect(lineCode(1, 2, 3, 4) < lineCode(2, 3, 4, 5));
@@ -7016,12 +7105,13 @@ test "a line code is canonical under reversal and the eight codes follow the boa
 
 test "the line-head build keeps the plain MLP file readable and zero-fills the table (#new)" {
     // The legacy MLP layout is the struct minus the trailing line table; `parse` accepts both.
-    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights) - @sizeOf(CornerWeights);
+    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights) - @sizeOf(CornerWeights) - @sizeOf(BlockWeights);
     const encoded = encode(&std.mem.zeroes(Net));
     const loaded = try parse(encoded[0..@min(encoded.len, plain_len)]);
-    if (comptime (line_head or rel_input or corner_head)) {
+    if (comptime (line_head or rel_input or corner_head or block_head)) {
         for (loaded.line) |w| try std.testing.expectEqual(@as(f64, 0), w);
         for (loaded.corner) |w| try std.testing.expectEqual(@as(f64, 0), w);
+        for (loaded.block) |w| try std.testing.expectEqual(@as(f64, 0), w);
     } else {
         try std.testing.expectEqual(@as(usize, plain_len), encoded.len);
         try std.testing.expectEqual(@as(f64, 0), loaded.b3);

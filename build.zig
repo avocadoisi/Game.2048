@@ -36,6 +36,9 @@ pub fn build(b: *std.Build) void {
     // anchored, canonical under the diagonal swap), added to the value output. The learned form of
     // the "high tiles clustered in a corner block" evaluation.
     const nn_corner_head = b.option(bool, "corner-head", "add the shared corner 2x2 pattern table head to the value net (default false)") orelse false;
+    // 2x2 block head: one shared 16^4 table over all nine 2x2 blocks, each canonical under the full
+    // D4 symmetry of the square. Generalises the corner-2x2 head to every block position.
+    const nn_block_head = b.option(bool, "block-head", "add the shared all-nine 2x2 block pattern table head to the value net (default false)") orelse false;
     // Leaky-ReLU slope for the value MLP. 0 (default) is the plain ReLU the shipped net was trained
     // with, so the default build and the weight files are unchanged; a positive slope keeps the
     // 32-wide second layer from dying, which is one candidate explanation for its capacity ceiling.
@@ -63,6 +66,7 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(bool, "line_head", nn_line_head);
     width_opts.addOption(bool, "rel_input", nn_rel_input);
     width_opts.addOption(bool, "corner_head", nn_corner_head);
+    width_opts.addOption(bool, "block_head", nn_block_head);
     width_opts.addOption(f64, "leaky", nn_leaky);
     width_opts.addOption(bool, "f32_weights", nn_f32);
     width_opts.addOption(f64, "shaping", nn_shaping);
@@ -80,6 +84,7 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(bool, "line_head", false);
     wasm_width_opts.addOption(bool, "rel_input", false);
     wasm_width_opts.addOption(bool, "corner_head", false);
+    wasm_width_opts.addOption(bool, "block_head", false);
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", false);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);
