@@ -1192,6 +1192,10 @@ const all_rows = [_]EvalRow{
     // rung is a fifth ply at the narrowest end - only at <=1 empty (e5n) or across the whole band (e5).
     .{ .name = "nn 2-ply + end 4-ply, 5-ply at 1 empty (#501)", .spec = .{ .nn = .{ .mode = .phase_e5n } } },
     .{ .name = "nn 2-ply + end 5-ply (#501)", .spec = .{ .nn = .{ .mode = .phase_e5 } } },
+    // Midgame 3-ply without the 1e-2 cut bias on top of the phase_e4 endgame: `phase_h4` has the
+    // same shape with the cut and lost to `phase_e4`, so this isolates the cutoff's bias.
+    .{ .name = "nn 3-ply full width + end 4-ply (#new)", .spec = .{ .nn = .{ .mode = .phase_e4_3f } } },
+    .{ .name = "nn 3-ply cut 3e-3 + end 4-ply (#new)", .spec = .{ .nn = .{ .mode = .phase_e4_3t } } },
 };
 
 const Eval = struct {
@@ -1701,6 +1705,14 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
             const scale = try envFloat("GAME2048_REL_LR", "a number in [0, 1000]", text, "");
             try envRange("GAME2048_REL_LR must be in [0, 1000], got {d}\n", scale >= 0 and scale <= 1000, .{scale});
             nn.rel_lr_scale = scale;
+        }
+    }
+    // The corner-2x2 table's step (`-Dcorner-head` builds only): `GAME2048_CORNER_LR=<s>`.
+    if (comptime nn.corner_head) {
+        if (map.get("GAME2048_CORNER_LR")) |text| {
+            const scale = try envFloat("GAME2048_CORNER_LR", "a number in [0, 1000]", text, "");
+            try envRange("GAME2048_CORNER_LR must be in [0, 1000], got {d}\n", scale >= 0 and scale <= 1000, .{scale});
+            nn.corner_lr_scale = scale;
         }
     }
 }
@@ -2414,6 +2426,15 @@ pub fn main(init: std.process.Init) !void {
             const ls = nn.lineTableStats(&net);
             std.debug.print("line head: lr_scale={d} table rms={d:.4} max={d:.4}\n", .{ nn.line_lr_scale, ls.rms, ls.max });
         }
+        if (comptime nn.corner_head) {
+            var sum2: f64 = 0;
+            var hi: f64 = 0;
+            for (net.corner) |w| {
+                sum2 += w * w;
+                hi = @max(hi, @abs(w));
+            }
+            std.debug.print("corner head: lr_scale={d} table rms={d:.4} max={d:.4}\n", .{ nn.corner_lr_scale, @sqrt(sum2 / @as(f64, @floatFromInt(nn.corner_len))), hi });
+        }
         if (spec.popart != .none) std.debug.print("PopArt EMA: target μ={d:.3}, var={d:.3}, σ={d:.3} (n={d}); value μ={d:.3}, var={d:.3}, σ={d:.3} (n={d})\n", .{
             popart_state.mu,
             popart_state.variance(),
@@ -2668,7 +2689,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 70), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 72), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -2713,6 +2734,10 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqual(nn.Mode.phase_e5n, all_rows[68].spec.nn.mode);
     try std.testing.expectEqualStrings("nn 2-ply + end 5-ply (#501)", all_rows[69].name);
     try std.testing.expectEqual(nn.Mode.phase_e5, all_rows[69].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 3-ply full width + end 4-ply (#new)", all_rows[70].name);
+    try std.testing.expectEqual(nn.Mode.phase_e4_3f, all_rows[70].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 3-ply cut 3e-3 + end 4-ply (#new)", all_rows[71].name);
+    try std.testing.expectEqual(nn.Mode.phase_e4_3t, all_rows[71].spec.nn.mode);
     try std.testing.expectEqual(nn.Mode.phase_h4_mass, all_rows[58].spec.nn.mode);
 }
 

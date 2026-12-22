@@ -38,6 +38,17 @@ const LineWeights32 = if (line_head) [line_len]f32 else [0]f32;
 const LineCodes = if (line_head) [8]usize else [0]usize;
 /// Set from `GAME2048_LINE_LR`: the line table's per-move step as a multiple of the MLP's lr.
 pub var line_lr_scale: f64 = 1.0;
+/// Corner-block head (`-Dcorner-head`, default off): one shared 16^4 table over the four corner 2x2
+/// blocks, each read corner-cell first (a=corner, b=along row, c=along column, d=diagonal) and
+/// canonicalised under the diagonal swap b<->c. The learned form of the "high tiles clustered in a
+/// corner block" evaluation: unlike the line table it carries 2x2 interactions.
+pub const corner_head: bool = width.corner_head;
+pub const corner_len: usize = if (corner_head) 1 << 16 else 0;
+const CornerWeights = if (corner_head) [corner_len]f64 else [0]f64;
+const CornerWeights32 = if (corner_head) [corner_len]f32 else [0]f32;
+const CornerCodes = if (corner_head) [4]usize else [0]usize;
+/// Set from `GAME2048_CORNER_LR`: the corner table's per-move step as a multiple of the MLP's lr.
+pub var corner_lr_scale: f64 = 1.0;
 /// Level-relative input block (`-Drel-input`, default off): a second one-hot row per cell indexing
 /// the cell's level relative to the board's maximum tile (`max_level - level`), with every empty
 /// cell taking the last row. The absolute block stays: the two blocks are summed into the same first
@@ -136,6 +147,8 @@ pub const Net = extern struct {
     wrel: RelWeights,
     /// The row/column pattern table; zero length unless the build sets `-Dline-head`.
     line: LineWeights,
+    /// The corner-2x2 pattern table; zero length unless the build sets `-Dcorner-head`.
+    corner: CornerWeights,
 
     pub fn init(rng: std.Random) Net {
         var net = std.mem.zeroes(Net);
@@ -218,6 +231,8 @@ pub const Cache = struct {
     /// The eight canonical line codes of the same board (empty unless `-Dline-head`); `trainCapped`
     /// reads them so one step updates every line the afterstate actually shows.
     line_codes: LineCodes = undefined,
+    /// The four canonical corner-block codes of the same board (empty unless `-Dcorner-head`).
+    corner_codes: CornerCodes = undefined,
     /// The active relative-level rows of the same board (empty unless `-Drel-input`).
     rel_rows: RelRows = undefined,
 };
@@ -263,6 +278,36 @@ inline fn lineSumF64(net: *const Net, board: Board) f64 {
 inline fn lineSumF32(net: *const Net32, board: Board) f32 {
     var sum: f32 = 0;
     for (lineCodes(board)) |code| sum += net.line[code];
+    return sum;
+}
+
+/// A corner 2x2 block with the board corner first: a=corner, b=along the row, c=along the column,
+/// d=the diagonal cell. Canonical under the diagonal swap b<->c (the board's transpose).
+inline fn cornerCode(a: usize, b: usize, c: usize, d: usize) usize {
+    const one = a | (b << 4) | (c << 8) | (d << 12);
+    const two = a | (c << 4) | (b << 8) | (d << 12);
+    return @min(one, two);
+}
+
+inline fn cornerCodes(board: Board) [4]usize {
+    const n = core.BoardSize - 1;
+    return .{
+        cornerCode(levelOf(board[0][0]), levelOf(board[0][1]), levelOf(board[1][0]), levelOf(board[1][1])),
+        cornerCode(levelOf(board[0][n]), levelOf(board[0][n - 1]), levelOf(board[1][n]), levelOf(board[1][n - 1])),
+        cornerCode(levelOf(board[n][0]), levelOf(board[n][1]), levelOf(board[n - 1][0]), levelOf(board[n - 1][1])),
+        cornerCode(levelOf(board[n][n]), levelOf(board[n][n - 1]), levelOf(board[n - 1][n]), levelOf(board[n - 1][n - 1])),
+    };
+}
+
+inline fn cornerSumF64(net: *const Net, board: Board) f64 {
+    var sum: f64 = 0;
+    for (cornerCodes(board)) |code| sum += net.corner[code];
+    return sum;
+}
+
+inline fn cornerSumF32(net: *const Net32, board: Board) f32 {
+    var sum: f32 = 0;
+    for (cornerCodes(board)) |code| sum += net.corner[code];
     return sum;
 }
 
@@ -541,6 +586,10 @@ fn forwardImpl(net: *const Net, board: Board, cache: *Cache, comptime rows_mode:
         cache.line_codes = lineCodes(board);
         for (cache.line_codes) |code| out += net.line[code];
     }
+    if (comptime corner_head) {
+        cache.corner_codes = cornerCodes(board);
+        for (cache.corner_codes) |code| out += net.corner[code];
+    }
     cache.out = out;
     return out;
 }
@@ -564,6 +613,12 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
         if (d != 0 and line_lr_scale != 0) {
             const rate = lr * d * line_lr_scale;
             for (cache.line_codes) |code| net.line[code] -= rate;
+        }
+    }
+    if (comptime corner_head) {
+        if (d != 0 and corner_lr_scale != 0) {
+            const rate = lr * d * corner_lr_scale;
+            for (cache.corner_codes) |code| net.corner[code] -= rate;
         }
     }
     var dz2: [h2_size]f64 = undefined;
@@ -2675,6 +2730,12 @@ pub const Mode = enum {
     phase_e5n,
     /// `phase_e4` with 5-ply in the whole endgame band: 2-ply above 3 empties, 5-ply at ≤2 (#501).
     phase_e5,
+    /// `phase_e4` with a full-width 3-ply midgame: 3-ply above 3 empties with no spawn cut, then the
+    /// same 4-ply / 1e-2 endgame as `phase_e4`. `phase_h4` has the same shape but its midgame keeps
+    /// the 1e-2 cut and lost to `phase_e4`; this asks whether the cut bias is what ate the gain.
+    phase_e4_3f,
+    /// The same with a 3e-3 midgame cut: less biased than `phase_h4`, cheaper than full width.
+    phase_e4_3t,
     /// `phase_h4` with a tighter endgame cut (3e-3 instead of 1e-2), i.e. pruning less than `phase_h4`
     /// and more than `phase_h4f`: the same probe in the other direction (#137).
     phase_h4c3,
@@ -2815,6 +2876,14 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
         .{ .min_empty = 0, .ply = 5, .cutoff = deep3_cutoff },
     };
+    const phase_e4_3f = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
+    const phase_e4_3t = [_]Phase{
+        .{ .min_empty = 3, .ply = 3, .cutoff = 3e-3 },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+    };
     const phase_h4c3 = [_]Phase{
         .{ .min_empty = 3, .ply = 3, .cutoff = deep3_cutoff },
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-3 },
@@ -2870,6 +2939,8 @@ fn schedule(mode: Mode) []const Phase {
         .phase_e4c3 => &phase_schedules.phase_e4c3,
         .phase_e5n => &phase_schedules.phase_e5n,
         .phase_e5 => &phase_schedules.phase_e5,
+        .phase_e4_3f => &phase_schedules.phase_e4_3f,
+        .phase_e4_3t => &phase_schedules.phase_e4_3t,
         .phase_h4_mass => &phase_schedules.phase_h4_mass,
         .phase_h5 => &phase_schedules.phase_h5,
         .phase_h4f => &phase_schedules.phase_h4f,
@@ -3006,7 +3077,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -3015,7 +3086,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -5969,8 +6040,8 @@ pub fn parseInto(bytes: []const u8, net: *Net) !void {
     parse_count += 1;
     // A `-Dline-head` build also reads the plain MLP file (the shipped warm start) and leaves the
     // table zero, so every candidate starts from exactly the control's value function.
-    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights);
-    if (comptime (line_head or rel_input)) {
+    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights) - @sizeOf(CornerWeights);
+    if (comptime (line_head or rel_input or corner_head)) {
         if (bytes.len == plain_len) {
             try checkVersionedHeader(bytes, file_magic, file_version, .{
                 .magic = error.BadWeightMagic,
@@ -6340,6 +6411,7 @@ pub const Net32 = extern struct {
     wf: [feature_count][h1_size]f32,
     wrel: RelWeights32,
     line: LineWeights32,
+    corner: CornerWeights32,
 };
 
 /// f32 evaluation twin of `TailHead`; the base and terminal head are narrowed once when loaded.
@@ -6388,6 +6460,9 @@ pub fn toF32(net: *const Net) Net32 {
     }
     if (comptime line_head) {
         for (0..line_len) |k| out.line[k] = @floatCast(net.line[k]);
+    }
+    if (comptime corner_head) {
+        for (0..corner_len) |k| out.corner[k] = @floatCast(net.corner[k]);
     }
     return out;
 }
@@ -6476,6 +6551,7 @@ fn forwardF32HeadImpl(net: *const Net32, board: Board, comptime simd: bool, w3: 
         out += w3[j] * act32(z);
     }
     if (comptime line_head) out += lineSumF32(net, board);
+    if (comptime corner_head) out += cornerSumF32(net, board);
     return out;
 }
 
@@ -6645,6 +6721,7 @@ pub fn forwardLeafF32PairLut(net: *const Net32, table: []const f32, board: Board
     }
     var out = layer2LeafF32Head(net, &a1, &net.w3, net.b3);
     if (comptime line_head) out += lineSumF32(net, board);
+    if (comptime corner_head) out += cornerSumF32(net, board);
     return out;
 }
 
@@ -6691,6 +6768,7 @@ fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, compti
     if (comptime batched) {
         var out = layer2LeafF32Head(net, &a1, w3, b3);
         if (comptime line_head) out += lineSumF32(net, board);
+        if (comptime corner_head) out += cornerSumF32(net, board);
         return out;
     }
     var out: f32 = b3;
@@ -6699,6 +6777,7 @@ fn forwardLeafF32HeadImpl(net: *const Net32, board: Board, cache: *Cache, compti
         out += w3[j] * act32(z);
     }
     if (comptime line_head) out += lineSumF32(net, board);
+    if (comptime corner_head) out += cornerSumF32(net, board);
     return out;
 }
 
@@ -6937,11 +7016,12 @@ test "a line code is canonical under reversal and the eight codes follow the boa
 
 test "the line-head build keeps the plain MLP file readable and zero-fills the table (#new)" {
     // The legacy MLP layout is the struct minus the trailing line table; `parse` accepts both.
-    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights);
+    const plain_len = header_len + @sizeOf(Net) - @sizeOf(LineWeights) - @sizeOf(RelWeights) - @sizeOf(CornerWeights);
     const encoded = encode(&std.mem.zeroes(Net));
     const loaded = try parse(encoded[0..@min(encoded.len, plain_len)]);
-    if (comptime line_head) {
+    if (comptime (line_head or rel_input or corner_head)) {
         for (loaded.line) |w| try std.testing.expectEqual(@as(f64, 0), w);
+        for (loaded.corner) |w| try std.testing.expectEqual(@as(f64, 0), w);
     } else {
         try std.testing.expectEqual(@as(usize, plain_len), encoded.len);
         try std.testing.expectEqual(@as(f64, 0), loaded.b3);
@@ -7451,7 +7531,7 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
+pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);
