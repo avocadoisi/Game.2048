@@ -1180,6 +1180,18 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 2-ply + end 3-ply wide (#501)", .spec = .{ .nn = .{ .mode = .phase_e3w } } },
     .{ .name = "nn 2-ply + end 4-ply narrow (#501)", .spec = .{ .nn = .{ .mode = .phase_e4n } } },
     .{ .name = "nn 2-ply + end 3/4-ply stair (#501)", .spec = .{ .nn = .{ .mode = .phase_e34 } } },
+    // #501 threshold sweep: the 4-ply band widened one step (≤3 empties), and the endgame cut
+    // dropped (full width at ≤2 empties).
+    .{ .name = "nn 2-ply + end 4-ply wide (#501)", .spec = .{ .nn = .{ .mode = .phase_e4w } } },
+    .{ .name = "nn 2-ply + end 4-ply full width (#501)", .spec = .{ .nn = .{ .mode = .phase_e4f } } },
+    // #501 cut sweep on the endgame 4-ply rows: full width lost 8.1k vs the 1e-2 cut, so both sides
+    // of the 1e-2 point are tested (looser 3e-2 and tighter 3e-3).
+    .{ .name = "nn 2-ply + end 4-ply cut 3e-2 (#501)", .spec = .{ .nn = .{ .mode = .phase_e4c30 } } },
+    .{ .name = "nn 2-ply + end 4-ply cut 3e-3 (#501)", .spec = .{ .nn = .{ .mode = .phase_e4c3 } } },
+    // #501 endgame depth: the endgame depth plateau is at <=2 empties (e34/e4w ties), so the next
+    // rung is a fifth ply at the narrowest end - only at <=1 empty (e5n) or across the whole band (e5).
+    .{ .name = "nn 2-ply + end 4-ply, 5-ply at 1 empty (#501)", .spec = .{ .nn = .{ .mode = .phase_e5n } } },
+    .{ .name = "nn 2-ply + end 5-ply (#501)", .spec = .{ .nn = .{ .mode = .phase_e5 } } },
 };
 
 const Eval = struct {
@@ -2656,7 +2668,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 64), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 70), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);
@@ -2689,6 +2701,18 @@ test "eval row table is the single row source (#310)" {
         else => unreachable,
     }) - @as(u8, @backingInt(nn.Mode.phase_e3)));
     try std.testing.expectEqualStrings("nn 2-ply + end 4-ply (#501)", all_rows[60].name);
+    try std.testing.expectEqualStrings("nn 2-ply + end 4-ply wide (#501)", all_rows[64].name);
+    try std.testing.expectEqual(nn.Mode.phase_e4w, all_rows[64].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 2-ply + end 4-ply full width (#501)", all_rows[65].name);
+    try std.testing.expectEqual(nn.Mode.phase_e4f, all_rows[65].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 2-ply + end 4-ply cut 3e-2 (#501)", all_rows[66].name);
+    try std.testing.expectEqual(nn.Mode.phase_e4c30, all_rows[66].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 2-ply + end 4-ply cut 3e-3 (#501)", all_rows[67].name);
+    try std.testing.expectEqual(nn.Mode.phase_e4c3, all_rows[67].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 2-ply + end 4-ply, 5-ply at 1 empty (#501)", all_rows[68].name);
+    try std.testing.expectEqual(nn.Mode.phase_e5n, all_rows[68].spec.nn.mode);
+    try std.testing.expectEqualStrings("nn 2-ply + end 5-ply (#501)", all_rows[69].name);
+    try std.testing.expectEqual(nn.Mode.phase_e5, all_rows[69].spec.nn.mode);
     try std.testing.expectEqual(nn.Mode.phase_h4_mass, all_rows[58].spec.nn.mode);
 }
 
