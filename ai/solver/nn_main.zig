@@ -1707,6 +1707,11 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
             nn.rel_lr_scale = scale;
         }
     }
+    // `GAME2048_FREEZE_MLP=1`: only the pattern-table heads train, the MLP weights stay fixed, so
+    // the table fits the Bellman residual of the frozen MLP (with `-Dcorner-head` etc.).
+    if (map.get("GAME2048_FREEZE_MLP")) |on| {
+        nn.freeze_mlp = !std.mem.eql(u8, on, "0");
+    }
     // The all-blocks 2x2 table's step (`-Dblock-head` builds only): `GAME2048_BLOCK_LR=<s>`.
     if (comptime nn.block_head) {
         if (map.get("GAME2048_BLOCK_LR")) |text| {

@@ -49,6 +49,10 @@ const CornerWeights32 = if (corner_head) [corner_len]f32 else [0]f32;
 const CornerCodes = if (corner_head) [4]usize else [0]usize;
 /// Set from `GAME2048_CORNER_LR`: the corner table's per-move step as a multiple of the MLP's lr.
 pub var corner_lr_scale: f64 = 1.0;
+/// Set from `GAME2048_FREEZE_MLP=1`: `trainCapped` applies only the pattern-table updates (corner,
+/// line, block) and leaves the MLP weights fixed. The table then fits the Bellman residual of the
+/// frozen MLP instead of the MLP absorbing it; the self-play policy still uses the updated value.
+pub var freeze_mlp: bool = false;
 /// 2x2 block head (`-Dblock-head`, default off): one shared 16^4 table over all nine 2x2 blocks of
 /// the board, each block canonicalised under the full D4 symmetry of a square (min of its 8
 /// transforms), added to the value output. Generalises the corner-2x2 head to every block position.
@@ -691,6 +695,7 @@ pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_cl
             for (cache.block_codes) |code| net.block[code] -= rate;
         }
     }
+    if (freeze_mlp) return;
     var dz2: [h2_size]f64 = undefined;
     var da1: [h1_size]f64 = undefined;
     if (comptime width.simd) {
