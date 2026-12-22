@@ -5151,3 +5151,27 @@ leaves/move 37,833（e4 9,819 の 3.9 倍、40 局 1,395 s vs 331 s）。終盤�
 `phase_h4` 169,038.4 とほぼ同じ）。leaves/move 16,090（e4 の 1.64 倍）、eval 569 s（e4 331 s）。
 **中盤 3-ply + 終盤 4-ply の負けはカットのバイアスではなく、中盤 3-ply そのものが e4 の full-width 2-ply より
 弱い**（あるいは中盤の 3-ply が V の近似誤差を突く）。行 70/71（`phase_e4_3f/3t`）は commit 7039b50 に opt-in で残る。
+
+## 2026-12-22: 角 2×2 パターンテーブルを同梱 net に採用（既定化・出荷）
+
+5/5 の独立 seed集合・tape で正だった角 2×2 パターンテーブル（平均 **+1,160 ± ~500**、選択 config の
+candidate 155,072.4 vs control 153,309.4）を既定の `Net` に採用し、同梱 net を差し替えた。
+
+- `corner_head` を既定 on（`-Dcorner-head=false` で off）。テーブルは角セル基準・対角線正準化の
+  34,816 項に**密に** index する（`(a*16+d)*136 + pairIndex(b,c)`、旧 65,536 スロットと同じパターン）。
+  同じ seed の学習が密 index でも bit-identical（MLP prefix 一致、34,816 パターン全一致）であることを確認。
+- `Net` 296,456 → **574,984 B**（+278,528）、`nn_weights.f32.bin` 287,508 B、wasm 2,429,413 → **2,712,007 B**。
+- `GAME2048_CORNER_LR` の既定は 16（採用値。モジュール既定は 1 のまま、nn_main が既定 16 を入れる）。
+- 学習レシピは不変（12 seed × 7,000 局、seed 29..40、`/tmp/shipped-v1.bin` から、排他規約、par batch 6）。
+  産出 soup は選択 config の candidate を完全再現（テープ 29000: 155,742.1 / 29320: 154,402.7、
+  平均 155,072.4）。同梱 `nn_weights.bin` の sha256 は `748abedf6931074f…`。
+- 副産物の修正: テーブル更新に `step_clip` を適用（重複コードは出現回数を数えて要素ごとに cap）、
+  `gradOf` に角テーブルの勾配、`parseInto` のゼロ埋めを `@memset` に（stack の一時 `Net` を除去）、
+  `Staged.init` を `initInto` に（7 Net の値返しで Debug test の 8 MiB stack が溢れていた）、
+  quantize に角ブロックを追加、`Staged` テストのコピーを `@memcpy` に。
+- `solver.zig` の golden（nn / nn2）を再録、`policy_info` の score/reach と README の表・
+  `src/web/ranking.json`（15 方針、コンパクト JSON に戻した）を現行 net の ranking で更新。
+  ranking（seed 1000、40 局、±3k〜5k の se）: nn2e4 170,895.6 / nn3e 163,758.8 / nn3 161,978.6 /
+  nn2 153,248.6 / nn2e3 153,021.0（40 局なので個別の上下はノイズ内、nn2e4 +753 は画面の +1.2k と整合）。
+- テスト: `zig build test -Dslow-tests=false`（509+ 本）、`test-nn` 203/203、`test-nn-main`（simd on/off 両方）、
+  `test-solver` の golden 2 本、wasm smoke / wasm-root / node tests 38 本、`gate.sh fast` すべて緑。

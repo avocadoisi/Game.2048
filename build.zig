@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
     // Corner-2x2 block pattern head: one shared table over the four corner 2x2 blocks (corner cell
     // anchored, canonical under the diagonal swap), added to the value output. The learned form of
     // the "high tiles clustered in a corner block" evaluation.
-    const nn_corner_head = b.option(bool, "corner-head", "add the shared corner 2x2 pattern table head to the value net (default false)") orelse false;
+    const nn_corner_head = b.option(bool, "corner-head", "add the shared corner 2x2 pattern table head to the value net (default true)") orelse true;
     // 2x2 block head: one shared 16^4 table over all nine 2x2 blocks, each canonical under the full
     // D4 symmetry of the square. Generalises the corner-2x2 head to every block position.
     const nn_block_head = b.option(bool, "block-head", "add the shared all-nine 2x2 block pattern table head to the value net (default false)") orelse false;
@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(bool, "simd", true);
     wasm_width_opts.addOption(bool, "line_head", false);
     wasm_width_opts.addOption(bool, "rel_input", false);
-    wasm_width_opts.addOption(bool, "corner_head", false);
+    wasm_width_opts.addOption(bool, "corner_head", nn_corner_head);
     wasm_width_opts.addOption(bool, "block_head", false);
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", false);

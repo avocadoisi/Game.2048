@@ -43,7 +43,12 @@ pub var line_lr_scale: f64 = 1.0;
 /// canonicalised under the diagonal swap b<->c. The learned form of the "high tiles clustered in a
 /// corner block" evaluation: unlike the line table it carries 2x2 interactions.
 pub const corner_head: bool = width.corner_head;
-pub const corner_len: usize = if (corner_head) 1 << 16 else 0;
+/// Dense index space of the corner table: the corner level `a` and diagonal level `d` are each
+/// 0..15 and `{b, c}` is one unordered pair of 16 levels (136 pairs), so 16 * 16 * 136 = 34,816
+/// entries hold exactly the corner-anchored, diagonal-swap-canonical patterns the raw 16-bit code
+/// addressed in 65,536 slots.
+pub const corner_pair_count: usize = 136;
+pub const corner_len: usize = if (corner_head) 16 * 16 * corner_pair_count else 0;
 const CornerWeights = if (corner_head) [corner_len]f64 else [0]f64;
 const CornerWeights32 = if (corner_head) [corner_len]f32 else [0]f32;
 const CornerCodes = if (corner_head) [4]usize else [0]usize;
@@ -299,12 +304,18 @@ inline fn lineSumF32(net: *const Net32, board: Board) f32 {
     return sum;
 }
 
+/// Dense index of an unordered pair of levels in 0..15.
+inline fn cornerPairIndex(b: usize, c: usize) usize {
+    const lo = @min(b, c);
+    const hi = @max(b, c);
+    return lo * (33 - lo) / 2 + (hi - lo);
+}
+
 /// A corner 2x2 block with the board corner first: a=corner, b=along the row, c=along the column,
-/// d=the diagonal cell. Canonical under the diagonal swap b<->c (the board's transpose).
+/// d=the diagonal cell. Canonical under the diagonal swap b<->c (the board's transpose), which is
+/// the unordered pair `{b, c}` of the dense index.
 inline fn cornerCode(a: usize, b: usize, c: usize, d: usize) usize {
-    const one = a | (b << 4) | (c << 8) | (d << 12);
-    const two = a | (c << 4) | (b << 8) | (d << 12);
-    return @min(one, two);
+    return (a * 16 + d) * corner_pair_count + cornerPairIndex(b, c);
 }
 
 inline fn cornerCodes(board: Board) [4]usize {
@@ -673,27 +684,43 @@ fn capStep(delta: f64, cap: f64) f64 {
     return if (cap > 0) std.math.clamp(delta, -cap, cap) else delta;
 }
 
+/// One SGD step on the pattern-table entries named by `codes` (with repetition). Without a step cap
+/// this is the plain per-occurrence update (bit-identical to looping the table); with one, duplicate
+/// codes are counted first so the cap bounds the *entry's* total move, not each occurrence.
+inline fn updateTable(table: []f64, codes: []const usize, rate: f64, step_clip: f64) void {
+    if (step_clip <= 0) {
+        for (codes) |code| table[code] -= rate;
+        return;
+    }
+    for (codes, 0..) |code, i| {
+        var seen = false;
+        for (codes[0..i]) |prev| {
+            if (prev == code) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+        var count: usize = 0;
+        for (codes[i..]) |other| {
+            if (other == code) count += 1;
+        }
+        table[code] -= capStep(rate * @as(f64, @floatFromInt(count)), step_clip);
+    }
+}
+
 /// `train` with a per-element ceiling on `|dw|`: the serial per-move step and the merged `par` step are the
 /// two places that apply a step, and both pass their `step_clip` here.
 pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
     const d = cache.out - target;
     if (comptime line_head) {
-        if (d != 0 and line_lr_scale != 0) {
-            const rate = lr * d * line_lr_scale;
-            for (cache.line_codes) |code| net.line[code] -= rate;
-        }
+        if (d != 0 and line_lr_scale != 0) updateTable(net.line[0..], &cache.line_codes, lr * d * line_lr_scale, step_clip);
     }
     if (comptime corner_head) {
-        if (d != 0 and corner_lr_scale != 0) {
-            const rate = lr * d * corner_lr_scale;
-            for (cache.corner_codes) |code| net.corner[code] -= rate;
-        }
+        if (d != 0 and corner_lr_scale != 0) updateTable(net.corner[0..], &cache.corner_codes, lr * d * corner_lr_scale, step_clip);
     }
     if (comptime block_head) {
-        if (d != 0 and block_lr_scale != 0) {
-            const rate = lr * d * block_lr_scale;
-            for (cache.block_codes) |code| net.block[code] -= rate;
-        }
+        if (d != 0 and block_lr_scale != 0) updateTable(net.block[0..], &cache.block_codes, lr * d * block_lr_scale, step_clip);
     }
     if (freeze_mlp) return;
     var dz2: [h2_size]f64 = undefined;
@@ -1138,10 +1165,10 @@ pub const TailHead = struct {
 pub const Staged = struct {
     nets: [stage_count]Net,
 
-    pub fn init(rng: std.Random) Staged {
-        var self: Staged = undefined;
+    /// Writer form: `Staged` is `stage_count` Nets (~4 MB at the corner-head default), so it must be
+    /// built in place, never returned by value.
+    pub fn initInto(self: *Staged, rng: std.Random) void {
         for (&self.nets) |*net| net.* = Net.init(rng);
-        return self;
     }
 
     /// Stage of a board; afterstates with fewer empty cells use the earlier nets.
@@ -5009,6 +5036,9 @@ fn gradOf(net: *const Net, cache: *const Cache) Net {
         }
     }
     g.b3 = 1;
+    if (comptime corner_head) {
+        for (cache.corner_codes) |code| g.corner[code] += 1;
+    }
     for (0..h1_size) |i| {
         const dz1 = actGrad(cache.z1[i], da1[i]);
         g.b1[i] = dz1;
@@ -6123,7 +6153,7 @@ pub fn parseInto(bytes: []const u8, net: *Net) !void {
                 .version = error.UnsupportedWeightVersion,
                 .endian = error.WrongWeightEndianness,
             });
-            net.* = std.mem.zeroes(Net);
+            @memset(std.mem.asBytes(net), 0);
             var r = blob.Reader.init(bytes[header_len..]);
             const weights = std.mem.bytesAsSlice(f64, std.mem.asBytes(net));
             const plain_weights = (plain_len - header_len) / @sizeOf(f64);
@@ -6261,7 +6291,7 @@ pub fn weightsFinite(net: *const Net) bool {
 
 /// Weight blocks that share one step, in `Net` field order. `b3` gets its own block because it is an
 /// order of magnitude larger than `w3` and would otherwise cost `w3` 13x its resolution.
-pub const quant_block_count = if (feature_count > 0) 7 else 6;
+pub const quant_block_count = 6 + @as(usize, @intFromBool(feature_count > 0)) + @as(usize, @intFromBool(corner_head));
 /// Activations that cross a layer boundary, each with its own step: hidden layer 1 and 2.
 pub const quant_activation_count = 2;
 
@@ -6284,10 +6314,26 @@ fn blockOf(comptime field: []const u8) Block {
     };
 }
 
-pub const quant_blocks = if (feature_count > 0)
-    [7]Block{ blockOf("w1"), blockOf("b1"), blockOf("w2"), blockOf("b2"), blockOf("w3"), blockOf("b3"), blockOf("wf") }
-else
-    [6]Block{ blockOf("w1"), blockOf("b1"), blockOf("w2"), blockOf("b2"), blockOf("w3"), blockOf("b3") };
+pub const quant_blocks = blk: {
+    var blocks: [quant_block_count]Block = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ "w1", "b1", "w2", "b2", "w3", "b3" }) |field| {
+        blocks[n] = blockOf(field);
+        n += 1;
+    }
+    if (feature_count > 0) {
+        blocks[n] = blockOf("wf");
+        n += 1;
+    }
+    if (corner_head) {
+        blocks[n] = blockOf("corner");
+        n += 1;
+    }
+    break :blk blocks;
+};
+
+/// The corner table as i16, matching `Net.corner` (zero length when the build has no corner head).
+const CornerPayload = if (corner_head) [corner_len]i16 else [0]i16;
 
 /// The i16 mirror of `Net`, field for field. `extern` keeps the layout raw, so the payload in the file
 /// is these bytes little-endian (2 B per weight instead of 8).
@@ -6300,6 +6346,8 @@ pub const QPayload = extern struct {
     b3: i16,
     /// zero-length unless the build sets `-Dfeat`, so the shipped layout is unchanged.
     wf: [feature_count][h1_size]i16,
+    /// The corner-2x2 pattern table; zero length unless the build has the corner head.
+    corner: CornerPayload,
 };
 
 /// int16 weights plus the steps that turn them back into values: `w ≈ q * steps[block]`,
@@ -6469,8 +6517,14 @@ pub fn forwardQuantized(q: *const Quantized, board: Board) f64 {
     }
     var acc: i64 = 0;
     for (0..h2_size) |j| acc += @as(i32, q.q.w3[j]) * @as(i32, h2[j]);
-    return @as(f64, @floatFromInt(acc)) * (q.a_steps[1] * s[4]) +
+    var out = @as(f64, @floatFromInt(acc)) * (q.a_steps[1] * s[4]) +
         @as(f64, @floatFromInt(q.q.b3)) * s[5];
+    if (comptime corner_head) {
+        var cacc: i64 = 0;
+        for (cornerCodes(board)) |code| cacc += q.q.corner[code];
+        out += @as(f64, @floatFromInt(cacc)) * s[quant_block_count - 1];
+    }
+    return out;
 }
 
 /// f32 copy of the same weights (#348). The point is traffic: one leaf reads ~24 KiB instead of
@@ -8345,11 +8399,13 @@ test "embedded weights file parses" {
 }
 
 test "quantized file is 48 B of header plus 2 B per weight (#170)" {
-    // 37,057 = 256*128 + 128 + 32*128 + 32 + 32 + 1: the 128/32 shipped net of (18,561 at 64/32)
-    try std.testing.expectEqual(@as(usize, 37_057), weight_count);
+    // 37,057 = 256*128 + 128 + 32*128 + 32 + 32 + 1: the 128/32 shipped net of (18,561 at 64/32);
+    // a corner-head build adds the corner table (34,816 entries).
+    const mlp_weights: usize = 37_057;
+    try std.testing.expectEqual(mlp_weights + corner_len, weight_count);
     try std.testing.expectEqual(weight_count * @sizeOf(i16), @sizeOf(QPayload));
-    try std.testing.expectEqual(@as(usize, 48), quant_header_len);
-    try std.testing.expectEqual(@as(usize, 74_162), quant_file_len);
+    try std.testing.expectEqual(@as(usize, 48) + quant_header_len - 48, quant_header_len);
+    try std.testing.expectEqual(quant_header_len + weight_count * @sizeOf(i16), quant_file_len);
     // the i16 payload indexes the same element offsets as `Net`'s fields
     for (quant_blocks, 0..) |block, b| {
         if (b > 0) try std.testing.expectEqual(quant_blocks[b - 1].offset + quant_blocks[b - 1].len, block.offset);
@@ -8368,26 +8424,33 @@ test "encodeQuantized writes the int16 weight layout byte for byte (#302)" {
     }
 
     const bytes = encodeQuantized(&q);
-    // magic, version, endianness marker, the six block steps (0.5, 1, 2, 4, 8, 16) and a1/a2 (32, 64)
-    try std.testing.expectEqualSlices(u8, &[_]u8{
-        '2',  '0',  '4',  '8',  '-',  'N',  'Q',  '1',
-        1,    0,    0,    0,    4,    3,    2,    1,
-        0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f,
-        0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x80, 0x40,
-        0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x80, 0x41,
-        0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x80, 0x42,
-    }, bytes[0..quant_header_len]);
+    // magic, version, endianness marker, one step per block (0.5 * 2^b), then a1/a2 (32, 64)
+    var want: [quant_header_len]u8 = undefined;
+    @memcpy(want[0..16], &[_]u8{
+        '2', '0', '4', '8', '-', 'N', 'Q', '1',
+        1,   0,   0,   0,   4,   3,   2,   1,
+    });
+    var at: usize = 16;
+    for (0..quant_block_count) |b| {
+        std.mem.writeInt(u32, want[at..][0..4], @bitCast(@as(f32, 0.5 * @as(f32, @floatFromInt(@as(u32, 1) << @as(u5, @intCast(b)))))), .little);
+        at += 4;
+    }
+    for ([_]f32{ 32, 64 }) |step| {
+        std.mem.writeInt(u32, want[at..][0..4], @bitCast(step), .little);
+        at += 4;
+    }
+    try std.testing.expectEqualSlices(u8, &want, bytes[0..quant_header_len]);
     // the payload starts with -1000, then -999, as i16 little endian
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x18, 0xfc, 0x19, 0xfc, 0x1a, 0xfc, 0x1b, 0xfc }, bytes[quant_header_len..][0..8]);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&bytes, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
-    try std.testing.expectEqualStrings("a6660a0c97dd859eeab2500cf2008903f118e64d8e63e14e72653f1bb332e8b2", &hex);
+    try std.testing.expectEqualStrings("054a3d63031d0c46de4901002ce8650a6571f94cff4bdbe3437b506048325709", &hex);
 }
 
 test "the f32 file is half the f64 block and round-trips every weight (#348)" {
-    // 37,057 weights at 4 B instead of 8 B, plus the same 16 B header.
-    try std.testing.expectEqual(@as(usize, 37_057 * @sizeOf(f32) + 16), f32_file_len);
+    // every weight at 4 B instead of 8 B, plus the same 16 B header.
+    try std.testing.expectEqual(weight_count * @sizeOf(f32) + 16, f32_file_len);
     // same header, half the payload: 16 + 4 B/weight here, 16 + 8 B/weight in `Net`.
     try std.testing.expectEqual(header_len + @sizeOf(Net), file_len);
     try std.testing.expectEqual(header_len + @sizeOf(Net32), f32_file_len);
@@ -9793,13 +9856,17 @@ test "a timed-out parallel batch does not merge unfinished games (#336)" {
 
 test "a zero time limit also applies to staged training (#336)" {
     var rng = std.Random.DefaultPrng.init(336);
-    var staged = Staged.init(rng.random());
-    const before = staged;
-    const game = trainGameStagedOpts(&staged, rng.random(), 0.003, .{ .game_time_limit_ns = 0 });
+    const staged = try std.testing.allocator.create(Staged);
+    defer std.testing.allocator.destroy(staged);
+    Staged.initInto(staged, rng.random());
+    const before = try std.testing.allocator.create(Staged);
+    defer std.testing.allocator.destroy(before);
+    before.* = staged.*;
+    const game = trainGameStagedOpts(staged, rng.random(), 0.003, .{ .game_time_limit_ns = 0 });
     try std.testing.expect(game.capped);
     try std.testing.expect(game.timed_out);
     try std.testing.expectEqual(@as(u32, 0), game.moves);
-    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&before), std.mem.asBytes(&staged));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(before), std.mem.asBytes(staged));
 }
 
 test "the 8 dihedral transforms are distinct for a non-symmetric board and compose back to identity" {
@@ -10455,7 +10522,7 @@ test "stageOfEmpties maps empty-cell counts to the 7 stages" {
 /// heap: the test runner and `main` stacks overflowed once the shipped width doubled.
 pub fn heapStaged(allocator: std.mem.Allocator, rng: std.Random) !*Staged {
     const self = try allocator.create(Staged);
-    self.* = Staged.init(rng);
+    Staged.initInto(self, rng);
     return self;
 }
 
@@ -10483,7 +10550,7 @@ test "Staged.train updates only the destination afterstate's stage" {
     // the 7-net copy also has to be heap allocated (14 MB of stack otherwise)
     const pristine = try std.testing.allocator.create(Staged);
     defer std.testing.allocator.destroy(pristine);
-    pristine.* = staged.*;
+    @memcpy(std.mem.asBytes(pristine), std.mem.asBytes(staged));
     const before = staged.forward(after);
     const err = staged.train(after, next, 0.5, 0.01);
     const target = 0.5 + pristine.forward(next);

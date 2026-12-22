@@ -1041,7 +1041,7 @@ fn startStaged(staged: *nn.Staged, io: std.Io, gpa: std.mem.Allocator, train_gam
         return true;
     }
     var init_rng = std.Random.DefaultPrng.init(train_seed);
-    staged.* = nn.Staged.init(init_rng.random());
+    nn.Staged.initInto(staged, init_rng.random());
     return false;
 }
 
@@ -1720,8 +1720,10 @@ fn readTrainEnv(init: std.process.Init, env: *Env, opts: *nn.Options) !void {
             nn.block_lr_scale = scale;
         }
     }
-    // The corner-2x2 table's step (`-Dcorner-head` builds only): `GAME2048_CORNER_LR=<s>`.
+    // The corner-2x2 table's step: `GAME2048_CORNER_LR=<s>`; the adopted recipe trains the table at
+    // 16x the MLP lr (the module default of 1.0 keeps unit tests of the plain SGD step unchanged).
     if (comptime nn.corner_head) {
+        nn.corner_lr_scale = 16.0;
         if (map.get("GAME2048_CORNER_LR")) |text| {
             const scale = try envFloat("GAME2048_CORNER_LR", "a number in [0, 1000]", text, "");
             try envRange("GAME2048_CORNER_LR must be in [0, 1000], got {d}\n", scale >= 0 and scale <= 1000, .{scale});
@@ -2890,7 +2892,7 @@ test "omitted train seed trains seed 1 and matches the recorded checksum" {
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_seed1), std.mem.asBytes(&net_default));
     // SIMD changes floating-point association by one ulp, so each arithmetic recipe has its own
     // checksum. Both values still preserve the trained-model policy and score checks.
-    const checksum: u32 = if (nn.simd_enabled) 718558385 else 3379822721;
+    const checksum: u32 = if (nn.simd_enabled) 3714459324 else 616332970;
     try std.testing.expectEqual(checksum, std.hash.Crc32.hash(std.mem.asBytes(&net_default)));
 }
 
@@ -3220,7 +3222,7 @@ test "mstd starts from the staged weights file on eval and from 7 random nets ot
     var prng = std.Random.DefaultPrng.init(41);
     const saved = try std.testing.allocator.create(nn.Staged);
     defer std.testing.allocator.destroy(saved);
-    saved.* = nn.Staged.init(prng.random());
+    nn.Staged.initInto(saved, prng.random());
     try saved.saveFile(io, std.testing.allocator, path);
 
     // eval-only (train_games 0) and resume load the staged file byte for byte

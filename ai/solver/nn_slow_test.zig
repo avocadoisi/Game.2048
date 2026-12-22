@@ -577,7 +577,7 @@ test "default trainGame weights match the recorded checksum (5 games, seeds 11/1
     var net = Net.init(init_rng.random());
     var rng = std.Random.DefaultPrng.init(12);
     for (0..5) |_| _ = trainGame(&net, rng.random(), 0.003, null);
-    try std.testing.expectEqual(@as(u32, 3042928886), std.hash.Crc32.hash(std.mem.asBytes(&net)));
+    try std.testing.expectEqual(@as(u32, 2404374928), std.hash.Crc32.hash(std.mem.asBytes(&net)));
 }
 
 test "trainGameOpts with default options equals trainGame" {
@@ -1099,7 +1099,7 @@ test "symmetry=false and lambda=0 reproduce the recorded checksum (5 games, seed
     var net = Net.init(init_rng.random());
     var rng = std.Random.DefaultPrng.init(12);
     for (0..5) |_| _ = try trainGameOpts(&net, rng.random(), 0.003, null, .{ .symmetry = false, .lambda = 0 });
-    try std.testing.expectEqual(@as(u32, 3042928886), std.hash.Crc32.hash(std.mem.asBytes(&net)));
+    try std.testing.expectEqual(@as(u32, 2404374928), std.hash.Crc32.hash(std.mem.asBytes(&net)));
 }
 
 test "id_margin stops the deepening when the start depth's move is not a near tie (#188)" {
@@ -1165,7 +1165,7 @@ test "staged self-play training is deterministic for a fixed seed" {
     defer std.testing.allocator.destroy(staged_b);
     const before = try std.testing.allocator.create(Staged);
     defer std.testing.allocator.destroy(before);
-    before.* = staged_a.*;
+    @memcpy(std.mem.asBytes(before), std.mem.asBytes(staged_a));
     var rng_a = std.Random.DefaultPrng.init(23);
     var rng_b = std.Random.DefaultPrng.init(23);
     const game_a = trainGameStaged(staged_a, rng_a.random(), 0.003);
