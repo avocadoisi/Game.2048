@@ -74,6 +74,7 @@
 <div id="detail"></div>
 <script type="module">
 import { RootWorkerPool } from "./search-workers.mjs";
+import { createBoardRenderer, setText } from "./board-view.mjs";
 // Static build: everything runs in WebAssembly, there is no server.
 // Exports follow src/wasm.zig: move returns 0 no change, 1 moved, 2 game over.
 const CODES = { ArrowUp: 0, KeyW: 0, ArrowLeft: 1, KeyA: 1, ArrowDown: 2, KeyS: 2, ArrowRight: 3, KeyD: 3 };
@@ -89,33 +90,18 @@ let workerPool = null;
 let revision = 0;
 let autoEpoch = 0;
 let gameOver = false;
-let previousBoard = null;
+const renderBoard = createBoardRenderer(document.getElementById("grid"));
 
 function render() {
   const board = new Uint32Array(w.memory.buffer, w.board_ptr(), 16);
-  const grid = document.getElementById("grid");
-  // The module reports which cell the new tile landed in and which cells are merge results, so a
-  // merge and a spawn can be given different colours and effects (issue #380). Before the first
-  // move there is no hint to show.
-  const spawn = previousBoard === null ? 16 : w.last_spawn_cell();
-  const merges = previousBoard === null ? 0 : w.last_merge_mask() >>> 0;
-  grid.innerHTML = "";
-  for (const [i, v] of board.entries()) {
-    const c = document.createElement("div");
-    const changed = previousBoard !== null && previousBoard[i] !== v && v !== 0;
-    const merged = changed && (merges & (1 << i)) !== 0;
-    const spawned = changed && i === spawn;
-    const motion = merged ? " merged" : spawned ? " spawned" : changed ? " changed" : "";
-    c.className = "cell " + (v === 0 ? "" : v > 64 ? "big" : "v" + v) + motion;
-    c.textContent = v === 0 ? "" : v;
-    grid.appendChild(c);
-  }
-  previousBoard = Array.from(board);
-  document.getElementById("score").textContent = w.score();
-  document.getElementById("best").textContent = w.best_tile();
-  document.getElementById("msg").textContent = gameOver ? "Game over — press New game" : "";
+  renderBoard(board, w.last_spawn_cell(), w.last_merge_mask() >>> 0);
+  setText(document.getElementById("score"), w.score());
+  setText(document.getElementById("best"), w.best_tile());
+  setText(document.getElementById("msg"), gameOver ? "Game over — press New game" : "");
   // The module remembers the last 20 positions; the button is offered only while one is left.
-  document.getElementById("undo").disabled = w.undo_count() === 0;
+  const undo = document.getElementById("undo");
+  const disabled = w.undo_count() === 0;
+  if (undo.disabled !== disabled) undo.disabled = disabled;
 }
 
 function move(dir, paint = true) {

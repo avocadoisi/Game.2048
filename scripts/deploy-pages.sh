@@ -44,7 +44,7 @@ mkdir -p zig-out/web/models
 cp "ai/solver/models/${experimental_model}.bin" "zig-out/web/models/"
 cp "ai/solver/models/${experimental_model}.json" "zig-out/web/models/"
 
-for file in index.html game2048.wasm search-workers.mjs solver-worker.mjs ranking.json \
+for file in index.html game2048.wasm search-workers.mjs solver-worker.mjs board-view.mjs ranking.json \
   "models/${experimental_model}.bin" "models/${experimental_model}.json"; do
   test -s "zig-out/web/$file" || {
     echo "missing zig-out/web/$file" >&2
