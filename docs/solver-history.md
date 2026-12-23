@@ -5175,3 +5175,30 @@ candidate 155,072.4 vs control 153,309.4）を既定の `Net` に採用し、同
   nn2 153,248.6 / nn2e3 153,021.0（40 局なので個別の上下はノイズ内、nn2e4 +753 は画面の +1.2k と整合）。
 - テスト: `zig build test -Dslow-tests=false`（509+ 本）、`test-nn` 203/203、`test-nn-main`（simd on/off 両方）、
   `test-solver` の golden 2 本、wasm smoke / wasm-root / node tests 38 本、`gate.sh fast` すべて緑。
+
+## 2026-12-23: 同梱 net を差し替え — 角テーブルを凍結した warm-start レシピ（選択 +1,089、5 config 平均 +2,030）
+
+角 2×2 パターンテーブル（`-Dcorner-head`）は 5/5 の独立 config で正（平均 +1,160）で既定化・出荷済み
+（`353b315`）。この後の探索で、**角テーブルを同梱 soup の学習済みテーブルから warm start して凍結し
+（`GAME2048_CORNER_LR=0`）、MLP だけを shipped-v1 から微調整する**レシピが大きく勝った。
+
+- 開始ファイル = shipped-v1 のヘッダ + MLP（296,472 B）+ 同梱 soup の角テーブル（278,528 B）
+  （`.auto/pools/corner-warm.bin`、575,000 B）。12 seed × 7,000 局、排他規約、テーブルは更新しない。
+  テーブルが固定なので 12 soup member は同一の表を共有し、soup の分散は MLP だけになる。
+- 対照（zero-init の角テーブル、同じ recipe）に対する対照差は 5 独立 config で
+  **+1,089（選択 29..40）/ +2,836（53..64）/ +461（77..88）/ +2,540（101..112）/ +3,225（113..124）**
+  → 平均 **+2,030**、**5/5 正**（sample sd ~1,193、se ~534、t≈3.8）。
+  各 config の zero-init control は既知の決定値（155,072.4 / 152,257.7 / 153,101.9 / 152,620.5 / 151,708.0）を
+  完全再現した。選択 config の候補スコアは **156,161.1 vs 155,072.4**（+1,089）。
+- ノブは両側ブラケットで確定: 予算 5k −2,832 / **7k best** / 12k −5,457、seed 数 8 −1,828 / **12 best** /
+  20 −2,898、MLP lr 2e-4 −2,687 / **3e-4 best** / 4e-4 −1,295、CORNER_LR 4 −894 / **0 best** / 32 −215、
+  凍結表は同梱表そのもの（refined 表 −2,782、MLP 残差再フィット表 −1,763、平均表 −4,339）、
+  プールは risk-v2（corner net から再録 −1,265）。
+- warm start してテーブルも学習する版は 5 config 平均 +1,047（4/5 正）で、凍結版の方が良い。
+  反復（2 巡目）・20 seed・net の平均はすべて負。
+- 出荷: 同梱 `ai/solver/nn_weights.bin` を本レシピの 12 seed soup（seeds 29..40、7,000 局）に差し替え
+  （575,000 B、sha256 `678c263a…`、選択 config の候補 156,161.1 を完全再現）。
+  `ai/solver/nn_weights.f32.bin` 再生成（287,508 B）、solver.zig の golden（nn / nn2）を再録、
+  `policy_info` の NN 系 6 方針の score/reach と `src/web/ranking.json` を現行 net の ranking
+  （seed 1000、40 局）で更新: nn3e 171,849 / nn2e4 165,952 / nn2e3 157,727 / nn2 154,325 / nn3 153,950 /
+  nn 132,044。wasm smoke・gate 緑、`scripts/deploy-pages.sh` で Pages へ再デプロイ。

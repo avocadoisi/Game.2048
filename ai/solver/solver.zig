@@ -216,16 +216,16 @@ pub const policy_info = [_]PolicyInfo{
     .{ .policy = .beam, .depth = 0, .description = "幅32で3手先まで探索し、各空きマスに2が出現すると仮定して評価する", .score = "平均 21,005 点" },
     .{ .policy = .expectimax_tt, .depth = 0, .description = "depth 3の期待値探索を置換表で高速化したもの（同じ手を選ぶ）", .score = "平均 59,008 点" },
     .{ .policy = .ga, .depth = 2, .description = "GAで評価の重みを進化させた期待値探索（depth 2）。GA内のholdout(seed 500〜)では+4%だが、ranking seed 1000では素の expectimax より低い", .score = "平均 23,357 点" },
-    .{ .policy = .nn, .depth = 0, .description = "TD学習の小さなMLP価値関数。各手の後に1回出現を見込んで選ぶ（1-ply + 出現1回の先読み）", .score = "平均 115,113 点", .reach = "4096=99,8192=60,16384=0" },
-    .{ .policy = .nn2, .depth = 2, .description = "TD学習のMLP価値関数で2手先まで探索する（自分の手→出現→自分の手→出現の期待値、置換表で高速化）", .score = "平均 153,249 点", .speed = "9〜14 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=95,16384=0" },
+    .{ .policy = .nn, .depth = 0, .description = "TD学習の小さなMLP価値関数。各手の後に1回出現を見込んで選ぶ（1-ply + 出現1回の先読み）", .score = "平均 132,044 点", .reach = "4096=98,8192=75,16384=0" },
+    .{ .policy = .nn2, .depth = 2, .description = "TD学習のMLP価値関数で2手先まで探索する（自分の手→出現→自分の手→出現の期待値、置換表で高速化）", .score = "平均 154,325 点", .speed = "9〜14 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=98,8192=92,16384=2" },
     .{ .policy = .nnmcts, .depth = 0, .description = "UCTの各候補手から8手だけランダムに進め、打ち切った盤面をNN価値で評価する（終局は将来価値0として同じスケールで揃える）", .score = "平均 10,870 点" },
     .{ .policy = .nnbeam, .depth = 0, .description = "NNの盤面価値を葉にしたビーム探索。幅8・3手先で、ply間のspawnを2回サンプリングする（固定seedで再現）", .score = "平均 24,413 点" },
     .{ .policy = .expectimax_id, .depth = 0, .ranked = false, .description = "時間予算付きの反復深化 + 確率枝刈り（#104）。depth 2から1ずつ深くし、予算内に終わった最後の深さの手を選ぶ。予算はdepth引数（ms、0なら既定値）", .score = "平均 75,202 点" },
-    .{ .policy = .nn3, .depth = 0, .ranked = false, .description = "TD学習のMLP価値関数で3手先まで探索する（深い層の出現確率が1e-2未満の枝を落として再正規化）。既定のランキングには入れていない（重い）", .score = "平均 161,979 点", .speed = "4〜400 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=0" },
+    .{ .policy = .nn3, .depth = 0, .ranked = false, .description = "TD学習のMLP価値関数で3手先まで探索する（深い層の出現確率が1e-2未満の枝を落として再正規化）。既定のランキングには入れていない（重い）", .score = "平均 153,950 点", .speed = "4〜400 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=95,8192=90,16384=0" },
     .{ .policy = .ntuple, .depth = 0, .ranked = false, .needs_table = true, .description = "n-tuple 表（量子化した int16、7 パターン）の1手先読み。表は 64 MiB あるので API と CLI 専用", .score = "平均 20,014 点" },
-    .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、葉は1手あたり2倍弱で済む（#135）。wasm 版だけ葉を f64 で評価し、値と節点のキャッシュを native と同じ大きさで持つ（#166、wasm では f32 の葉が4.8倍遅かった）。score と reach は同じ net の 80 局 paired フル対局の実測（#501）", .score = "平均 163,759 点", .speed = "30〜100 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=0" },
-    .{ .policy = .nn2e3, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ3手先まで探索する（2-ply + 終盤1手、#501）。2手読みの 2.4 倍の葉で +4% 前後。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 153,021 点", .speed = "2〜40 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=98,8192=90,16384=2" },
-    .{ .policy = .nn2e4, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ4手先まで探索する（2-ply + 終盤2手、#501）。葉は 2手読みの約12倍だが nn3e（3手全面+終盤4手）の約6割の葉で同等以上。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 170,896 点", .speed = "2〜430 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=8" },
+    .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、葉は1手あたり2倍弱で済む（#135）。wasm 版だけ葉を f64 で評価し、値と節点のキャッシュを native と同じ大きさで持つ（#166、wasm では f32 の葉が4.8倍遅かった）。score と reach は同じ net の 80 局 paired フル対局の実測（#501）", .score = "平均 171,849 点", .speed = "30〜100 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=98,8192=98,16384=5" },
+    .{ .policy = .nn2e3, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ3手先まで探索する（2-ply + 終盤1手、#501）。2手読みの 2.4 倍の葉で +4% 前後。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 157,727 点", .speed = "2〜40 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=95,16384=0" },
+    .{ .policy = .nn2e4, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ4手先まで探索する（2-ply + 終盤2手、#501）。葉は 2手読みの約12倍だが nn3e（3手全面+終盤4手）の約6割の葉で同等以上。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 165,952 点", .speed = "2〜430 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=2" },
 };
 
 // The table is indexed by `@intFromEnum`, so a missing, out-of-order or unexplained variant is a
@@ -2257,13 +2257,13 @@ fn goldenPlay(policy: Policy, seed: u64, depth: u8) Golden {
 test "nn policy reproduces the same move sequence and score on a fixed seed" {
     if (!nn.slow_tests) return error.SkipZigTest;
     const g = goldenPlay(.nn, 20240601, 0);
-    // re-recorded with the shipped corner-2x2-head soup (nn_weights.bin sha256
-    // 748abedf...): a determinism pin, not a strength pin (was 158,840 / 8192 / 6,633 moves
-    // with the previous shipped net)
-    try std.testing.expectEqual(@as(u32, 147772), g.score);
+    // re-recorded with the frozen-corner-table recipe soup (nn_weights.bin sha256
+    // 678c263a...): a determinism pin, not a strength pin (was 147,772 / 8192 / 6,017 moves
+    // with the corner-2x2-head soup, 158,840 / 8192 / 6,633 with the net before it)
+    try std.testing.expectEqual(@as(u32, 164972), g.score);
     try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
-    try std.testing.expectEqual(@as(u32, 6017), g.moves);
-    try std.testing.expectEqual(@as(u64, 14767285455320809106), g.checksum);
+    try std.testing.expectEqual(@as(u32, 6917), g.moves);
+    try std.testing.expectEqual(@as(u64, 7817655988475554744), g.checksum);
 }
 
 test "expectimax evaluation can reject an unfinished game (#336)" {
@@ -2277,18 +2277,19 @@ test "expectimax evaluation can reject an unfinished game (#336)" {
 test "nn2 policy reproduces the same move sequence and score on a fixed seed" {
     if (!nn.slow_tests) return error.SkipZigTest;
     const g = goldenPlay(.nn2, 20240601, 0);
-    // re-recorded with the shipped corner-2x2-head soup (nn_weights.bin sha256 748abedf...): a
-    // determinism pin, not a strength pin (was 165,492 / 8192 / 6,798 moves with the previous net)
-    try std.testing.expectEqual(@as(u32, 125324), g.score);
+    // re-recorded with the frozen-corner-table recipe soup (nn_weights.bin sha256 678c263a...):
+    // a determinism pin, not a strength pin (was 125,324 / 8192 / 5,167 moves with the
+    // corner-2x2-head soup, 165,492 / 8192 / 6,798 with the net before it)
+    try std.testing.expectEqual(@as(u32, 144252), g.score);
     try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
-    try std.testing.expectEqual(@as(u32, 5167), g.moves);
+    try std.testing.expectEqual(@as(u32, 5835), g.moves);
     // Re-recorded when the f32 leaf became the default: score, tile and move count came out
     // identical and only one near-tie flipped, so this stays a determinism pin, not a strength pin.
     // Re-recorded again after the speed campaign tuned the same leaf (54ea82e folds the ReLU into
     // layer 1's store, c60e146 fuses layer 2 with @mulAdd, c5ddb05 sets .optimized, 6e8cd6a batches
     // layer 2, a5ee42e drops the f64 round trip): the rounded arithmetic moved back onto the f64
     // leaf's outcome, so this value is now the one both -Dnn-f32=true and =false produce.
-    try std.testing.expectEqual(@as(u64, 4552554996065115927), g.checksum);
+    try std.testing.expectEqual(@as(u64, 10587212368753678197), g.checksum);
 }
 
 test "nn policy parses the weights once per thread, not once per move" {
