@@ -27,11 +27,66 @@ function sectionPayload(buf, wantedId) {
   return null;
 }
 
+function describeSegments(data) {
+  let offset = 0;
+  const leb = () => {
+    let value = 0;
+    let shift = 0;
+    let byte = 0;
+    do {
+      byte = data[offset++];
+      value += (byte & 0x7f) * 2 ** shift;
+      shift += 7;
+    } while (byte & 0x80);
+    return value;
+  };
+  const sleb = () => {
+    let value = 0;
+    let shift = 0;
+    let byte = 0;
+    do {
+      byte = data[offset++];
+      value += (byte & 0x7f) * 2 ** shift;
+      shift += 7;
+    } while (byte & 0x80);
+    if (shift < 32 && (byte & 0x40)) value -= 2 ** shift;
+    return value;
+  };
+  const count = leb();
+  const segments = [];
+  for (let i = 0; i < count; i++) {
+    const flags = leb();
+    let addr = null;
+    if (flags === 0) {
+      offset += 1; // 0x41 i32.const
+      addr = sleb();
+      offset += 1; // 0x0b end
+    } else if (flags === 2) {
+      const memoryIndex = leb();
+      offset += 1;
+      addr = sleb() + memoryIndex * 0;
+      offset += 1;
+    }
+    const size = leb();
+    const seg = data.subarray(offset, offset + size);
+    offset += size;
+    let nonzero = 0;
+    for (const b of seg) if (b !== 0) nonzero++;
+    const hex = (start, len) => Buffer.from(seg.subarray(start, start + len)).toString("hex");
+    segments.push({
+      i,
+      flags,
+      addr,
+      size,
+      nonzero,
+      head: hex(0, 32),
+      mid: hex(Math.max(0, (size >> 1) - 16), 32),
+    });
+  }
+  return segments;
+}
+
 test("empty cache sentinels stay out of the wasm data section", async (t) => {
-  // ValueCache (1 MiB, key = maxInt(u64)) and NodeCache (768 KiB, cells = 0xff) start full of
-  // non-zero sentinel bytes. If they are used as static initialisers (or TLS templates), those
-  // bytes land in the data section and are copied into every main/worker wasm instance.
-  // Without them, only the shipped weights (~296 KB), row_table (~200 KiB) and small tables remain.
   const data = sectionPayload(bytes, 11);
   assert.ok(data !== null, "wasm has no data section");
   let nonzero = 0;
@@ -51,6 +106,7 @@ test("empty cache sentinels stay out of the wasm data section", async (t) => {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const pages = instance.exports.memory.buffer.byteLength / 65536;
   t.diagnostic(`wasm file ${bytes.length} B, data section ${dataSize} B (nonzero ${nonzero}, maxZeroRun ${maxZeroRun}), initial memory ${pages} pages (${pages * 65536} B)`);
+  t.diagnostic(`segments: ${JSON.stringify(describeSegments(data))}`);
   assert.ok(
     dataSize < limit,
     `wasm data section is ${dataSize} B (nonzero ${nonzero}, maxZeroRun ${maxZeroRun}), expected < ${limit} B`,
