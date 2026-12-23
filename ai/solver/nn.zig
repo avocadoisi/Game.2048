@@ -1499,13 +1499,26 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
     };
 }
 
+/// Zero all bytes, padding included, so static storage lands in BSS: non-zero sentinel defaults
+/// are emitted verbatim as data-segment bytes into every wasm instance.
+fn zeroedCacheStorage(comptime T: type) T {
+    const zero_bytes: [@sizeOf(T)]u8 = @splat(0);
+    return @bitCast(zero_bytes);
+}
+
 /// Per-thread cache reused across moves. A value is a pure function of the board and
 /// the net, so a warm cache can only change speed, never the chosen move; there is no shared
 /// mutable state because each thread keeps its own workspace.
-threadlocal var move_cache: ValueCache = .{};
+threadlocal var move_cache: ValueCache = zeroedCacheStorage(ValueCache);
+threadlocal var move_cache_ready: bool = false;
 
 /// The calling thread's reusable cache, e.g. for policies that keep their own search loops.
+/// The BSS bytes are zero, not `empty_key`, so the first call fills the sentinel keys before returning.
 pub fn sharedValueCache() *ValueCache {
+    if (!move_cache_ready) {
+        move_cache.clear();
+        move_cache_ready = true;
+    }
     return &move_cache;
 }
 
@@ -1605,10 +1618,16 @@ pub const NodeCache = struct {
 
 /// Per-thread interior-node table reused by the opt-in search. The search clears it, so
 /// a warm table changes speed only and can never answer across a weight update.
-threadlocal var node_cache: NodeCache = .{};
+threadlocal var node_cache: NodeCache = zeroedCacheStorage(NodeCache);
+threadlocal var node_cache_ready: bool = false;
 
-/// The calling thread's reusable interior-node table.
+/// The calling thread's reusable interior-node table. Like `move_cache`, the BSS bytes are zero
+/// (not `unused_cell`), so the first call fills a cleared table even before the search's own clear.
 pub fn sharedNodeCache() *NodeCache {
+    if (!node_cache_ready) {
+        node_cache.clear();
+        node_cache_ready = true;
+    }
     return &node_cache;
 }
 
