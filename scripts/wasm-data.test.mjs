@@ -107,6 +107,23 @@ test("empty cache sentinels stay out of the wasm data section", async (t) => {
   const pages = instance.exports.memory.buffer.byteLength / 65536;
   t.diagnostic(`wasm file ${bytes.length} B, data section ${dataSize} B (nonzero ${nonzero}, maxZeroRun ${maxZeroRun}), initial memory ${pages} pages (${pages * 65536} B)`);
   t.diagnostic(`segments: ${JSON.stringify(describeSegments(data))}`);
+  const blocks = [];
+  for (let start = 0; start < data.length; start += 65536) {
+    let nz = 0;
+    const end = Math.min(start + 65536, data.length);
+    for (let i = start; i < end; i++) if (data[i] !== 0) nz++;
+    blocks.push(nz);
+  }
+  let ff8 = 0;
+  for (let i = 0; i + 8 <= data.length; i++) {
+    if (data[i] === 0xff && data[i + 1] === 0xff && data[i + 2] === 0xff && data[i + 3] === 0xff &&
+      data[i + 4] === 0xff && data[i + 5] === 0xff && data[i + 6] === 0xff && data[i + 7] === 0xff) {
+      ff8 += 1;
+      i += 7;
+    }
+  }
+  const weights = await readFile(new URL("../ai/solver/nn_weights.bin", import.meta.url));
+  t.diagnostic(`64KiB block nonzero counts: ${blocks.join(",")} | ff8 runs: ${ff8} | nn_weights.bin (${weights.length} B) file offset: ${bytes.indexOf(weights.subarray(16, 4112))}`);
   assert.ok(
     dataSize < limit,
     `wasm data section is ${dataSize} B (nonzero ${nonzero}, maxZeroRun ${maxZeroRun}), expected < ${limit} B`,
