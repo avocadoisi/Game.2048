@@ -60,9 +60,9 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(f64, "step", nn_step_bonus);
     width_opts.addOption(bool, "slow_tests", slow_tests);
 
-    // The browser module always ships the f32 leaf with f32x4 lanes (#348): on V8 that is 1.4x fewer
-    // ms/move than f64 with the same moves and 1.2 KB fewer bytes, and f64 SIMD gains nothing. Native
-    // builds keep the flags, so `-Dnn-f32 -Dnn-simd` still reproduce the measurement.
+    // The wasm leaf keeps f64 weights (`f32_weights = false`, evaluated by `forwardLeaf` on f64x4
+    // lanes): V8's wasm SIMD is slower on f32x4 leaves than on the f64x4 path. Native leaves use
+    // `-Dnn-f32` (f32 weights). `simd` stays on so `@Vector` dots lower to v128 ops on both paths.
     const wasm_width_opts = b.addOptions();
     wasm_width_opts.addOption(u32, "h1", h1_width);
     wasm_width_opts.addOption(u32, "h2", h2_width);

@@ -1,6 +1,6 @@
 # Game.2048
 
-ブラウザで遊ぶ: **https://avocadoisi.github.io/Game.2048/** （wasm、solver は `nn3` 既定で自動再生、`nn2` も選べる。速度も選べる）
+ブラウザで遊ぶ: **https://avocadoisi.github.io/Game.2048/** （wasm、ビルドの既定 solver は `nn3e` で自動再生、`nn2` / `nn3` も選べる。速度も選べる）
 
 Zig で書いた 2048。ゲームロジックを `2048.core` として切り出し、CLI / HTTP サーバー / WASM / solver AI が同じコアを使う。
 
@@ -38,7 +38,7 @@ zig build run -- help
   手元で見るだけなら `zig build wasm -Doptimize=ReleaseFast` のあと `python3 -m http.server 8000 -d zig-out/web`。
 - 実験モデル `nn_terminal8192_e1_g5000_s1.bin` は同名 JSON metadata と共に静的配信の `models/` へ置く。
   `nn_weights.bin` の既定埋め込みは置き換えない。
-  静的版の方針（既定 `nn3`）と自動再生の速度（既定は最速）は select で選べる。選べる方針は
+  静的版の方針（既定 `nn3e`）と自動再生の速度（既定は最速）は select で選べる。選べる方針は
   ビルドに同梱したものだけで、その一覧は `wasm.policies` が決める（下記）。戻る操作は `Z` か
   Undo ボタンで、サーバ版と同じく 20 手まで（New game で履歴は消える）。
   並列探索は既定で有効（`nn2` / `nn3` / `nn3e` の候補手を最大 4 worker で探索する）。
@@ -49,16 +49,17 @@ zig build run -- help
 
 | 何 | 大きさ | 中身 |
 | --- | ---: | --- |
-| `game2048.wasm` | 561 KiB | gzip 421 KiB。ゲーム + 同梱 solver（`wasm.policies`、既定は `nn2` と `nn3`）+ NN 重み |
-| 初期メモリ | 2.44 MiB | `memory.grow` なし。スタック 1 MiB、静的データ 1.4 MiB（うち TT 640 KiB） |
-| NN 重み | 290 KB | `@embedFile`。実行時に外部ファイルを取らない |
-| 行テーブル | 512 KiB | `src/core.zig` の `row_table`（1 行のマージを引く 65,536 エントリ）。wasm の静的データの大半 |
+| `game2048.wasm` | ビルド後の実ファイルで確認 | ゲーム + 同梱 solver（`wasm.policies` の 3 方針）+ NN 重み + 行テーブル。初期データのサイズを含む |
+| 初期メモリ | `memory.grow` なし（初期ページ数はビルド後の値で確認） | スタック 1 MiB と作業領域（`ValueCache` 1 MiB、`NodeCache` 768 KiB、pair LUT 1 MiB など） |
+| NN 重み | 290 KiB（296,472 B） | `@embedFile`（f64 重み）。実行時に外部ファイルを取らない |
+| 行テーブル | 192 KiB（`row_overflow` 8 KiB） | `src/core.zig` の `row_table`（1 行のマージを引く 65,536 エントリ × 3 B）と overflow フラグ |
 | n-tuple 表 | 64.6 MiB | wasm には入れない（native の API 専用） |
 
 ブラウザへ配るのは HTML、wasm、worker 用の JavaScript モジュール 2 ファイル。NN 重みも
 wasm に含まれるため、他の外部アセットは要らない。実測（ReleaseFast、V8 上の wasm、1 手あたり）は `nn2` が
-9〜14 ms、`nn3` が序盤 0.3〜0.4 s / 盤面が詰まる終盤 4〜80 ms。`nn3` は 1 手ごとにメイン
-スレッドを掴むので、遅くして眺めたいときだけ速度を選ぶ（既定は遅延なし）。
+9〜14 ms、`nn3` が序盤 0.3〜0.4 s / 盤面が詰まる終盤 4〜80 ms。`nn2` / `nn3` / `nn3e` は
+既定で Worker で探索するのでメインスレッドは塞がない（`?workers=0` や Worker 非対応・失敗時の
+serial 経路では 1 手ごとにメインスレッドを掴むので、遅くして眺めたいときは速度を選ぶ。既定は遅延なし）。
 
 ## 同梱する方針（`wasm.policies`）
 
@@ -91,13 +92,15 @@ wasm に含まれるため、他の外部アセットは要らない。実測（
 3.56 MB）。測っていない方針は `speed` が空で、ページはスコアだけを出す。
 実装の説明は `policy_info.description` にあり、CLI と README はそちらを使う。）
 
-`nn3` は序盤ほど高い（3 手探索の枝が多い）。盤面が詰まると `nn2` と変わらない速さになるので、
-自動再生の既定は `nn3`、速度は遅延なしにしてある。
+`nn3` は序盤ほど高い（3 手探索の枝が多い）。盤面が詰まると `nn2` と変わらない速さになる。
+自動再生の既定は `DEFAULT_POLICY`（`nn3e`）、速度は遅延なしにしてある。
 
 `scripts/wasm-smoke.mjs`（`deploy-pages.sh` が必ず走らせる）が、この設定とビルドのずれを止める:
 モジュールの一覧が `wasm.policies` と名前も順序も一致すること、各エントリに説明があること、
 ページが `algo_count()` から一覧を作っていること、ページの既定（`DEFAULT_POLICY`）が同梱一覧に
 含まれること、そして各方針の `solve` が 5 秒以内に返ること（返らない方針はハングとして落とす）。
+また `scripts/wasm-data.test.mjs`（`test-node` の `node --test scripts/*.test.mjs` で実行）が、
+`data` セクションに初期化前のキャッシュ等の大量の非ゼロ初期データが焼き込まれていないことを検査する。
 
 ## コア API
 
