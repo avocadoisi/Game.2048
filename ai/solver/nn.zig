@@ -1502,8 +1502,9 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
 /// Zero all bytes, padding included, so static storage lands in BSS: non-zero sentinel defaults
 /// are emitted verbatim as data-segment bytes into every wasm instance.
 fn zeroedCacheStorage(comptime T: type) T {
-    const zero_bytes: [@sizeOf(T)]u8 = @splat(0);
-    return @bitCast(zero_bytes);
+    var value: T = undefined;
+    @memset(std.mem.asBytes(&value), 0);
+    return value;
 }
 
 /// Per-thread cache reused across moves. A value is a pure function of the board and
