@@ -1294,7 +1294,9 @@ pub const ValueCache = struct {
     /// weight snapshot silently answers for the current one: anything that prices a board *between*
     /// weight updates (every teacher label, / ) has to start from an empty table.
     pub fn clear(self: *ValueCache) void {
-        self.entries = @splat(.{});
+        // Per-entry loop, not array `@splat`: assigning a 65,536-slot array literal lets LLVM emit
+        // a 1 MiB constant array for `memcpy`, which lands in the wasm data section.
+        for (&self.entries) |*entry| entry.* = .{};
     }
 
     /// Cache key: the board as eight u64 words, folded by four multiply-xor-rotate rounds.
