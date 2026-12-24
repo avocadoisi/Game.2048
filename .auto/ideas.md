@@ -509,3 +509,33 @@
 - 教訓: レシピ比較の 5 config 確認は、**必ず最初から決めた未使用 seed 集合と未使用 tape の組合せだけで**
   行う。途中の config 選び（「選択で正だったから fresh1 を見る」）や既存の seed 集合再利用は +1.5k 級の
   見かけの利得を生む。現行同梱 net（8ec6c97）は旧と同点なので据え置き。凍結/warm start 軸は完全に閉じる。
+
+## 2026-12-24 探索の性能改善（search CPU / leaves per move on fixed shipped net, row 60 = phase_e4 control）
+
+- 計器: `.auto/measure.sh` = 4 blocks x 4 full games on fresh seeds 43100..43115, interleaved ABBA BAAB order,
+  candidate row (`CAND_ROW` default 72) vs pristine baseline binary (`.auto/cache/search-base/nn`, row `CTRL_ROW` 60).
+  Primary `relative_ms_per_move` = 100 * cand user CPU ms/move / same-run control user CPU ms/move
+  (lower better; A/A mirrored noise ~0.6-1.8%). `/usr/bin/time` user CPU on M1 has ~5-8% cross-run DVFS drift, so
+  interleaving is required. `leaves/move` is deterministic forward-pass count (cache misses only).
+- **採用 `Mode.top2_e1`（eval row 72）**: 2-ply full width at >=2 empties, 4-ply (1.5e-2 cut, 1e-2 also level) on only
+  the top-2 root moves ranked by a cheap full-width 2-ply pre-pass at <=1 empty; argmax strictly over the 4-ply
+  scores of selected directions (never mix shallow and deep values in one max -- #383's failure mode).
+  - Result: `relative_ms_per_move` **23.53** vs baseline 101.76 (**~4.2x CPU speedup**), `leaves/move` 2,675 vs 10,200 (**-74%**).
+  - Out-of-sample (never-used seeds): cut 1e-2 48 fresh unpaired mean diff -245 (reach8192 45 vs 43) + 40 paired games
+    +1,925 +/- 7,462 (reach 36/36). Cut 1.5e-2: 48 fresh unpaired mean diff +12,575 (reach 48 vs 45) + 48 paired games
+    -1,342 +/- 5,510 (reach 47 vs 45). Level-to-positive strength at ~4x lower CPU.
+- Closed dead ends this session:
+  - ValueCache 2^18 (4 MiB heap per game vs 2^16 1 MiB): -5.5% forward passes, bit-identical, but real CPU gain only
+    ~3% (4 MiB per thread * 4 threads exceeds shared L2). Depth-free V(board) key (`keyOf(board)` without ply/cutoff)
+    kept on 2^16 slots is better.
+  - Pair LUT (`forwardLeafF32PairLut`, 1 MiB table) in `phase_e4` 4-ply leaves: slightly SLOWER CPU per forward (~591 ns
+    vs ~549 ns) because 4-ply working set evicts the 1 MiB LUT from shared L2 (#422's 1.14x win was 2-ply only). Not enabled.
+  - NodeCache persistent across moves (cleared once per game): cross-move hit rate poor (14.8%) with exact cprob;
+    with `cprobRelevant` elision and persistent cross-move cache, float rounding of `cprob * spawn.p` sums causes
+    1-2 ulp differences that flip root ties -> NOT bit-identical. Per-move clear with `cprobRelevant` is bit-identical.
+  - Skipping 4-ply when 2-ply sees a single clear winner (margin 0.5 to 1 candidate): loses strength (reach8192 14 vs 16
+    on screen, -6.1k score). Searching at least top-2 at 4-ply is what lets 4-ply overturn a confident-but-fatal 2-ply pick.
+  - Skipping the 2-ply pre-rank when legal root moves <= 2: saved only 1.3 forward passes/move (pre-rank leaves were
+    almost all ValueCache hits) and relative CPU was 24.75 vs 24.69 (noise) -> discarded.
+  - Root parallel pool / per-direction `scoreRootMove` bypass root pre-rank: guarded off (`depth.root_topk > 0` runs
+    serial `rootMove` and `scoreRootMoveValue` returns null) so `top2_e1` is never split into inconsistent worker calls.

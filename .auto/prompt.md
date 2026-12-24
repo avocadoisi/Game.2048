@@ -63,6 +63,22 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
   append candidate rows at index 72+ only (tests assert indices 64..71). `pairrow` is available (`row 60` vs new row)
   for paired same-spawn-tape comparisons when needed.
 
+## Current session state (updated after run #79, kept at commit 6aaac64 + guard commit)
+- `experiment_set` target is NOW `relative_ms_per_move` (lower better, min_delta_percent 1.2, baseline 101.76, best 23.53).
+  `measure.sh` runs control = `.auto/cache/search-base/nn` row 60 (`phase_e4`) and candidate = built tree row 72
+  (`Mode.top2_e1`) in interleaved ABBA BAAB blocks on seeds 43100..43115. `.auto/measure.sh` is the default command
+  (omit `command` in `experiment`; custom command strings are rejected unless `.auto/measure.sh`).
+- Kept `Mode.top2_e1` (row 72 in `nn_main.zig` `all_rows`; do not reorder rows 0..71): 2-ply full width at >=2 empties,
+  4-ply on only top-2 root moves by a 2-ply full-width pre-rank at <=1 empty. Current cut on `top2_e1` 4-ply row is 1.5e-2
+  (also tested 1e-2 = 24.69 relative ms/move, both ~4x faster than e4 with level out-of-sample score).
+- Shipped weights (`nn_weights.bin` / `.f32.bin`) untouched; `phase_e4` schedule itself restored to pristine (unit test
+  `phase_e3 and phase_e4 keep 2-ply until 2 empty cells then deepen (#501)` enforces e4's original bands).
+- Fresh-seed confirmation protocol: write `SEARCH_EVAL_SEED=<fresh>\n` to `/tmp/search-bench-override.env` and run
+  `bash ./.auto/measure.sh` directly (not via `experiment`, so a confirmation metric slightly above best does not
+  revert good code), then delete the override file. For paired same-spawn-tape score: `zig build nn-bin -Doptimize=ReleaseFast`
+  then `GAME2048_ROOT_THREADS=1 GAME2048_THREADS=4 GAME2048_PAIR_THREADS=4 ./zig-out/bin/nn 0 24 <seed> 0 2 pairrow 30 ai/solver/nn_weights.bin 1 - 60 72`.
+- Next candidate axes if continuing: cut bracket on `top2_e1` (e.g. 2e-2 vs 1.5e-2 vs 1e-2) with fresh-seed confirmation.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
