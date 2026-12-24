@@ -447,6 +447,9 @@ pub fn build(b: *std.Build) void {
     const nn_step = b.step("nn", "Train the value MLP (TD(0) self-play) and evaluate it against expectimax depth 2");
     nn_step.dependOn(&nn_cmd.step);
 
+    const nn_install = b.addInstallArtifact(nn_exe, .{});
+    b.step("nn-bin", "Install zig-out/bin/nn without running it").dependOn(&nn_install.step);
+
     const conv_exe = b.addExecutable(.{
         .name = "conv",
         .root_module = b.createModule(.{
