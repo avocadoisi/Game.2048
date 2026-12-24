@@ -1418,15 +1418,19 @@ pub const ValueCache = struct {
     entries: ?[]Entry = null,
     bits: u6 = 16,
 
+    fn heapAllocator() std.mem.Allocator {
+        return if (@import("builtin").target.os.tag == .freestanding) std.heap.wasm_allocator else std.heap.page_allocator;
+    }
+
     fn initEntries(self: *ValueCache) void {
-        const n: usize = @as(usize, 1) << self.bits;
-        const s = std.heap.page_allocator.alloc(Entry, n) catch unreachable;
+        const n: usize = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(self.bits));
+        const s = heapAllocator().alloc(Entry, n) catch unreachable;
         @memset(s, .{});
         self.entries = s;
     }
 
     pub fn deinit(self: *ValueCache) void {
-        if (self.entries) |s| std.heap.page_allocator.free(s);
+        if (self.entries) |s| heapAllocator().free(s);
         self.entries = null;
     }
 
