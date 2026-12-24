@@ -16,7 +16,7 @@ PAIR_SEED=${PAIR_SEED:-61000}
 PER_RANGE=${PAIR_GAMES_PER_RANGE:-24}
 RANGES=${PAIR_RANGES:-2}
 ROW_A=${PAIR_A:-60}
-ROW_B=${PAIR_B:-74}
+ROW_B=${PAIR_B:-75}
 
 WEIGHT_SHA=678c263ab97f90630e3f031459c061d0f83ac8bdf765ab697dc8b681e3ff95fa
 [[ "$(shasum -a 256 ai/solver/nn_weights.bin | cut -d' ' -f1)" == "$WEIGHT_SHA" ]]
