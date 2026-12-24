@@ -743,6 +743,7 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&install_ranking.step);
     wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/search-workers.mjs"), .{ .custom = "web" }, "search-workers.mjs").step);
     wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/solver-worker.mjs"), .{ .custom = "web" }, "solver-worker.mjs").step);
+    wasm_step.dependOn(&b.addInstallFileWithDir(b.path("src/web/board-view.mjs"), .{ .custom = "web" }, "board-view.mjs").step);
 
     // Per-target test steps: `zig build test` compiles all 19 targets in Debug (5-10 min), which is
     // too slow to verify one module and makes an agent look hung. These build one target only.
