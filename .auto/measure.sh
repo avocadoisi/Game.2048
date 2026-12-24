@@ -14,7 +14,8 @@ if [[ ! -f "$POOL" ]]; then
 fi
 
 SEED=${SEARCH_EVAL_SEED:-43100}
-ROW=${SEARCH_EVAL_ROW:-60}
+CTRL_ROW=${SEARCH_CTRL_ROW:-60}
+CAND_ROW=${SEARCH_CAND_ROW:-72}
 THREADS=${SEARCH_EVAL_THREADS:-4}
 
 BASE_BIN=.auto/cache/search-base/nn
@@ -36,13 +37,15 @@ for i in 0 1 2 3 4 5 6 7; do
   if [[ "$arm" == A ]]; then
     bin="$BASE_BIN"
     tag="ctrl_$i"
+    row="$CTRL_ROW"
   else
     bin="$CAND_BIN"
     tag="cand_$i"
+    row="$CAND_ROW"
   fi
   out=/tmp/search-bench-$tag.log
   /usr/bin/time -p env GAME2048_MAP_MODE=dynamic GAME2048_ROOT_THREADS=1 GAME2048_THREADS="$THREADS" \
-    "$bin" 0 4 "$bseed" 0 1 riskmix 30 ai/solver/nn_weights.bin 1 - "$POOL" 40 "$ROW" > "$out" 2>&1
+    "$bin" 0 4 "$bseed" 0 1 riskmix 30 ai/solver/nn_weights.bin 1 - "$POOL" 40 "$row" > "$out" 2>&1
   python3 - "$arm" "$tag" "$out" <<'PY' >> /tmp/search-bench-blocks.txt
 import re, sys
 arm, tag, path = sys.argv[1], sys.argv[2], sys.argv[3]
