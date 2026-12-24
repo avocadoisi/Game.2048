@@ -724,7 +724,25 @@ pub fn build(b: *std.Build) void {
     wasm_exe.rdynamic = true;
     wasm_exe.export_memory = true;
 
-    const install_wasm = b.addInstallFileWithDir(wasm_exe.getEmittedBin(), .{ .custom = "web" }, "game2048.wasm");
+    const wasm_opt_enabled = b.option(bool, "wasm-opt", "post-process game2048.wasm with Binaryen wasm-opt -O3") orelse true;
+    const install_wasm = blk: {
+        if (!wasm_opt_enabled) break :blk b.addInstallFileWithDir(wasm_exe.getEmittedBin(), .{ .custom = "web" }, "game2048.wasm");
+        // Feature flags mirror what wasm-opt is allowed to read and emit; all are supported by
+        // the evergreen browsers targeted by the simd128 build.
+        const wasm_opt = b.addSystemCommand(&.{
+            "wasm-opt",
+            "-O3",
+            "--enable-simd",
+            "--enable-bulk-memory",
+            "--enable-sign-ext",
+            "--enable-nontrapping-float-to-int",
+            "--enable-mutable-globals",
+        });
+        wasm_opt.addFileArg(wasm_exe.getEmittedBin());
+        wasm_opt.addArg("-o");
+        const optimized = wasm_opt.addOutputFileArg("game2048.wasm");
+        break :blk b.addInstallFileWithDir(optimized, .{ .custom = "web" }, "game2048.wasm");
+    };
     const install_static_html = b.addInstallFileWithDir(b.path("src/web/index.static.html"), .{ .custom = "web" }, "index.html");
     // The measured scores of every ranked policy: the static page draws the same numbers the server
     // page does, instead of a second copy of them per policy in the module (`python3 -m http.server`
