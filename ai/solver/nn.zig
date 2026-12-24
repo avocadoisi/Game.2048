@@ -2889,6 +2889,7 @@ pub const Mode = enum {
     /// 2-ply full width at >=7 empties, top-2 root-selected 3-ply (cut 2e-2 + mass cut 5%) at 3-6 empties,
     /// and top-2 root-selected 4-ply (cut 1e-2) at <=2 empties. ~26% fewer forward passes per move than phase_e4.
     top2_mid3,
+    e4_rec,
     /// `phase_e3` one step wider: 2-ply down to 4 empty cells, then 3-ply (#501).
     phase_e3w,
     /// `phase_e4` one step narrower: 2-ply down to 2 empty cells, then 4-ply only at ≤1 (#501).
@@ -2950,7 +2951,7 @@ pub const Mode = enum {
 /// `big_min` asks for a ladder: the row applies only when the board holds at least that many tiles of
 /// 1024 or more, so a schedule can raise the ply on a tight board that still has big tiles on it
 /// while leaving the same empty-cell count alone earlier in the game (#381).
-pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0, root_topk: usize = 0 };
+pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0, root_topk: usize = 0, recover_cut: bool = false };
 
 /// A row cutoff that keeps every spawn branch: no branch probability ever reaches 1.
 const full_width_cutoff: f64 = 1;
@@ -3030,6 +3031,10 @@ const phase_schedules = struct {
         .{ .min_empty = 7, .ply = 2, .cutoff = full_width_cutoff },
         .{ .min_empty = 3, .ply = 3, .cutoff = 2e-2, .mass_cutoff = mass2_ply_cutoff, .root_topk = 2 },
         .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff, .root_topk = 2 },
+    };
+    const e4_rec = [_]Phase{
+        .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 5e-2, .recover_cut = true },
     };
     const phase_e3w = [_]Phase{
         .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
@@ -3125,6 +3130,7 @@ fn schedule(mode: Mode) []const Phase {
         .phase_e4 => &phase_schedules.phase_e4,
         .top2_e1 => &phase_schedules.top2_e1,
         .top2_mid3 => &phase_schedules.top2_mid3,
+        .e4_rec => &phase_schedules.e4_rec,
         .phase_e3w => &phase_schedules.phase_e3w,
         .phase_e4n => &phase_schedules.phase_e4n,
         .phase_e34 => &phase_schedules.phase_e34,
@@ -3174,7 +3180,7 @@ pub fn phaseDepth(mode: Mode, board: Board) Depth {
             .cutoff = searchCutoff(row.cutoff),
             .mass_cutoff = searchMassCutoff(row.mass_cutoff),
             .risk_weight = row.risk_weight,
-            .recover_cut_branches = mode == .deep3_recover,
+            .recover_cut_branches = row.recover_cut or mode == .deep3_recover,
             .sample = row.sample,
             .sample_min_depth = row.sample_min_depth,
         };
@@ -3276,7 +3282,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -3285,7 +3291,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
@@ -7766,7 +7772,7 @@ test "mass cutoff 0.5 drops the low-probability tail of one chance node (#182)" 
 }
 
 /// Modes that pick their own depth from the phase table.
-pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
+pub const phase_modes = [_]Mode{ .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b };
 
 test "risk weight 0 is the plain expectation, bit for bit (#187)" {
     var prng = std.Random.DefaultPrng.init(187);
