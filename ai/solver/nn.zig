@@ -1356,6 +1356,7 @@ pub const default_sample_seed: u64 = 0x9e3779b97f4a7c15;
 /// because a phase game asks for the same board at two depths.
 pub const Depth = struct {
     ply: u8 = 0,
+    root_topk: usize = 0,
     cutoff: f64 = 0,
     mass_cutoff: f64 = 0,
     risk_weight: f64 = 0,
@@ -1936,6 +1937,7 @@ pub const Search = struct {
     pad_margin: f64 = 0,
     /// Own-move plies this whole search runs at; with `cutoff` it keys every leaf lookup.
     ply: u8 = 0,
+    root_topk: usize = 0,
     /// : omit the reward of a move whose following chance node resolves directly to a leaf.
     omit_leaf_reward: bool = false,
     /// Scale applied to every leaf's value (#501); 1 is the plain value.
@@ -2295,7 +2297,51 @@ fn rootMoveScore(search: *Search, state: GameState, dir: Direction) ?f64 {
 fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rerank) RootBest {
     var best: RootBest = .{};
     var second: RootBest = .{};
-    for (order) |d| {
+    var selected: [4]bool = .{ true, true, true, true };
+    if (search.root_topk > 0 and search.ply >= 3 and search.out_of_budget == false) {
+        // Cheap full-width 2-ply pre-rank of the four root moves, then run the expensive deep tree
+        // only on the top `root_topk` directions. Deep candidates are still scored by the identical
+        // deep search (same ply and cutoff), never mixed with the shallow values.
+        var shallow = search.*;
+        shallow.ply = 2;
+        shallow.cutoff = 0;
+        shallow.mass_cutoff = 0;
+        shallow.root_topk = 0;
+        shallow.nodes = null;
+        shallow.stats = .{};
+        var cheap_v: [4]f64 = .{ -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+        var legal_n: usize = 0;
+        for (order, 0..) |d, i| {
+            if (rootMoveScore(&shallow, state, d)) |v| {
+                cheap_v[i] = v;
+                legal_n += 1;
+            }
+        }
+        search.stats.leaves += shallow.stats.leaves;
+        search.stats.hits += shallow.stats.hits;
+        search.stats.value_nodes += shallow.stats.value_nodes;
+        search.stats.chance_nodes += shallow.stats.chance_nodes;
+        search.stats.branches += shallow.stats.branches;
+        if (legal_n > search.root_topk) {
+            selected = .{ false, false, false, false };
+            // insertion sort of indices by cheap_v desc, stable on order
+            var idx = [_]usize{ 0, 1, 2, 3 };
+            for (1..4) |a| {
+                const cur = idx[a];
+                var b = a;
+                while (b > 0 and cheap_v[idx[b - 1]] < cheap_v[cur]) : (b -= 1) idx[b] = idx[b - 1];
+                idx[b] = cur;
+            }
+            var picked: usize = 0;
+            for (idx) |i| {
+                if (cheap_v[i] == -std.math.inf(f64) or picked >= search.root_topk) continue;
+                selected[i] = true;
+                picked += 1;
+            }
+        }
+    }
+    for (order, 0..) |d, oi| {
+        if (!selected[oi]) continue;
         const v = rootMoveScore(search, state, d) orelse continue;
         if (best.dir == null or v > best.value) {
             second = best;
@@ -2608,6 +2654,7 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .cutoff = if (depth.stratified_cells > 0) 0 else depth.cutoff,
         .mass_cutoff = if (depth.stratified_cells > 0) 0 else depth.mass_cutoff,
         .ply = depth.ply,
+        .root_topk = depth.root_topk,
         .omit_leaf_reward = depth.omit_leaf_reward,
         .leaf_scale = depth.leaf_scale,
         .recover_cut_branches = depth.recover_cut_branches,
@@ -2898,7 +2945,7 @@ pub const Mode = enum {
 /// `big_min` asks for a ladder: the row applies only when the board holds at least that many tiles of
 /// 1024 or more, so a schedule can raise the ply on a tight board that still has big tiles on it
 /// while leaving the same empty-cell count alone earlier in the game (#381).
-pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0 };
+pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0, root_topk: usize = 0 };
 
 /// A row cutoff that keeps every spawn branch: no branch probability ever reaches 1.
 const full_width_cutoff: f64 = 1;
@@ -2967,7 +3014,7 @@ const phase_schedules = struct {
     };
     const phase_e4 = [_]Phase{
         .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
-        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff, .root_topk = 2 },
     };
     const phase_e3w = [_]Phase{
         .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
@@ -3106,6 +3153,7 @@ pub fn phaseDepth(mode: Mode, board: Board) Depth {
         if (row.big_min != 0 and big == null) big = bigTiles(board);
         if (empties >= row.min_empty and (row.big_min == 0 or big.? >= row.big_min)) return .{
             .ply = row.ply,
+            .root_topk = row.root_topk,
             .cutoff = searchCutoff(row.cutoff),
             .mass_cutoff = searchMassCutoff(row.mass_cutoff),
             .risk_weight = row.risk_weight,
