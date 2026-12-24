@@ -7,6 +7,7 @@
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 [[ -f /tmp/search-bench-override.env ]] && . /tmp/search-bench-override.env
+export MAX_LEAF_RATIO MAX_MS_RATIO
 
 W1=678c263ab97f90630e3f031459c061d0f83ac8bdf765ab697dc8b681e3ff95fa
 W2=f4e28f7c7efb1d08a6335d3ef967fcf1ca7c7cd7fa0187204b7008878b269627
