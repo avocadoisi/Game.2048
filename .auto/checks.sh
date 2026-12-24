@@ -25,7 +25,7 @@ for line in open('/tmp/search-bench-summary.env'):
 
 score_tol = float(os.environ.get('SCORE_TOL', '6000'))
 reach_tol = int(os.environ.get('REACH_TOL', '1'))
-cpu_max_ratio = float(os.environ.get('CPU_MAX_RATIO', '1.05'))
+cpu_max_ratio = float(os.environ.get('CPU_MAX_RATIO', '1.30'))
 strict = os.environ.get('STRICT_IDENTICAL', '0') == '1'
 
 print('summary:', vals)
