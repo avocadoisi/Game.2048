@@ -80,6 +80,20 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
   screen pair_score_diff is expected to exceed 6,661 while keeping leaves_ratio <= 0.90. Fresh-seed verification always
   via direct bash `nn ... pairrow` on never-used seeds, never by optimizing fixed screen tapes.
 
+## Latest state after user's "resume previous search" idea (commit 5d1f13f)
+- Investigated cross-move interior node reuse: fixed-horizon remaining `depth` shifts each move so exact node tags do not
+  match across moves; leaf V(board) is already reused via depth-free ValueCache. Pivoted to `recover_cut_branches` in 4-ply.
+- NEW FINAL MODE `Mode.e4_rec` (eval row 74, commit 5d1f13f): 2-ply full width at >=3 empties (same as phase_e4), endgame 4-ply
+  with `cutoff = 3e-2` and `recover_cut_branches = true` (Phase field `recover_cut` added; cut branches evaluated one ply
+  shallower with original probabilities kept). No root_topk -> works with root pool and scoreRootMove (tested).
+  Pooled 240 paired games vs phase_e4 on 5 independent sets (seed 61000, 69000, 70000, 71000, 72000): mean score diff
+  **+3,917 +/- 2,586 (t=1.51, 5/5 blocks positive)**, reach8192 234/240 vs 226/240, leaves/move ~-52%, ms/move 2.95 vs 5.98 ms (-51%).
+  Cut brackets closed: 2e-2 too wide/negative score, 4e-2 negative, 5e-2 fresh slightly negative (-633 pooled); <=3 empty band widening rejected.
+- Existing finalized alternatives in tree: `top2_e1` (row 72, ~4x cheaper, level score), `top2_mid3` (row 73 with mass cut 0.05 on
+  3-ply band, commit f4cff2c, -26% leaves and 4/4 blocks positive on 272 pooled pairs at +2,473 mean).
+- `experiment` best `pair_score_diff` on seed 61000 is 3,903 (run 91 top2_mid3); e4_rec scored 2,901.8 on that screen, so do NOT run
+  a no-op `experiment` on current HEAD (row 74 = e4_rec) expecting keep. phase_e4 default and shipped weights unchanged; tests+wasm green.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
