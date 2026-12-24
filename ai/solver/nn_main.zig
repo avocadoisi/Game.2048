@@ -1198,7 +1198,7 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 3-ply cut 3e-3 + end 4-ply (#new)", .spec = .{ .nn = .{ .mode = .phase_e4_3t } } },
     .{ .name = "nn 2-ply + top-2 end 4-ply at <=1 (#search-perf)", .spec = .{ .nn = .{ .mode = .top2_e1 } } },
     .{ .name = "nn 2-ply + top-2 3-ply mid + 4-ply end (#search-perf)", .spec = .{ .nn = .{ .mode = .top2_mid3 } } },
-    .{ .name = "candidate row 74 (e4_rec)", .spec = .{ .nn = .{ .mode = .e4_rec } } },
+    .{ .name = "nn 2-ply + end 4-ply recover cut 3e-2 (#search-perf)", .spec = .{ .nn = .{ .mode = .e4_rec } } },
 };
 
 const Eval = struct {

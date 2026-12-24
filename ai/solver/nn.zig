@@ -3032,9 +3032,11 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 3, .cutoff = 2e-2, .mass_cutoff = mass2_ply_cutoff, .root_topk = 2 },
         .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff, .root_topk = 2 },
     };
+    /// Like phase_e4 (2-ply full width at >=3 empties), but the endgame 4-ply cut branches are kept at
+    /// one own-move shallower with their original probabilities instead of dropped and renormalized.
     const e4_rec = [_]Phase{
         .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
-        .{ .min_empty = 0, .ply = 4, .cutoff = 5e-2, .recover_cut = true },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
     };
     const phase_e3w = [_]Phase{
         .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
