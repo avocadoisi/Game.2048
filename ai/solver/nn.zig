@@ -1517,6 +1517,23 @@ pub const ValueCache = struct {
         return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.transpose_leaf, depth.corner_weight, depth.tail_weight, stats);
     }
 
+    /// Pure V(board) leaf lookup for single-board leaves: the leaf forward does not depend on root
+    /// ply or cutoff, so 2-ply and 4-ply phases of one game share entries and the key needs no depth mix.
+    pub inline fn getLeaf(self: *ValueCache, vfn: Value, board: Board, transpose_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+        var key = keyOf(board);
+        if (transpose_leaf) key = (key ^ 0x9e3779b97f4a7c15) *% 0x100000001b3;
+        if (corner_weight != 0 or tail_weight != 0) {
+            key = ((key ^ @as(u64, @bitCast(corner_weight))) *% 0x9e3779b97f4a7c15 ^ @as(u64, @bitCast(tail_weight))) *% 0xbf58476d1ce4e5b9;
+        }
+        if (key == empty_key or key == 0) return leafValueSym(vfn, board, false, transpose_leaf, corner_weight, tail_weight, stats);
+        const slot: usize = @intCast(key & (capacity - 1));
+        if (self.entries[slot].key == key) {
+            stats.hits += 1;
+            return self.entries[slot].value;
+        }
+        return self.leafMiss(vfn, board, slot, key, false, transpose_leaf, corner_weight, tail_weight, stats);
+    }
+
     /// The miss half of `getValueAtDepthSym`, kept out of line so the hot probe inlines into the
     /// search without dragging the forward pass along with it.
     fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, transpose_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
@@ -1951,14 +1968,17 @@ pub const Search = struct {
             return 0;
         }
         self.nodes_left -= 1;
-        const v = self.cache.getValueAtDepthSym(self.vfn, board, .{
-            .ply = self.ply,
-            .cutoff = self.cutoff,
-            .mass_cutoff = self.mass_cutoff,
-            .corner_weight = self.corner_weight,
-            .tail_weight = self.tail_weight,
-            .transpose_leaf = self.transpose_leaf,
-        }, self.sym_leaf, &self.stats);
+        const v = if (!self.sym_leaf)
+            self.cache.getLeaf(self.vfn, board, self.transpose_leaf, self.corner_weight, self.tail_weight, &self.stats)
+        else
+            self.cache.getValueAtDepthSym(self.vfn, board, .{
+                .ply = self.ply,
+                .cutoff = self.cutoff,
+                .mass_cutoff = self.mass_cutoff,
+                .corner_weight = self.corner_weight,
+                .tail_weight = self.tail_weight,
+                .transpose_leaf = self.transpose_leaf,
+            }, true, &self.stats);
         return if (self.leaf_scale == 1) v else v * self.leaf_scale;
     }
 
