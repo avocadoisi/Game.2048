@@ -2633,7 +2633,7 @@ fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nod
     if (comptime pool_compiled) {
         // The pool runs one direction per worker, so it cannot see the runner-up's value and the
         // tie-margin deepening has nothing to compare: pad_margin asks for the serial loop (#383).
-        if (risk_weight == 0 and depth.pad_margin == 0 and rootPoolWanted() and claimRootPool()) {
+        if (risk_weight == 0 and depth.pad_margin == 0 and depth.root_topk == 0 and rootPoolWanted() and claimRootPool()) {
             defer releaseRootPool();
             return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
         }
@@ -3190,6 +3190,9 @@ pub fn scoreRootMoveValue(vfn: Value, state: GameState, mode: Mode, dir: Directi
     // are comparable one at a time. The 1-ply modes have no schedule and no root score (#135).
     if (schedule(mode).len == 0) return null;
     const depth = searchDepth(mode, state.board, false);
+    // Selective-root schedules score only a pre-ranked subset of directions: a lone direction's
+    // score is not comparable across worker calls and is never used standalone.
+    if (depth.root_topk > 0) return null;
     const nodes: ?*NodeCache = if (depth.ply >= 3) blk: {
         const table = sharedNodeCache();
         table.clear();
@@ -11892,4 +11895,25 @@ test "a pool round trips the score banked before each board, and an older pool r
     const timed_found = loaded.rungBoards(8192, &timed, &timed_scores, .{});
     try std.testing.expectEqual(@as(usize, 1), timed_found);
     try std.testing.expectEqual(@as(u32, 150_000), timed_scores[0]);
+}
+
+test "top2_e1 schedule runs 2-ply at 2 empties and top-2 4-ply at 1 empty" {
+    var b2: core.Board = undefined;
+    for (0..4) |r| for (0..4) |c| {
+        b2[r][c] = @as(core.Tile, 1) << @as(u5, @intCast((r * 4 + c) % 12 + 1));
+    };
+    b2[0][0] = 0;
+    b2[0][1] = 0;
+    const d2 = phaseDepth(.top2_e1, b2);
+    try std.testing.expectEqual(@as(u8, 2), d2.ply);
+    try std.testing.expectEqual(@as(usize, 0), d2.root_topk);
+    b2[0][1] = 16;
+    const d1 = phaseDepth(.top2_e1, b2);
+    try std.testing.expectEqual(@as(u8, 4), d1.ply);
+    try std.testing.expectEqual(@as(usize, 2), d1.root_topk);
+    // phase_e4's own schedule is untouched
+    try std.testing.expectEqual(@as(u8, 4), phaseDepth(.phase_e4, b2).ply);
+    try std.testing.expectEqual(@as(usize, 0), phaseDepth(.phase_e4, b2).root_topk);
+    const weights = try parse(@embedFile("nn_weights.bin"));
+    try std.testing.expect(scoreRootMove(&weights, .{ .board = b2 }, .top2_e1, .left, sharedValueCache()) == null);
 }
