@@ -13,7 +13,7 @@ export function createBoardRenderer(grid, doc = document) {
   }
   let previousBoard = null;
 
-  return function render(board, spawn, merges) {
+  const render = (board, spawn, merges) => {
     const firstPaint = previousBoard === null;
     const restart = [];
     for (let i = 0; i < 16; i++) {
@@ -35,4 +35,6 @@ export function createBoardRenderer(grid, doc = document) {
     }
     previousBoard = Array.from(board);
   };
+
+  return { render, reset: () => { previousBoard = null; } };
 }
