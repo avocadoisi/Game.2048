@@ -1197,7 +1197,7 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 3-ply full width + end 4-ply (#new)", .spec = .{ .nn = .{ .mode = .phase_e4_3f } } },
     .{ .name = "nn 3-ply cut 3e-3 + end 4-ply (#new)", .spec = .{ .nn = .{ .mode = .phase_e4_3t } } },
     .{ .name = "nn 2-ply + top-2 end 4-ply at <=1 (#search-perf)", .spec = .{ .nn = .{ .mode = .top2_e1 } } },
-    .{ .name = "candidate slot row 73 (#search-perf)", .spec = .{ .nn = .{ .mode = .cand_slot } } },
+    .{ .name = "nn 2-ply + top-2 3-ply mid + 4-ply end (#search-perf)", .spec = .{ .nn = .{ .mode = .top2_mid3 } } },
 };
 
 const Eval = struct {
@@ -2765,6 +2765,7 @@ test "eval row table is the single row source (#310)" {
     try std.testing.expectEqualStrings("nn 3-ply cut 3e-3 + end 4-ply (#new)", all_rows[71].name);
     try std.testing.expectEqual(nn.Mode.phase_e4_3t, all_rows[71].spec.nn.mode);
     try std.testing.expectEqual(nn.Mode.top2_e1, all_rows[72].spec.nn.mode);
+    try std.testing.expectEqual(nn.Mode.top2_mid3, all_rows[73].spec.nn.mode);
     try std.testing.expectEqual(nn.Mode.phase_h4_mass, all_rows[58].spec.nn.mode);
 }
 

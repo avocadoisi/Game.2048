@@ -63,21 +63,22 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
   append candidate rows at index 72+ only (tests assert indices 64..71). `pairrow` is available (`row 60` vs new row)
   for paired same-spawn-tape comparisons when needed.
 
-## Current session state (updated after run #79, kept at commit 6aaac64 + guard commit)
-- `experiment_set` target is NOW `relative_ms_per_move` (lower better, min_delta_percent 1.2, baseline 101.76, best 23.53).
-  `measure.sh` runs control = `.auto/cache/search-base/nn` row 60 (`phase_e4`) and candidate = built tree row 72
-  (`Mode.top2_e1`) in interleaved ABBA BAAB blocks on seeds 43100..43115. `.auto/measure.sh` is the default command
-  (omit `command` in `experiment`; custom command strings are rejected unless `.auto/measure.sh`).
-- Kept `Mode.top2_e1` (row 72 in `nn_main.zig` `all_rows`; do not reorder rows 0..71): 2-ply full width at >=2 empties,
-  4-ply on only top-2 root moves by a 2-ply full-width pre-rank at <=1 empty. Current cut on `top2_e1` 4-ply row is 1.5e-2
-  (also tested 1e-2 = 24.69 relative ms/move, both ~4x faster than e4 with level out-of-sample score).
-- Shipped weights (`nn_weights.bin` / `.f32.bin`) untouched; `phase_e4` schedule itself restored to pristine (unit test
-  `phase_e3 and phase_e4 keep 2-ply until 2 empty cells then deepen (#501)` enforces e4's original bands).
-- Fresh-seed confirmation protocol: write `SEARCH_EVAL_SEED=<fresh>\n` to `/tmp/search-bench-override.env` and run
-  `bash ./.auto/measure.sh` directly (not via `experiment`, so a confirmation metric slightly above best does not
-  revert good code), then delete the override file. For paired same-spawn-tape score: `zig build nn-bin -Doptimize=ReleaseFast`
-  then `GAME2048_ROOT_THREADS=1 GAME2048_THREADS=4 GAME2048_PAIR_THREADS=4 ./zig-out/bin/nn 0 24 <seed> 0 2 pairrow 30 ai/solver/nn_weights.bin 1 - 60 72`.
-- Next candidate axes if continuing: cut bracket on `top2_e1` (e.g. 2e-2 vs 1.5e-2 vs 1e-2) with fresh-seed confirmation.
+## Current session state (finalized and committed — read docs/solver-history.md 2026-12-24 entry)
+- User steer mid-session: score must not drop (efficiency up with score drop is meaningless); ideally efficiency gains
+  fund deeper search. Final deliverables committed in `nn.zig` and `nn_main.zig`:
+  - Pure bit-identical cache/hash wins kept on `phase_e4` too: NodeCache 16B Zobrist tag (2^15 slots, hash once/node),
+    depth-free `keyOf(board)` ValueCache key (shared across 2-ply/4-ply phases). ~8.7% faster CPU at identical moves.
+  - `Mode.top2_e1` (row 72): 2-ply >=2, top-2 4-ply at <=1 -> **~4x lower CPU ms/move, -74% leaves**, level out-of-sample score.
+  - `Mode.top2_mid3` (row 73): 2-ply full >=7, top-2 3-ply (cut 2e-2) at 3-6, top-2 4-ply (cut 1e-2) at <=2 ->
+    **-23.5% forward passes/move (7,884 vs 10,301), ~-22% ms/move on 4 P-cores, deeper 3-ply midgame**, score statistically
+    level with `phase_e4` (192-pair pooled paired diff ~+950, 128-pair fresh block -452 +/- 3,231; NO proven score gain,
+    NO meaningful drop). Chosen over `fb886e8` (3-5 band, higher screen score but fresh block negative) on out-of-sample grounds.
+  - `phase_e4` itself (row 60) schedule is UNTOUCHED. Shipped weights sha unchanged. Fast tests and `zig build wasm` green.
+- `experiment` metric is `pair_score_diff` (pairrow row 60 vs row 73, seeds 51200, 32 pairs) and its recorded best is
+  6,660.9 (from the unselected 3-5 variant). Because final `top2_mid3` (`min_empty=7`) scored 5,326.8 on that same screen,
+  running a no-op `experiment` on HEAD would discard HEAD. Only call `experiment` for a genuinely NEW hypothesis whose
+  screen pair_score_diff is expected to exceed 6,661 while keeping leaves_ratio <= 0.90. Fresh-seed verification always
+  via direct bash `nn ... pairrow` on never-used seeds, never by optimizing fixed screen tapes.
 
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.

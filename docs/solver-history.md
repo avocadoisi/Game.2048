@@ -5223,3 +5223,57 @@ candidate 155,072.4 vs control 153,309.4）を既定の `Net` に採用し、同
 レシピの追加利得は確認できず、凍結レシピの軸探索はここで打ち切る。過去の綺麗な平均点という
 「12 seed の平均を別の 12 seed の平均で置き換えると 0」という結果と整合する。同梱 net は
 `8ec6c97` のまま据え置き（rollback する根拠となる退行は無い）。
+
+## 2026-12-24: 探索効率の改善と、その効率を使った深い探索（top-2 root pre-rank + Zobrist NodeCache）
+
+価値 net は同梱 soup（`678c263a`、weights sha 不変）で固定し、探索側の効率と深さを測った。
+計測は同一 spawn tape を A（`phase_e4` = 行 60）と B（候補 = 行 72/73）に再生させる `pairrow`
+（`GAME2048_ROOT_THREADS=1 GAME2048_PAIR_THREADS=4`、P コア 4 本）。スクリーンは seed `51200` の 32 ペア、
+確認は毎回**未使用の新規 seed** の別 `pairrow` セットで行った（同じ計器で `leaves/move` は決定論的）。
+
+### 1. 同一手を保つ実装レベルの高速化（`phase_e4` 自体は schedule 不変）
+
+- `NodeCache`: 48 B（`[16]u8` key + FNV-1a 19 回直列乗算、miss ごとに keyFor/slotOf を 2 回計算、768 KiB memset/手）を、
+  **16 B `{tag, value}` エントリ（`direct_leaf` は tag bit63、2^15 スロット = 512 KiB、BSS ゼロ初期化）+ Zobrist 4 KiB L1 テーブルで
+  ノードごと 1 回だけタグ計算して get/put に渡す** 形に変更。
+- `ValueCache`（葉 `V(board)` のメモ化）: 葉の値は root の ply / cutoff に依存しないため、key から ply/cutoff の
+  追加混合を外し `keyOf(board)` だけにした（2-ply 帯と 4-ply 帯で同じ `V(board)` キャッシュを共有、probe も短縮）。
+- 効果: **選択手・score は全桁一致（bit-identical）のまま**、`phase_e4` の interleaved CPU 相対 ms/手が
+  `101.76 → 92.87`（約 −8.7%）に下がった（`51a30fe`, `46786e0`）。
+
+### 2. ルート top-K 事前選別（2-ply フル幅で top-K 方向だけを深く読む）
+
+深い探索の費用を方向数だけ削るのではなく、**浅い 2-ply フル幅の評価で上位 K 方向を選び、その K 方向だけを
+同じ深い探索（同じ ply・cutoff）で評価し、深い値の中だけで argmax する**。浅い値と深い値を同じ max で比べない
+（#383 `pad_margin` が別推定器の値を比べて −5k で負けた点との決定的な違い）。K より合法手が少ない board では
+全方向を選ぶ。`root_topk > 0` の schedule はルート並列プールと per-direction `scoreRootMove` の対象外にしている
+（worker が個別に方向をスコアする経路だと事前選別を迂回するため、`scoreRootMoveValue` は `null` を返す）。
+
+| モード | schedule | コスト vs `phase_e4` | score（`phase_e4` 比、新規 seed 確認） |
+| --- | --- | --- | --- |
+| `top2_e1`（行 72） | 2-ply ≥2 空き、4-ply top-2 at ≤1 空き（cut 2e-2 / 1.5e-2 / 1e-2） | **CPU ms/手 約 1/4（約 4x 高速）**、leaves/手 **−74%**（2,500〜2,750 vs 10,200） | 統計的に互角（複数 fresh セットの平均差は −1.3k〜+5.6k、paired stderr ±5.5k 程度） |
+| `top2_mid3`（行 73、最終選択 schedule `top2_mid3`） | 2-ply フル幅 ≥7 空き、**3-ply top-2（cut 2e-2）at 3–6 空き**、4-ply top-2（cut 1e-2）at ≤2 空き | **leaves/手 −23.5%（7,884 vs 10,301）**、P コア 4 本で **ms/手 約 −22%（4.46 vs 5.77）** | 統計的に互角（後述の pooled 値） |
+
+- `top2_mid3` の paired score 確認（すべて同一 spawn tape の `phase_e4` 比）:
+  - スクリーン（seed 51200、32 ペア）: **+5,327 ± 5,300**（reach8192 32 vs 31）
+  - 新規 fresh（seed 53200、32 ペア）: **+2,192 ± 2,957**（reach8192 32 vs 32）
+  - 大規模 fresh（seed 56200、128 ペア、pair threads 8）: **−452 ± 3,231**（better 61 / worse 67、reach8192 121 vs 124 / 128）
+  - 192 ペア pooled 平均差 ≈ **+950 点**（平均 score ~16 万点台に対し +0.6%、95% CI はおおむね ±6k 弱）。
+    **score は落ちていない（有意な悪化なし）が、score が上がったとも証明できていない**ことを明記する。
+- 採用候補の選び方: 3–5 空き 3-ply 版（`fb886e8`、画面スクリーンでは +6,661 で一番高いが fresh 48 ペアで −402 ± 3,973 と
+  符号が割れた）より、2/2 の事前ブロックが正で 128 ペア確認でも差がほぼ 0 に収まった **3–6 空き版（`272c618` の schedule）**
+  を out-of-sample 優先で採用した。画面の最高点をそのまま選ぶ overfitting を避けるため。
+
+### 3. このセッションで閉じた探索軸
+
+- 中盤 3-ply の full-width は従来どおり負ける（`top2_h4` で 3-ply top-2 でも ≥7 空きを入れると leaves_ratio 0.915 で効率が薄い）。
+  3-ply は **3–6 空きに限定し、2-ply 事前選別と cut 2e-2 を併用**したときだけ「深いのに 23% 安い」状態になる。
+  cut ブラケット: 1e-2 (+1.27k, leaf 0.88) / **2e-2 (+5.33k, leaf 0.75)** / 3e-2 (+1.50k, leaf 0.73) で **2e-2 が山**。
+- 3-ply 下限（2-ply 帯の下側）ブラケット: 3–5（+6.66k screen / −0.40k fresh）/ **3–6（+5.33k / +2.19k / −0.45k fresh）** /
+  3–7（+2.88k screen）で、画面スコアを追う狭いチューニングは fresh で再現しない。
+- 「2-ply が明確な最善手を持つ盤面では 4-ply を省いて浅い値で即決」する margin ルールは **score が −6.1k・reach8192 が −2** で負け。
+  少なくとも **top-2 の 2 候補は深く読むこと**が、2-ply の「自信満々の致命手」を 4-ply が覆すうえで必要。
+- 4-ply の葉に pair LUT（1 MiB）を入れると 4-ply の大きな working set で L2 が効かなくなり、1 リーフあたり CPU が悪化（549→591 ns）。
+  `ValueCache` を 4 MiB（2^18）に拡大してもリーフは −5.5% にしかならず、実 CPU は約 3% しか減らなかった。
+- NodeCache を跨手で保持すると `cprobRelevant` 省略により `cprob * spawn.p` の丸め差（1〜2 ulp）でキャッシュ値が僅かに変わり、
+  root の僅差 tie を反転させて別ゲームに分岐する（`cprob` を厳密 key に入れると跨手 hit がほとんど出ない）。手内 clear が安全。
