@@ -3,6 +3,13 @@
 # and the starts it trained from must be the ones the recipe asked for (#414).
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
+# The screen's own configuration decides whether this run has a candidate arm at all.
+# shellcheck disable=SC1091 # the override file is optional and untracked
+[[ -f .auto/screen.env ]] && . .auto/screen.env
+if [[ "${BASELINE:-0}" == 1 ]]; then
+  echo 'baseline run (control only): no candidate gate'
+  exit 0
+fi
 c=/tmp/game2048-mix-eval-control.log
 x=/tmp/game2048-mix-eval-candidate.log
 [[ -f "$c" && -f "$x" ]]

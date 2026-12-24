@@ -210,7 +210,13 @@ arm_run() { # arm variant
     # `SOUP_START=1` averages the run's start file into the seed average (#464): the shipped net is a
     # different basin from any single fine-tune, and mixing it in costs one more file in the average.
     if [[ -n "$arm_seeds" ]]; then
-      cmd_argv=(python3 scripts/nn_avg.py "$out" "${seed_files[@]}")
+      if [[ "$arm" == candidate && -n "${CANDIDATE_SOUP_COVER:-}" ]]; then
+        # Coverage-aware soup for the trailing corner table (see .auto/soup_cover.py): the 12-seed
+        # mean otherwise dilutes entries only some seeds touched.
+        cmd_argv=(python3 .auto/soup_cover.py "$out" "$CANDIDATE_SOUP_COVER" "${seed_files[@]}")
+      else
+        cmd_argv=(python3 scripts/nn_avg.py "$out" "${seed_files[@]}")
+      fi
       if [[ $phase == record ]]; then
         cc_material_add train_argv "${cmd_argv[@]}"
       else
@@ -291,6 +297,11 @@ if [[ -n "${score_candidate:-}" ]]; then
   if [[ "${EVAL_RUNG:-2048}" = 0 ]]; then printf 'METRIC full_score_320=%s\n' "$score_candidate"; else printf 'METRIC tail_score_320=%s\n' "$score_candidate"; fi
 fi
 if [[ -n "${score_control:-}" ]]; then printf 'METRIC control_score=%s\n' "$score_control"; fi
+# Baseline mode (`ARM=control BASELINE=1`): the control arm alone is the measurement, so a fresh
+# source tree can establish the baseline (and store the control cache) without training a candidate.
+if [[ -z "${score_candidate:-}" && -n "${score_control:-}" && "${BASELINE:-0}" == 1 ]]; then
+  printf 'METRIC full_score_320=%s\n' "$score_control"
+fi
 # Staged arc check (#495): opt-in (`ARC=1`). The cheap rungs answer "did the mid game survive?" and
 # "did the 4096->8192 arc move?" for about a third of the full-game cost, and they fail before spending
 # the expensive eval. The headline metric stays `score_320g`: a rung game starts at 0, so it has no score.
