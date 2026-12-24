@@ -18,8 +18,8 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
 (b) selective pruning / depth allocation that cuts subtrees without losing score.
 
 ## Metrics & instrument
-- `command` for `experiment`: `./.auto/search_measure.sh` (default), `checks_timeout_seconds`: 600.
-- `search_measure.sh` builds candidate via `zig build nn-bin -Doptimize=ReleaseFast` (`zig-out/bin/nn`) and runs
+- `command` for `experiment`: omit (defaults to `./.auto/measure.sh`; custom paths rejected), `checks_timeout_seconds`: 600.
+- `measure.sh` builds candidate via `zig build nn-bin -Doptimize=ReleaseFast` (`zig-out/bin/nn`) and runs
   candidate then baseline binary `.auto/cache/search-base/nn` (pristine HEAD `2b3d945` build saved before edits).
 - Eval config: row `60` (`phase_e4`), full games from opening on fresh never-before-used seeds
   `43100 + i` (`SEARCH_EVAL_SEED=43100`, `SEARCH_EVAL_GAMES=4` per range, `SEARCH_EVAL_RANGES=4` -> 16 games,
@@ -43,12 +43,12 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
   `score_cand >= score_ctrl - SCORE_TOL` (default SCORE_TOL=6000), `reach8192_cand >= reach8192_ctrl - REACH_TOL`
   (default 1), and `user_ms_per_move <= control_user_ms_per_move * CPU_MAX_RATIO` (default 1.05) so a leaf reduction
   that actually makes real CPU time slower does not pass.
-- Env overrides for a run via `experiment(command="STRICT_IDENTICAL=1 ... ./.auto/search_measure.sh")`:
+- Env overrides for a run via `experiment(command="STRICT_IDENTICAL=1 ... ./.auto/measure.sh")`:
   `STRICT_IDENTICAL=1` requires score/moves/reach8192 exactly equal (use for pure cache/hash optimizations).
   Note: checks.sh reads env of `experiment` invocation? `experiment` passes env from `command` only to `measure.sh`
   shell command, NOT to `.auto/checks.sh` subprocess — so if strict gating is needed without env in checks, either
   encode candidate's own behavior (bit-identical code yields score_diff=0 anyway, gate 6000 passes it) or write a
-  marker into `/tmp/search-bench-summary.env` from `search_measure.sh`. Keep default gate as configured above.
+  marker into `/tmp/search-bench-summary.env` from `measure.sh`. Keep default gate as configured above.
 
 ## Anti-overfitting / confirmation rule
 - Reusing fixed screen seeds 43100..43115 is required so `leaves_per_move` is comparable across runs.
@@ -59,7 +59,7 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
   hash-table memory footprint does not blow L2/cache on other board mixes.
 - Do not game the metric: e.g. do not weaken `phase_e4` schedule so fewer plies run (score gate catches that),
   do not shrink/move cost by truncating games or skipping root directions without measuring score.
-- Never modify `.auto/measure.sh` (old training harness, unused here). Keep `all_rows` existing indices 0..71 fixed;
+- Keep `all_rows` existing indices 0..71 fixed;
   append candidate rows at index 72+ only (tests assert indices 64..71). `pairrow` is available (`row 60` vs new row)
   for paired same-spawn-tape comparisons when needed.
 
