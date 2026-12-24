@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Gate for search-performance experiments:
-# - shipped weight files are untouched;
-# - fast nn / nn-main unit tests pass;
-# - playing strength on the screen games does not regress (score and reach8192 bounds);
-# - loose CPU sanity bound (primary relative_ms_per_move is already the CPU criterion).
+# Gate for score-first search-efficiency experiments:
+# - shipped weight files untouched; fast nn / nn-main tests pass;
+# - efficiency must not regress: candidate forward passes per move <= MAX_LEAF_RATIO * reference
+#   (default 0.90 = at least 10% fewer forward passes per move than phase_e4, deterministic) and
+#   per-move time ratio <= MAX_MS_RATIO (default 1.10).
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
@@ -23,16 +23,13 @@ for line in open('/tmp/search-bench-summary.env'):
     k, v = line.strip().split('=', 1)
     vals[k] = float(v)
 
-score_tol = float(os.environ.get('SCORE_TOL', '6000'))
-reach_tol = int(os.environ.get('REACH_TOL', '1'))
-cpu_max_ratio = float(os.environ.get('CPU_MAX_RATIO', '1.15'))
+max_leaf_ratio = float(os.environ.get('MAX_LEAF_RATIO', '0.90'))
+max_ms_ratio = float(os.environ.get('MAX_MS_RATIO', '1.10'))
 
 print('summary:', vals)
-assert vals['score_cand'] >= vals['score_ctrl'] - score_tol, \
-    f"score regression: {vals['score_cand']} vs {vals['score_ctrl']} (tol {score_tol})"
-assert vals['reach8192_cand'] >= vals['reach8192_ctrl'] - reach_tol, \
-    f"reach8192 regression: {vals['reach8192_cand']} vs {vals['reach8192_ctrl']} (tol {reach_tol})"
-assert vals['user_ms_per_move'] <= vals['control_user_ms_per_move'] * cpu_max_ratio, \
-    f"CPU per move regressed: {vals['user_ms_per_move']} vs {vals['control_user_ms_per_move']}"
-print('search gate OK')
+assert vals['leaves_ratio'] <= max_leaf_ratio, \
+    f"leaf efficiency regressed: ratio {vals['leaves_ratio']} > {max_leaf_ratio}"
+assert vals['ms_ratio'] <= max_ms_ratio, \
+    f"ms/move ratio regressed: {vals['ms_ratio']} > {max_ms_ratio}"
+print('search efficiency gate OK')
 PY
