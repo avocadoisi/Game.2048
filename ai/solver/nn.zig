@@ -3028,7 +3028,7 @@ const phase_schedules = struct {
     };
     const top2_mid3 = [_]Phase{
         .{ .min_empty = 7, .ply = 2, .cutoff = full_width_cutoff },
-        .{ .min_empty = 3, .ply = 3, .cutoff = 2e-2, .root_topk = 2 },
+        .{ .min_empty = 3, .ply = 3, .cutoff = 2e-2, .mass_cutoff = mass2_ply_cutoff, .root_topk = 2 },
         .{ .min_empty = 0, .ply = 4, .cutoff = deep3_cutoff, .root_topk = 2 },
     };
     const phase_e3w = [_]Phase{
