@@ -3021,7 +3021,7 @@ const phase_schedules = struct {
     /// 2-ply at >=2 empties, 4-ply (1e-2 cut) on only the 2 best root moves by a 2-ply pre-rank at <=1 empty.
     const top2_e1 = [_]Phase{
         .{ .min_empty = 2, .ply = 2, .cutoff = full_width_cutoff },
-        .{ .min_empty = 0, .ply = 4, .cutoff = 1.5e-2, .root_topk = 2 },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 2e-2, .root_topk = 2 },
     };
     const phase_e3w = [_]Phase{
         .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
