@@ -2886,8 +2886,8 @@ pub const Mode = enum {
     phase_e4,
     /// 2-ply down to 2 empties, then 4-ply on only the top-2 root moves (by a 2-ply pre-rank) at <=1 empty.
     top2_e1,
-    /// 2-ply full width at >=7 empties, top-2 root-selected 3-ply (2e-2 cut) at 3-6 empties,
-    /// and top-2 root-selected 4-ply (1e-2 cut) at <=2 empties. ~23% fewer forward passes per move than phase_e4.
+    /// 2-ply full width at >=7 empties, top-2 root-selected 3-ply (cut 2e-2 + mass cut 5%) at 3-6 empties,
+    /// and top-2 root-selected 4-ply (cut 1e-2) at <=2 empties. ~26% fewer forward passes per move than phase_e4.
     top2_mid3,
     /// `phase_e3` one step wider: 2-ply down to 4 empty cells, then 3-ply (#501).
     phase_e3w,
