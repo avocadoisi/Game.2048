@@ -7459,7 +7459,7 @@ test "independent root scores match the serial search including illegal moves (#
     };
     for (boards) |board| {
         const state = GameState{ .board = board };
-        for ([_]Mode{ .deep, .deep3, .phase_h4 }) |mode| {
+        for ([_]Mode{ .deep, .deep3, .phase_h4, .e4_rec }) |mode| {
             var cache: ValueCache = .{};
             const depth = searchDepth(mode, board, false);
             var search = newSearch(.{ .single = &net }, &cache, null, depth, false, 0);
