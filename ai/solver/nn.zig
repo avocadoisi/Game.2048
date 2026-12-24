@@ -1415,26 +1415,13 @@ pub const ValueCache = struct {
     pub const capacity = 1 << 16;
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
-    entries: ?[]Entry = null,
-    bits: u6 = 16,
-
-    fn initEntries(self: *ValueCache) void {
-        const n: usize = @as(usize, 1) << self.bits;
-        const s = std.heap.page_allocator.alloc(Entry, n) catch unreachable;
-        @memset(s, .{});
-        self.entries = s;
-    }
-
-    pub fn deinit(self: *ValueCache) void {
-        if (self.entries) |s| std.heap.page_allocator.free(s);
-        self.entries = null;
-    }
+    entries: [capacity]Entry = @splat(.{}),
 
     /// Drops every entry. `getValue` keys on the board contents alone, so a table filled by an older
     /// weight snapshot silently answers for the current one: anything that prices a board *between*
     /// weight updates (every teacher label, / ) has to start from an empty table.
     pub fn clear(self: *ValueCache) void {
-        if (self.entries) |s| @memset(s, .{}) else self.initEntries();
+        self.entries = @splat(.{});
     }
 
     /// Cache key: the board as eight u64 words, folded by four multiply-xor-rotate rounds.
@@ -1520,23 +1507,21 @@ pub const ValueCache = struct {
     /// `getValueAtDepth` with the leaf flag: a symmetrically averaged leaf is another value, so
     /// it gets its own key instead of sharing the entry of the single-forward one.
     pub inline fn getValueAtDepthSym(self: *ValueCache, vfn: Value, board: Board, depth: Depth, sym_leaf: bool, stats: *Stats) f64 {
-        if (self.entries == null) self.initEntries();
-        const entries = self.entries.?;
         const key = keyOfDepthSym(board, depth, sym_leaf);
         if (key == empty_key) return leafValueSym(vfn, board, sym_leaf, depth.transpose_leaf, depth.corner_weight, depth.tail_weight, stats);
-        const slot: usize = @intCast(key & (entries.len - 1));
-        if (entries[slot].key == key) {
+        const slot: usize = @intCast(key & (capacity - 1));
+        if (self.entries[slot].key == key) {
             stats.hits += 1;
-            return entries[slot].value;
+            return self.entries[slot].value;
         }
-        return self.leafMiss(vfn, board, entries, slot, key, sym_leaf, depth.transpose_leaf, depth.corner_weight, depth.tail_weight, stats);
+        return self.leafMiss(vfn, board, slot, key, sym_leaf, depth.transpose_leaf, depth.corner_weight, depth.tail_weight, stats);
     }
 
     /// The miss half of `getValueAtDepthSym`, kept out of line so the hot probe inlines into the
     /// search without dragging the forward pass along with it.
-    fn leafMiss(_: *ValueCache, vfn: Value, board: Board, entries: []Entry, slot: usize, key: u64, sym_leaf: bool, transpose_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
+    fn leafMiss(self: *ValueCache, vfn: Value, board: Board, slot: usize, key: u64, sym_leaf: bool, transpose_leaf: bool, corner_weight: f64, tail_weight: f64, stats: *Stats) f64 {
         const value_ = leafValueSym(vfn, board, sym_leaf, transpose_leaf, corner_weight, tail_weight, stats);
-        entries[slot] = .{ .key = key, .value = value_ };
+        self.entries[slot] = .{ .key = key, .value = value_ };
         return value_;
     }
 };
@@ -3309,8 +3294,7 @@ pub fn playWithOptsValue(vfn: Value, rng: std.Random, mode: Mode, stats: *Stats,
     var timed_out = false;
     var reach: ReachTracker = .{};
     var move_stats: Stats = .{};
-    var cache: ValueCache = .{ .bits = if (comptime @import("builtin").target.os.tag == .freestanding) 16 else 18 }; // one workspace for the whole game (issue #88)
-    defer cache.deinit();
+    var cache: ValueCache = .{}; // one workspace for the whole game (issue #88)
     while (true) {
         if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             timed_out = true;
@@ -3491,8 +3475,7 @@ pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape
     var timed_out = false;
     var reach: ReachTracker = .{};
     var move_stats: Stats = .{};
-    var cache: ValueCache = .{ .bits = if (comptime @import("builtin").target.os.tag == .freestanding) 16 else 18 };
-    defer cache.deinit();
+    var cache: ValueCache = .{};
     while (true) {
         if (gameTimeLimitReached(start, opts.game_time_limit_ns)) {
             timed_out = true;
