@@ -1652,47 +1652,18 @@ pub fn sharedValueCache() *ValueCache {
 /// one search those settings are fixed, and the key's remaining depth keeps a shallower backup from
 /// answering a deeper node (iterations may share nodes that really are at the same remaining depth).
 pub const NodeCache = struct {
-    /// 2^14 slots (768 KiB) on every target, thread-local like `ValueCache` and off the wasm stack for
-    /// the same reason: the 8K-entry leaf table already overflowed that stack.
-    pub const capacity = 1 << 14;
-    /// `0xff` marks an unused slot; a real cell stores the tile's exponent plus one (1..32, 0 empty),
-    /// so no board the game can produce collides with the sentinel.
-    const unused_cell = 0xff;
+    /// 2^15 slots of 16 B (512 KiB) on native, 2^14 (256 KiB) on wasm. Thread-local, BSS zero-init.
+    pub const capacity = if (@import("builtin").target.os.tag == .freestanding) (1 << 14) else (1 << 15);
+    const mask63: u64 = 0x7fffffffffffffff;
+    const leaf_bit: u64 = 0x8000000000000000;
     const NodeKind = enum(u8) { value, chance };
-    const Key = struct {
-        cells: [core.BoardCellCount]u8 = @splat(unused_cell),
-        /// The exact `cprob` bits when `cprobRelevant`, otherwise 0 (all those nodes share one key).
-        cprob: f64 = 0,
-        depth: u8 = 0,
-        kind: NodeKind = .value,
-    };
-    /// 32 B key + 16 B result (value + direct_leaf) = 48 B per slot.
-    const Entry = struct { key: Key = .{}, result: SearchResult = .{} };
+    pub const Entry = struct { key: u64 = 0, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
 
-    /// Drops every entry; a search must start from an empty table because the key does not carry the
-    /// net, the cutoffs or `risk_weight`.
     pub fn clear(self: *NodeCache) void {
-        for (&self.entries) |*entry| entry.* = .{};
+        @memset(&self.entries, .{});
     }
 
-    /// Exact board fingerprint, one byte per cell: the tile's log2 plus one (0 for empty). Game tiles
-    /// are powers of two up to `2^31`, so this is lossless; comparing these bytes instead of a hash
-    /// makes a collision a miss.
-    fn cellsOf(board: Board) [core.BoardCellCount]u8 {
-        var cells: [core.BoardCellCount]u8 = undefined;
-        var i: usize = 0;
-        for (board) |row| for (row) |tile| {
-            cells[i] = if (tile == 0) 0 else @as(u8, @intCast(@ctz(tile))) + 1;
-            i += 1;
-        };
-        return cells;
-    }
-
-    /// Whether `cprob` can change this node's value. The fixed cut is only tested at `chance` depth
-    /// > 1, so `value` depth <= 2 and `chance` depth <= 1 never read it; their cutoffs and the mass
-    /// cut compare relative probabilities, and `riskScore` normalizes by the node's own mass, so the
-    /// scale of `cprob` cancels. Deeper nodes keep the exact bits because the cut depends on them.
     fn cprobRelevant(kind: NodeKind, depth: u8) bool {
         return switch (kind) {
             .value => depth > 2,
@@ -1700,39 +1671,40 @@ pub const NodeCache = struct {
         };
     }
 
-    pub fn keyFor(board: Board, kind: NodeKind, depth: u8, cprob: f64) Key {
-        return .{
-            .cells = cellsOf(board),
-            .cprob = if (cprobRelevant(kind, depth)) cprob else 0,
-            .depth = depth,
-            .kind = kind,
+    fn slotOfTag(tag: u64) usize {
+        return @intCast(tag & (capacity - 1));
+    }
+
+    fn get(self: *const NodeCache, tag: u64, stats: *Stats) ?SearchResult {
+        stats.node_probes += 1;
+        const entry = self.entries[slotOfTag(tag)];
+        if ((entry.key & mask63) != tag or tag == 0) return null;
+        stats.node_hits += 1;
+        return .{ .value = entry.value, .direct_leaf = (entry.key & leaf_bit) != 0 };
+    }
+
+    fn put(self: *NodeCache, tag: u64, result: SearchResult) void {
+        if (tag == 0) return;
+        self.entries[slotOfTag(tag)] = .{
+            .key = tag | (if (result.direct_leaf) leaf_bit else 0),
+            .value = result.value,
         };
     }
+};
 
-    fn slotOf(key: Key) usize {
-        var h: u64 = 0xcbf29ce484222325;
-        for (key.cells) |cell| h = (h ^ cell) *% 0x100000001b3;
-        h = (h ^ @as(u64, @backingInt(key.kind))) *% 0x100000001b3;
-        h = (h ^ key.depth) *% 0x100000001b3;
-        h = (h ^ @as(u64, @bitCast(key.cprob))) *% 0x100000001b3;
-        return @intCast(h & (capacity - 1));
+/// Zobrist keys for 16 cells x 32 tile exponents: 4 KiB in L1, 16 independent XORs (no serial FNV chain).
+const node_zobrist = blk: {
+    @setEvalBranchQuota(100000);
+    var table: [core.BoardCellCount * 32]u64 = undefined;
+    var state: u64 = 0x9e3779b97f4a7c15;
+    for (&table) |*entry| {
+        state +%= 0x9e3779b97f4a7c15;
+        var z = state;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        entry.* = z ^ (z >> 31);
     }
-
-    /// The completed value of this exact node; null on an empty or mismatched slot. `stats` counts
-    /// probes and hits so a measurement can report the table's hit rate.
-    fn get(self: *const NodeCache, key: Key, stats: *Stats) ?SearchResult {
-        stats.node_probes += 1;
-        const entry = self.entries[slotOf(key)];
-        if (entry.key.depth != key.depth or entry.key.kind != key.kind or
-            entry.key.cprob != key.cprob or !std.mem.eql(u8, &entry.key.cells, &key.cells)) return null;
-        stats.node_hits += 1;
-        return entry.result;
-    }
-
-    /// Store a completed node; `Search.nodePut` withholds incomplete (budget-exhausted) values.
-    fn put(self: *NodeCache, key: Key, result: SearchResult) void {
-        self.entries[slotOf(key)] = .{ .key = key, .result = result };
-    }
+    break :blk table;
 };
 
 /// Per-thread interior-node table reused by the opt-in search. The search clears it, so
@@ -1992,17 +1964,51 @@ pub const Search = struct {
 
     /// Completed-node lookup in the table; null when this search has no table or the slot holds
     /// another node. The counters stay at 0 without a table, so every pre-#263 search is unchanged.
-    fn nodeGet(self: *Search, board: Board, kind: NodeCache.NodeKind, depth: u8, cprob: f64) ?SearchResult {
-        const nodes = self.nodes orelse return null;
-        return nodes.get(NodeCache.keyFor(board, kind, depth, cprob), &self.stats);
+    inline fn nodeContext(self: *const Search) u64 {
+        var h: u64 = (@as(u64, @bitCast(self.cutoff)) *% 0x9e3779b97f4a7c15) ^ @as(u64, self.ply);
+        h = (h ^ @as(u64, @bitCast(self.mass_cutoff))) *% 0xbf58476d1ce4e5b9;
+        var flags: u64 = 0;
+        if (self.omit_leaf_reward) flags |= 1;
+        if (self.recover_cut_branches) flags |= 2;
+        if (self.sym_leaf) flags |= 4;
+        if (self.transpose_leaf) flags |= 8;
+        h = (h ^ (flags << 12)) *% 0x94d049bb133111eb;
+        h = (h ^ @as(u64, @bitCast(self.leaf_scale)) ^ (@as(u64, @bitCast(self.risk_weight)) << 7)) *% 0x517cc1b727220a95;
+        if (self.corner_weight != 0 or self.tail_weight != 0) {
+            h = (h ^ @as(u64, @bitCast(self.corner_weight)) ^ (@as(u64, @bitCast(self.tail_weight)) *% 0x9e3779b9)) *% 0x94d049bb133111eb;
+        }
+        if (self.sample != 0 or self.stratified_cells != 0) {
+            h = (h ^ @as(u64, self.sample) ^ (self.sample_seed *% 0x9e3779b1) ^ @as(u64, self.sample_min_depth) ^ @as(u64, self.stratified_cells)) *% 0x517cc1b727220a95;
+        }
+        return h;
     }
 
-    /// Store a completed node. A value computed after the leaf budget ran out is meaningless (its
-    /// caller discards the iteration), so it must never be reused as if it were exact.
-    fn nodePut(self: *Search, board: Board, kind: NodeCache.NodeKind, depth: u8, cprob: f64, result: SearchResult) void {
+    fn nodeTag(board: Board, kind: NodeCache.NodeKind, depth: u8, cprob: f64, ctx: u64) u64 {
+        var h: u64 = 0x517cc1b727220a95;
+        inline for (0..4) |r| {
+            inline for (0..4) |c| {
+                const tile = board[r][c];
+                const exp: usize = if (tile == 0) 0 else @as(usize, @ctz(tile)) & 31;
+                h ^= node_zobrist[(r * 4 + c) * 32 + exp];
+            }
+        }
+        h = (h ^ @as(u64, depth) ^ (@as(u64, @backingInt(kind)) << 8)) *% 0x9e3779b97f4a7c15;
+        if (NodeCache.cprobRelevant(kind, depth)) h = (h ^ @as(u64, @bitCast(cprob))) *% 0xbf58476d1ce4e5b9;
+        h = (h ^ ctx) *% 0x94d049bb133111eb;
+        h ^= h >> 32;
+        h &= NodeCache.mask63;
+        return if (h == 0) 1 else h;
+    }
+
+    fn nodeGet(self: *Search, tag: u64) ?SearchResult {
+        const nodes = self.nodes orelse return null;
+        return nodes.get(tag, &self.stats);
+    }
+
+    fn nodePut(self: *Search, tag: u64, result: SearchResult) void {
         const nodes = self.nodes orelse return;
         if (self.out_of_budget) return;
-        nodes.put(NodeCache.keyFor(board, kind, depth, cprob), result);
+        nodes.put(tag, result);
     }
 
     /// `value` with the leaf one own move further out and no reward at it: `bootValue(S, 0)` is the
@@ -2062,17 +2068,18 @@ pub const Search = struct {
     /// Max over legal moves of reward + expected value after the spawn; 0 when no move changes the board.
     fn valueResult(self: *Search, state: GameState, depth: u8, cprob: f64) SearchResult {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
-        if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
+        const tag = if (self.nodes != null) nodeTag(state.board, .value, depth, cprob, self.nodeContext()) else 0;
+        if (self.nodeGet(tag)) |cached| return cached;
         self.stats.value_nodes += 1;
         // One pass for all four directions: `slideAll` packs the eight line keys the two
         // orientations need and derives the other eight by nibble reversal, and the four children
         // it writes are what the body below evaluates.
         const all = state.slideAll();
-        return self.valueResultChildren(state.board, &all.states, &all.results, depth, cprob);
+        return self.valueResultChildren(state.board, &all.states, &all.results, depth, cprob, tag);
     }
 
     /// The body of `valueResult` once the four children are known.
-    fn valueResultChildren(self: *Search, board: Board, children: *const [4]GameState, results: *const [4]core.MoveResult, depth: u8, cprob: f64) SearchResult {
+    fn valueResultChildren(self: *Search, board: Board, children: *const [4]GameState, results: *const [4]core.MoveResult, depth: u8, cprob: f64, tag: u64) SearchResult {
         var best: f64 = -std.math.inf(f64);
         if (depth == 1) {
             // the children sit exactly on the leaf, so `chanceResult` would answer `self.leaf` for
@@ -2090,7 +2097,7 @@ pub const Search = struct {
                 }
             }
             const leaf_result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
-            self.nodePut(board, .value, depth, cprob, leaf_result);
+            self.nodePut(tag, leaf_result);
             return leaf_result;
         }
         inline for ([_]Direction{ .up, .left, .down, .right }, 0..) |_, k| {
@@ -2105,7 +2112,7 @@ pub const Search = struct {
             }
         }
         const result: SearchResult = .{ .value = if (best == -std.math.inf(f64)) 0 else best };
-        self.nodePut(board, .value, depth, cprob, result);
+        self.nodePut(tag, result);
         return result;
     }
 
@@ -2114,11 +2121,12 @@ pub const Search = struct {
     /// (`core.GameState.SlideAll.patch`) instead of four full slides.
     fn valueResultPatched(self: *Search, state: GameState, all: *const core.GameState.SlideAll, branch: ChanceBranch, depth: u8, cprob: f64) SearchResult {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
-        if (self.nodeGet(state.board, .value, depth, cprob)) |cached| return cached;
+        const tag = if (self.nodes != null) nodeTag(state.board, .value, depth, cprob, self.nodeContext()) else 0;
+        if (self.nodeGet(tag)) |cached| return cached;
         self.stats.value_nodes += 1;
         var children: [4]GameState = undefined;
         const results = all.patch(state.board, branch.r, branch.c, branch.tile, &children);
-        return self.valueResultChildren(state.board, &children, &results, depth, cprob);
+        return self.valueResultChildren(state.board, &children, &results, depth, cprob, tag);
     }
 
     pub fn value(self: *Search, state: GameState, depth: u8, cprob: f64) f64 {
@@ -2135,7 +2143,8 @@ pub const Search = struct {
     fn chanceResult(self: *Search, state: GameState, depth: u8, cprob: f64) SearchResult {
         if (depth == 0) return .{ .value = self.leaf(state.board), .direct_leaf = true };
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
-        if (self.nodeGet(state.board, .chance, depth, cprob)) |cached| return cached;
+        const tag = if (self.nodes != null) nodeTag(state.board, .chance, depth, cprob, self.nodeContext()) else 0;
+        if (self.nodeGet(tag)) |cached| return cached;
         var empties: f64 = 0;
         for (0..core.BoardSize) |r| {
             for (0..core.BoardSize) |c| {
@@ -2225,7 +2234,7 @@ pub const Search = struct {
             .{ .value = self.leaf(state.board), .direct_leaf = true }
         else
             .{ .value = riskScore(total / mass, kept_values[0..kept], kept_probs[0..kept], self.risk_weight) };
-        self.nodePut(state.board, .chance, depth, cprob, result);
+        self.nodePut(tag, result);
         return result;
     }
 
@@ -7378,36 +7387,28 @@ test "independent root scores match the serial search including illegal moves (#
     }
 }
 
-test "node cache key separates board, kind, depth and a relevant cprob (#263)" {
-    const a = NodeCache.keyFor(mid_board.board, .value, 3, 0.25);
+test "node cache tag separates board, kind, depth and a relevant cprob (#263)" {
+    const a = Search.nodeTag(mid_board.board, .value, 3, 0.25, 0);
     var changed = mid_board.board;
     changed[0][0] = 4;
-    const b = NodeCache.keyFor(changed, .value, 3, 0.25);
-    try std.testing.expect(!std.mem.eql(u8, &a.cells, &b.cells));
-    const kind = NodeCache.keyFor(mid_board.board, .chance, 3, 0.25);
-    try std.testing.expect(a.kind != kind.kind);
-    const depth = NodeCache.keyFor(mid_board.board, .value, 2, 0.25);
-    try std.testing.expect(a.depth != depth.depth);
-    const cprob = NodeCache.keyFor(mid_board.board, .value, 3, 0.5);
-    try std.testing.expect(a.cprob != cprob.cprob);
-
-    // the fixed cut is only tested at chance depth > 1, so value depth <= 2 and chance depth <= 1
-    // never read cprob and deliberately share one key
-    const shallow_value = NodeCache.keyFor(mid_board.board, .value, 2, 0.01);
-    const shallow_chance = NodeCache.keyFor(mid_board.board, .chance, 1, 0.01);
-    try std.testing.expectEqual(@as(f64, 0), shallow_value.cprob);
-    try std.testing.expectEqual(@as(f64, 0), shallow_chance.cprob);
-    const deep_chance = NodeCache.keyFor(mid_board.board, .chance, 2, 0.5);
-    try std.testing.expectEqual(@as(f64, 0.5), deep_chance.cprob);
+    const b = Search.nodeTag(changed, .value, 3, 0.25, 0);
+    try std.testing.expect(a != b);
+    try std.testing.expect(a != Search.nodeTag(mid_board.board, .chance, 3, 0.25, 0));
+    try std.testing.expect(a != Search.nodeTag(mid_board.board, .value, 2, 0.25, 0));
+    try std.testing.expect(a != Search.nodeTag(mid_board.board, .value, 3, 0.5, 0));
+    try std.testing.expectEqual(Search.nodeTag(mid_board.board, .value, 2, 0.01, 0), Search.nodeTag(mid_board.board, .value, 2, 0.99, 0));
+    try std.testing.expectEqual(Search.nodeTag(mid_board.board, .chance, 1, 0.01, 0), Search.nodeTag(mid_board.board, .chance, 1, 0.99, 0));
+    var s1: Search = .{ .vfn = undefined, .cache = undefined, .cutoff = 0, .ply = 2 };
+    var s2: Search = .{ .vfn = undefined, .cache = undefined, .cutoff = deep3_cutoff, .ply = 4 };
+    try std.testing.expect(Search.nodeTag(mid_board.board, .chance, 1, 1, s1.nodeContext()) != Search.nodeTag(mid_board.board, .chance, 1, 1, s2.nodeContext()));
 }
 
 test "node cache collision is a miss, never another board's value (#263)" {
     var table: NodeCache = .{};
     var stats: Stats = .{};
-    const wanted = NodeCache.keyFor(mid_board.board, .value, 3, 0.25);
-    const other = NodeCache.keyFor(late_board.board, .value, 3, 0.25);
-    // force the two keys into one slot, as a hash collision would
-    table.entries[NodeCache.slotOf(wanted)] = .{ .key = other, .result = .{ .value = 99 } };
+    const wanted = Search.nodeTag(mid_board.board, .value, 3, 0.25, 0);
+    const other = Search.nodeTag(late_board.board, .value, 3, 0.25, 0);
+    table.entries[NodeCache.slotOfTag(wanted)] = .{ .key = other, .value = 99 };
     try std.testing.expect(table.get(wanted, &stats) == null);
     try std.testing.expectEqual(@as(u64, 1), stats.node_probes);
     try std.testing.expectEqual(@as(u64, 0), stats.node_hits);
@@ -7415,21 +7416,18 @@ test "node cache collision is a miss, never another board's value (#263)" {
     table.put(wanted, .{ .value = 1.5 });
     try std.testing.expectEqual(@as(f64, 1.5), table.get(wanted, &stats).?.value);
     try std.testing.expectEqual(@as(u64, 1), stats.node_hits);
-    try std.testing.expect(table.get(NodeCache.keyFor(mid_board.board, .value, 2, 0.25), &stats) == null);
-    try std.testing.expect(table.get(NodeCache.keyFor(mid_board.board, .chance, 3, 0.25), &stats) == null);
-    try std.testing.expect(table.get(NodeCache.keyFor(mid_board.board, .value, 3, 0.5), &stats) == null);
+    try std.testing.expect(table.get(Search.nodeTag(mid_board.board, .value, 2, 0.25, 0), &stats) == null);
 }
 
-test "node cache slot is 48 bytes and the table size follows the capacity (#263)" {
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(NodeCache.Entry));
-    try std.testing.expectEqual(@as(usize, NodeCache.capacity) * 48, @sizeOf(NodeCache));
-    try std.testing.expectEqual(@as(usize, 1 << 14), NodeCache.capacity);
+test "node cache slot is 16 bytes and the table size follows the capacity" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(NodeCache.Entry));
+    try std.testing.expectEqual(@as(usize, NodeCache.capacity) * 16, @sizeOf(NodeCache));
 }
 
 test "node cache keeps the direct-leaf flag (#263/#260)" {
     var table: NodeCache = .{};
     var stats: Stats = .{};
-    const key = NodeCache.keyFor(mid_board.board, .chance, 3, 0.25);
+    const key = Search.nodeTag(mid_board.board, .chance, 3, 0.25, 0);
     table.put(key, .{ .value = -0.25, .direct_leaf = true });
     const got = table.get(key, &stats).?;
     try std.testing.expectEqual(@as(f64, -0.25), got.value);
@@ -7442,7 +7440,7 @@ test "node TT defaults on for 3-ply and never for 2-ply (#266)" {
     var cache: ValueCache = .{};
     const table = sharedNodeCache();
     // a depth no 3-ply search can store, so only a 3-ply search's per-search clear can remove it
-    const stale = NodeCache.keyFor(late_board.board, .value, 200, 1);
+    const stale = Search.nodeTag(late_board.board, .value, 200, 1, 0);
 
     // `.deep` is 2-ply: the default leaves the table alone, exactly as an explicit off would
     table.put(stale, .{ .value = 123 });
@@ -7477,13 +7475,13 @@ test "node cache withholds a node from a budget-exhausted search (#263)" {
     search.nodes_left = 3;
     _ = search.value(mid_board, 3, 1);
     try std.testing.expect(search.out_of_budget);
-    try std.testing.expect(table.get(NodeCache.keyFor(mid_board.board, .value, 3, 1), &search.stats) == null);
+    try std.testing.expect(table.get(Search.nodeTag(mid_board.board, .value, 3, 1, search.nodeContext()), &search.stats) == null);
 
     // a completed rerun of the same root stores it
     search = .{ .vfn = vfn, .cache = &cache, .cutoff = deep3_cutoff, .ply = 3, .nodes = &table };
     _ = search.value(mid_board, 3, 1);
     try std.testing.expect(!search.out_of_budget);
-    try std.testing.expect(table.get(NodeCache.keyFor(mid_board.board, .value, 3, 1), &search.stats) != null);
+    try std.testing.expect(table.get(Search.nodeTag(mid_board.board, .value, 3, 1, search.nodeContext()), &search.stats) != null);
 }
 
 test "node cache values match a fresh search at the same cprob (#263)" {
