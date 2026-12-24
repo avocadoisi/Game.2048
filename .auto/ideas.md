@@ -539,3 +539,20 @@
     almost all ValueCache hits) and relative CPU was 24.75 vs 24.69 (noise) -> discarded.
   - Root parallel pool / per-direction `scoreRootMove` bypass root pre-rank: guarded off (`depth.root_topk > 0` runs
     serial `rootMove` and `scoreRootMoveValue` returns null) so `top2_e1` is never split into inconsistent worker calls.
+
+### Score-first pivot (user steer: score must not drop; ideally efficiency up enables deeper search)
+- New instrument: `.auto/measure.sh` runs `pairrow` row A=60 (`phase_e4`) vs row B=73 (`cand_slot`), 32 pairs on seed 51200
+  (`PAIR_GAMES_PER_RANGE=16`, `PAIR_RANGES=2`). Primary `pair_score_diff` = mean B-A score on identical spawn tapes
+  (higher better; baseline 0 anchored). Hard gate in `checks.sh`: `leaves_ratio <= 0.90` (candidate forward passes/move
+  <= 90% of e4's, deterministic) and `ms_ratio <= 1.10`. `pairrow` `ms/move` is per-game wall ns inside workers
+  (`GAME2048_PAIR_THREADS=4` on 4 P-cores). Fresh confirmation uses direct `nn ... pairrow` on new seeds via bash.
+- Screen results (all vs row 60 `phase_e4` on 32 pairs seed 51200; `pair_score_diff` and leaf ratio):
+  - `top2_e1` cut 2e-2 (row 72): pair_score_diff -1,122 ± 8,019, leaves_ratio 0.24 (discard on score screen).
+  - `top2_h4` (3-ply top-2 everywhere >=3 at cut 1e-2 + 4-ply top-2 <=2): +1,571 ± 3,970, leaves_ratio 0.915 (gate failed at 0.90).
+  - F_a (2-ply >=7, 3-ply top-2 cut 1e-2 at 3-6, 4-ply top-2 <=2): +1,267 ± 3,698, leaves_ratio 0.88; fresh 32 pairs at 52200: +5,293 ± 7,057 (reach8192 31 vs 29).
+  - F_a + 3-ply cut 2e-2 (3-6 band, `272c618`): screen **+5,327 ± 5,300**, leaves_ratio **0.754**, ms_ratio 0.77; fresh 32 pairs at 53200: **+2,192 ± 2,957** (reach8192 32 vs 32, leaves_ratio 0.764). Combined 64 pairs diff +3,759 ± ~3,038.
+  - 3-ply cut 3e-2 bracket above: +1,497 (worse -> 2e-2 is peak of 1e-2/2e-2/3e-2 cut bracket). Discarded.
+  - 3-ply band narrowed to 3-5 (2-ply >=6, `fb886e8`): screen +6,661, leaves_ratio 0.749; fresh 48 pairs at 54200: -402 ± 3,973 (reach 47 vs 47). Combined ~+2,423 -> level score, -25% leaves.
+- Reads: midgame 3-ply ONLY works at all when anchored to 2-ply top-2 root pre-rank AND restricted to tight 3-5/3-6 empty
+  boards with a 2e-2 spawn cut. Score deltas so far are small (+2k..+4k combined means, t ~1) -- statistically level with
+  e4, not yet proven higher. Efficiency gain ~24-25% fewer leaves and ms/move with 3-ply midgame (deeper than e4's 2-ply).
