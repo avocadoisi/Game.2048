@@ -53,7 +53,7 @@ const ZEROS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 test("board cells are created once and untouched when nothing changes", () => {
   const h = makeHarness();
-  const render = createBoardRenderer(h.grid, h.doc);
+  const { render } = createBoardRenderer(h.grid, h.doc);
   const board = [2, 4, 0, 0, 0, 8, 0, 0, 0, 0, 128, 0, 0, 0, 0, 2];
   render(board, 16, 0);
   assert.equal(h.cells.length, 16);
@@ -71,7 +71,7 @@ test("board cells are created once and untouched when nothing changes", () => {
 
 test("motion classes match merge/spawn/change priority and share one reflow", () => {
   const h = makeHarness();
-  const render = createBoardRenderer(h.grid, h.doc);
+  const { render } = createBoardRenderer(h.grid, h.doc);
   const before = [...ZEROS];
   render(before, 16, 0);
 
@@ -95,7 +95,7 @@ test("motion classes match merge/spawn/change priority and share one reflow", ()
 
 test("spawn hint also applies to fresh 2 or 4 cells only", () => {
   const h = makeHarness();
-  const render = createBoardRenderer(h.grid, h.doc);
+  const { render } = createBoardRenderer(h.grid, h.doc);
   render(ZEROS, 16, 0);
   const board = [...ZEROS];
   board[3] = 2;
@@ -111,7 +111,7 @@ test("spawn hint also applies to fresh 2 or 4 cells only", () => {
 
 test("repeated spawn on the same cell keeps class clean and restarts", () => {
   const h = makeHarness();
-  const render = createBoardRenderer(h.grid, h.doc);
+  const { render } = createBoardRenderer(h.grid, h.doc);
   render(ZEROS, 16, 0);
   const a = [...ZEROS]; a[6] = 2;
   render(a, 6, 0);
@@ -133,6 +133,28 @@ test("setText writes only when value changes", () => {
   setText(el, "");
   assert.equal(el.textContent, "");
   assert.equal(h.stats.textWrites, 2);
+});
+
+test("reset drops previous-board hints like New game and Undo, reusing the same DOM cells", () => {
+  const h = makeHarness();
+  const view = createBoardRenderer(h.grid, h.doc);
+  view.render(ZEROS, 16, 0);
+  const b = [...ZEROS]; b[4] = 2;
+  view.render(b, 4, 0);
+  assert.equal(h.cells[4].className, "cell v2 spawned");
+
+  view.reset();
+  const next = [...ZEROS]; next[0] = 2;
+  view.render(next, 0, 0);
+  assert.equal(h.cells[0].className, "cell v2");
+  assert.equal(h.cells[4].className, "cell");
+  assert.equal(h.stats.created, 16);
+});
+
+test("index.static.html does not reference the removed previousBoard binding", () => {
+  const html = readFileSync(new URL("../src/web/index.static.html", import.meta.url), "utf8");
+  assert.ok(!html.includes("previousBoard"), "index.static.html still references previousBoard outside board-view.mjs");
+  assert.ok(html.includes("boardView.reset()"), "New game / Undo must reset the board view hints");
 });
 
 test("every relative module imported by index.static.html exists and is installed by build.zig", () => {
