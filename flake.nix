@@ -30,6 +30,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.zig
+            pkgs.binaryen
             pkgs.shellcheck
             pkgs.ruff
             pkgs.shfmt
