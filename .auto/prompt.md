@@ -124,6 +124,14 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
 - Method lesson: 48-pair pairrow stderr is +-5-7k; do not judge score changes from n/n positive small blocks. Use >=128 pairs
   per confirmation block or pool multiple new-seed sets before claiming any score gain or non-drop.
 
+## ADOPTED (commit cf4bf1a, 2026-12-25): nn2e4r is now the browser default policy
+User approved adopting e4_rec despite tiny/noisy score delta ("scoreがその程度の低下で効率が良いなら採用で良い").
+- `wasm.policies` includes `nn2e4r`; `src/web/index.static.html` `DEFAULT_POLICY = "nn2e4r"` and added to workerPool list;
+  `PolicyInfo.nn2e4r` filled with ranking seed 1000 score/reach and V8 speed; `wasm-root.test.mjs` & `wasm-sequence.mjs` cover `nn2e4r`.
+- V8 wasm full-game bench (4 games, seed 9000, --cap 10000): nn2e4 mean 17.13 ms/move, p95 85.7, max 321.9 vs nn2e4r mean 8.06 (-53%),
+  p95 33.0, max 131.2 ms; score 156,228 vs 166,850 on those 4 games. Paired native 336 games vs phase_e4: +1,951 +/- 2,087 (level), CPU ~-51%.
+- `phase_e4` itself unchanged (cutoff 0.01 contract test passes); `nn2e4` still selectable. Push/Pages deploy NOT performed.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
