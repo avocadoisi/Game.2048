@@ -5389,3 +5389,6 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
 複数の大規模 fresh 検証を通じた一貫した所見。追加の深さ（5-ply）・中盤 3-ply・4-ply の 3 空き帯への広げはいずれも再現性ある score 増を生まなかった。
 したがってブラウザ既定の `nn2e4r` は維持する。次に score を大きく上げるなら、探索深さではなく葉の価値関数 `V` 自体の改善
 （学習・表現）が必要になる可能性が高い。
+  - 実ブラウザ（Playwright Chromium）で本番 `https://avocadoisi.github.io/Game.2048/` を開き、`Solver: auto`（max speed）を 3 秒間実行。
+    既定 `nn2e4r` のまま score 13,420 / best tile 1024 まで自動対局が進み、`worker solver unavailable` のフォールバック警告は 0 件
+    （コンソールの 404 は `favicon.ico` のみ）。公開サイトが Worker Pool 経路で正常に動くことを確認。
