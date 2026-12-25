@@ -6865,6 +6865,9 @@ fn layer2LeafF32Head(net: *const Net32, a1: []const f32, w3: []const f32, b3: f3
     const V = @Vector(4, f32);
     comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 8 == 0);
     var out: f32 = b3;
+    // WebAssembly has no FMA instruction: `@mulAdd` lowers to a software emulation there, so the
+    // wasm target uses the plain multiply-add (the f32 leaf otherwise runs ~4.6x slower than f64).
+    const leaf_fma = comptime @import("builtin").target.cpu.arch != .wasm32;
     inline for (0..h2_size / 8) |group| {
         const j = group * 8;
         var acc_a: [8]V = @splat(@splat(0));
@@ -6874,14 +6877,23 @@ fn layer2LeafF32Head(net: *const Net32, a1: []const f32, w3: []const f32, b3: f3
             const a_first = @as(V, a1[i..][0..4].*);
             const a_second = @as(V, a1[i + 4 ..][0..4].*);
             inline for (0..8) |k| {
-                acc_a[k] = @mulAdd(V, a_first, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
-                acc_b[k] = @mulAdd(V, a_second, @as(V, net.w2[j + k][i + 4 ..][0..4].*), acc_b[k]);
+                if (comptime leaf_fma) {
+                    acc_a[k] = @mulAdd(V, a_first, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
+                    acc_b[k] = @mulAdd(V, a_second, @as(V, net.w2[j + k][i + 4 ..][0..4].*), acc_b[k]);
+                } else {
+                    acc_a[k] += a_first * @as(V, net.w2[j + k][i..][0..4].*);
+                    acc_b[k] += a_second * @as(V, net.w2[j + k][i + 4 ..][0..4].*);
+                }
             }
         }
         while (i + 4 <= h1_size) : (i += 4) {
             const a_next = @as(V, a1[i..][0..4].*);
             inline for (0..8) |k| {
-                acc_a[k] = @mulAdd(V, a_next, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
+                if (comptime leaf_fma) {
+                    acc_a[k] = @mulAdd(V, a_next, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
+                } else {
+                    acc_a[k] += a_next * @as(V, net.w2[j + k][i..][0..4].*);
+                }
             }
         }
         inline for (0..8) |k| {

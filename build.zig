@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(bool, "corner_head", nn_corner_head);
     wasm_width_opts.addOption(bool, "block_head", false);
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
-    wasm_width_opts.addOption(bool, "f32_weights", false);
+    wasm_width_opts.addOption(bool, "f32_weights", true);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);
     wasm_width_opts.addOption(f64, "step", nn_step_bonus);
     wasm_width_opts.addOption(bool, "slow_tests", slow_tests);
