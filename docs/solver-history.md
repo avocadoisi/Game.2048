@@ -5474,3 +5474,17 @@ f64 の `dotLeaf` は普通の `*` + `+` なので影響を受けず、f32 だ�
 - wasm の f64 葉に対するループ変形（layer1 V16→V8/V4、dotLeaf 2 出力グループ化）は V8 で悪化し不採用
   （既に記録済み）。今回の f32 復活が本命だった。
 - 4 局 V8 実測: nn2e4r mean 5.40 ms/手（median 1.34、p95 21.9、max 74.9）。PolicyInfo の speed を "1〜75 ms" に更新。
+
+### 2026-12-26 追加の wasm/探索マイクロ最適化（#111、累積 wasm 比 0.70→0.703）
+
+- `ChanceBranch` に `rel = p / empties` と `prob = spawnP / empties` を構築時に 1 回だけ計算して保持
+  （従来はカット判定・回収加重・確率配列で同じ除算を枝ごとに 2〜3 回実施）。同じ除算の再利用なので bit 一致。
+- `chanceResult` の `has_cut_branch` 経路で `risk_weight == 0`（e4_rec は常に 0）のとき、`values[]` /
+  `probabilities[]` の 32 要素配列を作らず同じ積和順序で `total += result.value * branch.prob` を直接加算。
+- wasm の `ValueCache` 容量を 2^16 → **2^17**（2 MiB）に増やし、衝突ミス（葉の再評価）を削減。
+  2^18 は 0.70 と悪化（L2 圧迫）、NodeCache 2^15 化も 0.704 と悪化、layer2 16 出力グループ化は 0.707 と悪化でいずれも不採用。
+  wasm の線形メモリは 5.11 → 6.16 MB/インスタンス（pair LUT 1 MiB + ValueCache 2 MiB を含む）。
+- 効果: 固定 240 局面の `wasm_ms_ratio` は **0.7031 → 0.6987〜0.7025**（実験ログは 0.7025、move 差 0/480）。
+  プロファイル（node --prof）では wasm の上位 3 関数で 81% を占め、葉（layer2 + pair LUT）が依然大半。
+  corner 加算を一時的に外すプローブでは明確な短縮は見られず（かつ moves が変わる）、corner は軽いと判断。
+- 未デプロイ: gh-pages は旧 f64 葉ビルドのまま。`scripts/deploy-pages.sh` で f32 化（−30%）+ 今回の最適化が公開される。

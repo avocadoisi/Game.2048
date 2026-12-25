@@ -193,6 +193,19 @@ bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, 
   wasm-smoke, and moveDiff==0. Baseline wasm at `.auto/cache/wasm-base/game2048.wasm`.
 - NOT YET REDEPLOYED: gh-pages still has the older f64-leaf build; re-running scripts/deploy-pages.sh ships this ~-30% wasm.
 
+## Iteration 2026-12-26 (part 4): wasm/shared micro-opts, #111 (wasm_ms_ratio 0.7031 -> ~0.700)
+- KEPT #111 (commit 836ef98): ChanceBranch precomputes rel=p/empties and prob=spawnP/empties at construction;
+  chanceResult risk_weight==0 path sums value*prob directly (no 32-element arrays, same order);
+  wasm ValueCache capacity 2^16 -> 2^17 (native stays 2^16). Move-diff 0/480 on the fixed board screen.
+- Rejected this round: wasm NodeCache 2^15 (0.704), wasm ValueCache 2^18 (0.701-0.702), layer2 16-output groups
+  on wasm (0.707), corner-skip probe (no measurable gain; changes moves).
+- wasm linear memory per instance now ~6.16 MB (pair LUT 1 MiB + ValueCache 2 MiB); browser 5 instances ~31 MB.
+- node --prof on wasm nn2e4r game: top 3 wasm functions = 81% (likely layer2LeafF32Head / pair LUT / valueResultChildren).
+- Primary metric for this session segment: wasm_ms_ratio (`./.auto/measure.sh` builds wasm, runs `.auto/wasm_bench.mjs`
+  on 240 fixed <=4-empty boards). Best logged 0.7025 (probes 0.6987-0.7025). Baseline (f64 wasm) at
+  `.auto/cache/wasm-base/game2048.wasm`. Gate: unit tests + wasm-smoke + move_diff==0.
+- NOT DEPLOYED: gh-pages still old f64-leaf build; deploy-pages.sh would ship -30% f32 leaf + these micro-opts.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
