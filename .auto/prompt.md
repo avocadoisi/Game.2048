@@ -132,6 +132,17 @@ User approved adopting e4_rec despite tiny/noisy score delta ("scoreがその程
   p95 33.0, max 131.2 ms; score 156,228 vs 166,850 on those 4 games. Paired native 336 games vs phase_e4: +1,951 +/- 2,087 (level), CPU ~-51%.
 - `phase_e4` itself unchanged (cutoff 0.01 contract test passes); `nn2e4` still selectable. Push/Pages deploy NOT performed.
 
+## Deeper-search probes on nn2e4r closed (commit 0bef21c, 2026-12-25)
+User asked to use the new efficient implementation for deeper search. Tested vs phase_e4 (row 60) on fresh pairrow seeds
+with gates leaves_ratio<=0.90 and ms_ratio<=0.98:
+- 5-ply recover cut 2e-2 at <=1: leaves 1.50x phase_e4 (gate fail), score diff -3,721. Dead.
+- 4-ply recover cut 3e-2 extended to <=3 empties (2-ply >=4): screen (64 pairs) +4,761, fresh 64-pair blocks +3,568 / -4,552 ->
+  192-pair pooled ~+1,259 +/- 2,950 (t~0.4), costs ~5.05 ms/move vs nn2e4r's ~2.9 ms/move. No score gain for 1.7x nn2e4r cost;
+  temporary exp_cand row 76 removed.
+- m3rec (row 75, kept earlier) also did not beat e4_rec: 144 pooled mean +3,968 (t~1.07) at leaf ratio 0.60 vs e4_rec's 0.49.
+Takeaway: on this fixed net, full-game score saturates around phase_e4/nn2e4r level (~+/-2k); deeper plies (5) or wider 4-ply
+bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, browser default) remains best cost/strength point.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
