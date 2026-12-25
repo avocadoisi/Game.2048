@@ -5454,3 +5454,23 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
   なお wasm は f32_weights=false のため、native f32 葉向けの pair LUT / layer2 8 グループ化は wasm に入らない。
   ブラウザの高速化は f64 葉のアルゴリズム変更（a1 再利用の別形や f64->wasm 専用の実装）か、
   探索側の葉数削減（決定に影響しない範囲）が次のレバー。
+
+### 2026-12-26: wasm の f32 葉を復活 — `@mulAdd` が WebAssembly に FMA 命令無く 4.6x 遅かった（wasm 比率 0.703、−30%）
+
+ブラウザ wasm は 2026-12-02 以降 `f32_weights=false`（f64 葉）で出荷していた。当時の記録は
+「wasm では f32 の葉が f64 の 4.8 倍遅い（原因未特定）」だったが、原因が判明:
+**WebAssembly には FMA 命令が無く、f32 `layer2LeafF32Head` の `@mulAdd` がソフトウェアエミュレーションに落ちる**。
+f64 の `dotLeaf` は普通の `*` + `+` なので影響を受けず、f32 だけが 4.6 倍遅くなっていた。
+
+- `layer2LeafF32Head` の積和を **wasm ターゲットのみ** `acc += a * w` に変更（native はハードウェア FMA の
+  `@mulAdd` を維持、bench-forward leafl32 270.7→275.6 ns の差を避ける）。`build.zig` の
+  `wasm_width_opts.f32_weights` を true に戻し、wasm でも f32 葉（pair LUT + layer2 8 グループ）を使うようにした。
+  wasm では pair LUT の 1 MiB 静的領域がインスタンスごとに載る（線形メモリ 3.74→5.11 MB/instance、file 1,932,853 B でほぼ不変）。
+  LUT 無し版は比率 0.769（メモリ 4.06 MB）と比べ、LUT 有り 0.703 の速度を選んだ。
+- 固定 240 局面（≤4 空き）での交互 A/B: **wasm_ms_ratio 0.7031**（10.72 → 7.54 ms/手、−29.7%）、
+  **480 解すべて moves 完全一致**。フル対局の wasm-nn-bench（seed 9000、2 局 13,964 手）:
+  mean 7.94 → **5.55 ms/手（−30%）**、median 1.99 → 1.36、p95 32.1 → 22.3、max 97.4 → 67.1 ms、
+  mean score 167,322 で同一。フル対局 3 seed（9000/9001/12345、計 2 万手超）でも score・moves・best tile 完全一致。
+- wasm の f64 葉に対するループ変形（layer1 V16→V8/V4、dotLeaf 2 出力グループ化）は V8 で悪化し不採用
+  （既に記録済み）。今回の f32 復活が本命だった。
+- 4 局 V8 実測: nn2e4r mean 5.40 ms/手（median 1.34、p95 21.9、max 74.9）。PolicyInfo の speed を "1〜75 ms" に更新。

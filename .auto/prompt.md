@@ -177,6 +177,22 @@ bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, 
   native f32 optimizations do not affect it.
 - Current best native: relative_ms_per_move 86.33 (row 74 nn2e4r). Browser wasm nn2e4r ~7.87 ms/move mean.
 
+## Iteration 2026-12-26 (part 3): wasm f32 leaf revived — @mulAdd FMA emulation was the 4.6x slowdown
+- Root cause found: WebAssembly has no FMA instruction; f32 `layer2LeafF32Head`'s `@mulAdd` lowered to a software
+  emulation (f32 wasm leaf measured 4.6x slower than f64). Fixed with a target check: native keeps `@mulAdd`
+  (hardware FMA), wasm32 uses plain `a * w + acc`. Re-enabled `wasm_width_opts.f32_weights = true`.
+- Result (240 fixed <=4-empty boards, interleaved A/B, `.auto/wasm_bench.mjs`): **wasm_ms_ratio 0.7031 (-29.7%)**,
+  moveDiff 0/480. Full-game wasm-nn-bench (seed 9000, 2 games): mean 7.94 -> 5.55 ms/move (-30%), median 1.99 -> 1.36,
+  p95 32.1 -> 22.3, max 97.4 -> 67.1; mean score identical 167322. Three full games (9000/9001/12345) identical score/moves/tile.
+  4-game V8 bench: nn2e4r mean 5.40 ms/move (median 1.34, p95 21.9, max 74.9); PolicyInfo speed updated to "1〜75 ms".
+- wasm memory per instance 3.74 -> 5.11 MB (pair LUT 1 MiB static; no-LUT variant gives ratio 0.769 at 4.06 MB; chose faster).
+- Code: build.zig wasm f32_weights=true; nn.zig layer2LeafF32Head leaf_fma comptime by arch; solver.nnNetF32 installs LUT for f32.
+  Note: commit e17c4a8 accidentally included these code changes with a "baseline anchor" message (harmless; HEAD has them).
+- Harness: `.auto/measure.sh` now builds wasm and runs `.auto/wasm_bench.mjs <base.wasm> <cand.wasm> .auto/cache/wasm-boards.json nn2e4r 2`;
+  primary metric wasm_ms_ratio (best 0.7031, baseline 1.0005). `.auto/checks.sh` gates: weights unchanged, unit tests,
+  wasm-smoke, and moveDiff==0. Baseline wasm at `.auto/cache/wasm-base/game2048.wasm`.
+- NOT YET REDEPLOYED: gh-pages still has the older f64-leaf build; re-running scripts/deploy-pages.sh ships this ~-30% wasm.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
