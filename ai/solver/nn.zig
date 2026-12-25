@@ -1413,7 +1413,7 @@ pub const leaf_depth: Depth = .{};
 pub const ValueCache = struct {
     /// 2^16 slots (1 MiB) on every target. The 8K-entry version already overflowed the 1 MiB wasm
     /// stack, so the wasm path takes the table from `sharedValueCache()` (thread-local) instead of a local.
-    pub const capacity = 1 << 16;
+    pub const capacity = if (@import("builtin").target.os.tag == .freestanding) (1 << 17) else (1 << 16);
     const empty_key = std.math.maxInt(u64);
     const Entry = struct { key: u64 = empty_key, value: f64 = 0 };
     entries: [capacity]Entry = @splat(.{}),
@@ -1746,7 +1746,16 @@ const spawn_tiles = [_]struct { value: core.Tile, p: f64 }{ .{ .value = 2, .p = 
 
 /// One spawn branch of a chance node: where the tile lands, what it is, and its probability
 /// `cprob * spawn.p`. Collected in board order, which is also the tie-break of the mass cut.
-const ChanceBranch = struct { r: usize, c: usize, tile: core.Tile, p: f64 };
+const ChanceBranch = struct {
+    r: usize,
+    c: usize,
+    tile: core.Tile,
+    p: f64,
+    /// `p / empties`, the fixed-cut comparison, and `spawnP / empties`, the branch's normalised
+    /// probability: computed once per branch instead of per use.
+    rel: f64 = 0,
+    prob: f64 = 0,
+};
 
 fn spawnProbability(tile: core.Tile) f64 {
     for (spawn_tiles) |spawn| if (spawn.value == tile) return spawn.p;
@@ -2196,7 +2205,8 @@ pub const Search = struct {
             for (0..core.BoardSize) |c| {
                 if (state.board[r][c] != 0) continue;
                 for (spawn_tiles) |spawn| {
-                    branches[count] = .{ .r = r, .c = c, .tile = spawn.value, .p = cprob * spawn.p };
+                    const p = cprob * spawn.p;
+                    branches[count] = .{ .r = r, .c = c, .tile = spawn.value, .p = p, .rel = p / empties, .prob = spawn.p / empties };
                     count += 1;
                 }
             }
@@ -2222,7 +2232,7 @@ pub const Search = struct {
         var has_cut_branch = false;
         if (self.recover_cut_branches) {
             for (branches[0..count], 0..) |branch, i| {
-                if (!dropped[i] and depth > 1 and branch.p / empties < self.cutoff) {
+                if (!dropped[i] and depth > 1 and branch.rel < self.cutoff) {
                     has_cut_branch = true;
                     break;
                 }
@@ -2232,17 +2242,31 @@ pub const Search = struct {
         // all of them: each child is these slides with the line holding the spawn re-merged.
         const all = state.slideAll();
         if (has_cut_branch) {
+            if (self.risk_weight == 0) {
+                // Same products in the same branch order as `weightedChanceValue` (bit-identical),
+                // without materialising the values/probabilities arrays the risk tail alone needs.
+                var total: f64 = 0;
+                for (branches[0..count], 0..) |branch, i| {
+                    if (dropped[i]) continue;
+                    const cut = depth > 1 and branch.rel < self.cutoff;
+                    var child = state;
+                    child.board[branch.r][branch.c] = branch.tile;
+                    const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), branch.p);
+                    total += result.value * branch.prob;
+                }
+                return .{ .value = total };
+            }
             var values: [max_chance_branches]f64 = undefined;
             var probabilities: [max_chance_branches]f64 = undefined;
             var evaluated: usize = 0;
             for (branches[0..count], 0..) |branch, i| {
                 if (dropped[i]) continue;
-                const cut = depth > 1 and branch.p / empties < self.cutoff;
+                const cut = depth > 1 and branch.rel < self.cutoff;
                 var child = state;
                 child.board[branch.r][branch.c] = branch.tile;
                 const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), branch.p);
                 values[evaluated] = result.value;
-                probabilities[evaluated] = spawnProbability(branch.tile) / empties;
+                probabilities[evaluated] = branch.prob;
                 evaluated += 1;
             }
             return .{ .value = riskScore(weightedChanceValue(values[0..evaluated], probabilities[0..evaluated]), values[0..evaluated], probabilities[0..evaluated], self.risk_weight) };
@@ -2256,7 +2280,7 @@ pub const Search = struct {
         var kept_probs: [max_chance_branches]f64 = undefined;
         var kept: usize = 0;
         for (branches[0..count], 0..) |branch, i| {
-            if (dropped[i] or (depth > 1 and branch.p / empties < self.cutoff)) continue;
+            if (dropped[i] or (depth > 1 and branch.rel < self.cutoff)) continue;
             var child = state;
             child.board[branch.r][branch.c] = branch.tile;
             const result = self.valueResultPatched(child, &all, branch, depth, branch.p);
