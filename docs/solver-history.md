@@ -5369,3 +5369,5 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
   （`wasm-smoke.mjs` / `search-workers.test.mjs` / `zig build test -Dslow-tests=false` も通過）。
 - `phase_e4`（`nn2e4`）の schedule 自体は不変（cutoff 0.01 の契約テストもそのまま通過）。`nn2e4` は選択肢に残る。
 - GitHub Pages への push・デプロイは行っていない。
+  - 同日 `scripts/deploy-pages.sh` で `gh-pages` へデプロイ済み（Pages build `8e1d753` built）。本番 URL の `index.html`
+    が `DEFAULT_POLICY = "nn2e4r"` を指し、配信 `game2048.wasm` の sha256 がローカルビルドと一致することを確認済み。
