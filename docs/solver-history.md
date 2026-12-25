@@ -5354,3 +5354,18 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
   **複数回にわたる新規 seed の合計だけ**で判断し、途中の n/n プラスを根拠にしない。
 - 一方、`NodeCache` / `ValueCache` の実装改善（選ぶ手・リーフ数を除き score が bit 一致）と `nodeContext` キャッシュは
   重み・score 上の不確実性を持たないため、そのまま有効。`Policy.nn2e4r` のメタデータもこの pooled 値に訂正した。
+
+### 採用（2026-12-25）: ブラウザ既定方針を `nn2e4r`（`e4_rec`）に切替
+
+ユーザーの採用承認（「score がその程度の低下で効率が良いなら採用で良い」）を受けて採用した。
+
+- `wasm.policies` に `nn2e4r` を追加し、`src/web/index.static.html` の `DEFAULT_POLICY` を `"nn2e4r"` に変更。
+  あわせて `workerPool` 対象リストにも `"nn2e4r"` を追加し、自動再生が 4 Worker 経路で動くようにした。
+- `PolicyInfo.nn2e4r` に `ranking`（seed 1000・40 局）の score（154,694 点）と reach ラダー、および V8 実測の speed を記入。
+- V8 実測（`node scripts/wasm-nn-bench.mjs nn2e4 nn2e4r --games 4 --seed 9000 --cap 10000`）:
+  - `nn2e4`: mean 17.13 ms/手、median 1.93、**p95 85.7 ms、max 321.9 ms**、score 156,228（4 局）
+  - `nn2e4r`: mean **8.06 ms/手（約 −53%）**、median 1.98、**p95 33.0 ms、max 131.2 ms**、score 166,850（4 局）
+- `scripts/wasm-root.test.mjs` と `wasm-sequence.mjs` の対象に `nn2e4r` を追加し、wasm で serial と 4 並列 root の一致を確認済み
+  （`wasm-smoke.mjs` / `search-workers.test.mjs` / `zig build test -Dslow-tests=false` も通過）。
+- `phase_e4`（`nn2e4`）の schedule 自体は不変（cutoff 0.01 の契約テストもそのまま通過）。`nn2e4` は選択肢に残る。
+- GitHub Pages への push・デプロイは行っていない。

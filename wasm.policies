@@ -16,3 +16,7 @@ nn3
 nn3e
 nn2e3
 nn2e4
+# nn2e4r: nn2e4 の終盤 4-ply で低確率 spawn を捨てず 1 段浅く評価して元の確率で足し合わせる
+#         （recover cut 3e-2）。pairrow 336 ペアで nn2e4 比平均 +1,951 ± 2,087 点（統計的には互角）、
+#         リーフと CPU 時間は約半分。ルート並列 Worker とも両立する。
+nn2e4r

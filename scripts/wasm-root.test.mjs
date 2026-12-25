@@ -24,7 +24,7 @@ function setBoard(wasm, board) {
 }
 
 test("four independent WASM root branches select the serial move", () => {
-  for (const name of ["nn2", "nn3", "nn2e3", "nn2e4"]) {
+  for (const name of ["nn2", "nn3", "nn2e3", "nn2e4", "nn2e4r"]) {
     const algo = names.indexOf(name);
     if (algo < 0) continue;
     for (const board of boards) {
