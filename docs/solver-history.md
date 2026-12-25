@@ -5392,3 +5392,6 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
   - 実ブラウザ（Playwright Chromium）で本番 `https://avocadoisi.github.io/Game.2048/` を開き、`Solver: auto`（max speed）を 3 秒間実行。
     既定 `nn2e4r` のまま score 13,420 / best tile 1024 まで自動対局が進み、`worker solver unavailable` のフォールバック警告は 0 件
     （コンソールの 404 は `favicon.ico` のみ）。公開サイトが Worker Pool 経路で正常に動くことを確認。
+  - 深さホライズン混合 `top2_mix`（top-2 の 4-ply 候補の最終 argmax を `0.35*v_2ply + 0.65*v_deep` にする案、追加の葉コスト 0）:
+    64 ペアのスクリーンで score 差 **−8,404 ± 4,633**、reach8192 **58 対 63** と明確に悪化し KEEP されず revert。
+    浅い 2-ply の値を混ぜると浅い側の誤りと horizon 差のバイアスまで引き入れ、4-ply の強みが失われる。深さ混合も不採用。
