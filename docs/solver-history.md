@@ -5488,3 +5488,18 @@ f64 の `dotLeaf` は普通の `*` + `+` なので影響を受けず、f32 だ�
   プロファイル（node --prof）では wasm の上位 3 関数で 81% を占め、葉（layer2 + pair LUT）が依然大半。
   corner 加算を一時的に外すプローブでは明確な短縮は見られず（かつ moves が変わる）、corner は軽いと判断。
 - 未デプロイ: gh-pages は旧 f64 葉ビルドのまま。`scripts/deploy-pages.sh` で f32 化（−30%）+ 今回の最適化が公開される。
+
+### 2026-12-26 追加: wasm ファイルサイズ 1.93MB → 885KB（BSS 化）+ wasm ValueCache 2^17 ほか（コミット `836ef98` の続き）
+
+- **wasm データセグメントの初期化配列を除去**: `threadlocal var move_cache/node_cache = .{}` は wasm では
+  スレッドローカル初期化テンプレートとしてデータセグメントに載る（ValueCache 2^17 化で 2.98MB に膨らんで発覚）。
+  freestanding では非 TLS の `undefined` 静的変数（BSS）にし、初回に `clear()` する方式へ変更
+  （別ブランチ `512-wasm-cache-init` の d5e9cfe/2c864bb と同じ考え方を現行コードへ適用）。
+  `ValueCache.clear()` は配列 `@splat` 代入ではなく per-entry ループ（1 MiB 定数配列の `.rodata` 化回避）。
+  結果: **game2048.wasm が 2,982,155 B → 885,415 B**（公開中の f64 版 1,933,790 B の半分以下）、
+  memory 6.16 MB/インスタンス、速度は同等（ratio 0.702、moves 0/480）。
+- 追加の最適化（`836ef98`）: ChanceBranch の `rel`/`prob` 事前計算、risk_weight==0 の配列省略高速路、
+  wasm ValueCache 2^17。固定 240 局面での wasm_ms_ratio は 0.7031 → 0.6987〜0.7025。
+- node --prof の wasm 内訳: 上位 3 関数で 81%。葉（layer2 31%、pair LUT 28%、探索本体 21% 前後）。
+- 不採用: wasm NodeCache 2^15、ValueCache 2^18、layer2 16 出力グループ（wasm）、corner スキップ（効果なし・moves 変化）。
+- 未デプロイ（gh-pages は旧 f64 ビルド）。`scripts/deploy-pages.sh` でファイル半減 + 探索 −30% が反映される。

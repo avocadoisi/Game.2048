@@ -1422,7 +1422,9 @@ pub const ValueCache = struct {
     /// weight snapshot silently answers for the current one: anything that prices a board *between*
     /// weight updates (every teacher label, / ) has to start from an empty table.
     pub fn clear(self: *ValueCache) void {
-        self.entries = @splat(.{});
+        // Per-entry loop, not array `@splat`: assigning a 65,536-slot array literal lets LLVM emit
+        // a 1 MiB constant array for `memcpy`, which lands in the wasm data section.
+        for (&self.entries) |*entry| entry.* = .{};
     }
 
     /// Cache key: the board as eight u64 words, folded by four multiply-xor-rotate rounds.
@@ -1653,9 +1655,20 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
 /// the net, so a warm cache can only change speed, never the chosen move; there is no shared
 /// mutable state because each thread keeps its own workspace.
 threadlocal var move_cache: ValueCache = .{};
+/// Wasm instances are single-threaded; non-TLS `undefined` storage lands in BSS without
+/// a thread-local template copying megabytes of initial bytes into the wasm data section.
+var wasm_move_cache: ValueCache = undefined;
+var wasm_move_cache_ready: bool = false;
 
 /// The calling thread's reusable cache, e.g. for policies that keep their own search loops.
 pub fn sharedValueCache() *ValueCache {
+    if (@import("builtin").target.os.tag == .freestanding) {
+        if (!wasm_move_cache_ready) {
+            wasm_move_cache.clear();
+            wasm_move_cache_ready = true;
+        }
+        return &wasm_move_cache;
+    }
     return &move_cache;
 }
 
@@ -1728,9 +1741,20 @@ const node_zobrist = blk: {
 /// Per-thread interior-node table reused by the opt-in search. The search clears it, so
 /// a warm table changes speed only and can never answer across a weight update.
 threadlocal var node_cache: NodeCache = .{};
+/// Same reason as `wasm_move_cache`: plain BSS instead of a wasm thread-local template.
+var wasm_node_cache: NodeCache = undefined;
+var wasm_node_cache_ready: bool = false;
 
-/// The calling thread's reusable interior-node table.
+/// The calling thread's reusable interior-node table. Wasm's first call clears the table so
+/// no probe reads uninitialised slots before the search's own clear.
 pub fn sharedNodeCache() *NodeCache {
+    if (@import("builtin").target.os.tag == .freestanding) {
+        if (!wasm_node_cache_ready) {
+            wasm_node_cache.clear();
+            wasm_node_cache_ready = true;
+        }
+        return &wasm_node_cache;
+    }
     return &node_cache;
 }
 

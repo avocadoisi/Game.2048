@@ -206,6 +206,16 @@ bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, 
   `.auto/cache/wasm-base/game2048.wasm`. Gate: unit tests + wasm-smoke + move_diff==0.
 - NOT DEPLOYED: gh-pages still old f64-leaf build; deploy-pages.sh would ship -30% f32 leaf + these micro-opts.
 
+## Iteration 2026-12-26 (part 5): wasm BSS caches -> file 1.93MB -> 885KB; wasm ValueCache 2^17
+- The freestanding threadlocal ValueCache/NodeCache initialised with `.{}` emitted multi-MB initialiser templates into the wasm
+  data segment (2.98 MB file after ValueCache 2^17). Fixed by using BSS `undefined` globals with lazy clear on wasm (same idea
+  as branch 512-wasm-cache-init) and per-entry ValueCache.clear (avoid 1 MiB constant array). Wasm file is now 885,415 B
+  (base f64 wasm was 1,933,790 B), memory 6.16 MB/instance, speed unchanged (ratio ~0.702).
+- wasm ValueCache capacity 2^17 (2 MiB); NodeCache 2^15 rejected; 2^18 rejected.
+- ChanceBranch precomputes rel=p/empties and prob=spawnP/empties; chanceResult risk_weight==0 fast path sums without arrays.
+- Fixed board screen best wasm_ms_ratio ~0.6987-0.7025 (logged 0.7025 #111, later 0.7020 with BSS fix).
+- NOT DEPLOYED yet; deploy-pages.sh would ship both the f32 leaf (-30%) and the 885KB bundle.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
