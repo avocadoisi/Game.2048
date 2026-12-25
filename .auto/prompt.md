@@ -216,6 +216,15 @@ bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, 
 - Fixed board screen best wasm_ms_ratio ~0.6987-0.7025 (logged 0.7025 #111, later 0.7020 with BSS fix).
 - NOT DEPLOYED yet; deploy-pages.sh would ship both the f32 leaf (-30%) and the 885KB bundle.
 
+## Iteration 2026-12-26 (part 6): wasm follow-up trials — all rejected, HEAD stays at 7f67b9c
+- Rejected: ValueCache 2-way set-assoc (0.707), layer2 4-output group (0.730), layer2 16-output group (0.707),
+  inline-unrolled layer2 loop (0.765), cheap 6-mult keyOf (appeared 0.633 but 28/480 moves changed due to 64-bit key
+  collisions returning wrong cached values — must keep strong hash).
+- Current best wasm: ratio ~0.703, wasm file 885,415 B, memory 6.16MB/instance (wasm f32 leaf + pair LUT 1MiB +
+  ValueCache 2^17 2MiB). Base f64 wasm at .auto/cache/wasm-base/game2048.wasm (1,933,790 B).
+- Wasm metric harness: `.auto/measure.sh` + `.auto/checks.sh` (wasm_ms_ratio; moveDiff==0 gate).
+- Still NOT deployed to gh-pages.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
