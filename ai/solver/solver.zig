@@ -2339,6 +2339,7 @@ test "nn2e4r policy maps to recover-cut endgame mode and scores root moves for w
         .{ 4, 2, 4, 0 },
         .{ 0, 0, 0, 0 },
     } };
-    const dir = choose(.nn2e4r, state, std.Random.DefaultPrng.init(7).random(), 0) orelse return error.NoMove;
+    var prng = std.Random.DefaultPrng.init(7);
+    const dir = choose(.nn2e4r, state, prng.random(), 0) orelse return error.NoMove;
     try std.testing.expect(scoreRootMove(.nn2e4r, state, dir) != null);
 }
