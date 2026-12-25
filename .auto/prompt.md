@@ -94,6 +94,23 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
 - `experiment` best `pair_score_diff` on seed 61000 is 3,903 (run 91 top2_mid3); e4_rec scored 2,901.8 on that screen, so do NOT run
   a no-op `experiment` on current HEAD (row 74 = e4_rec) expecting keep. phase_e4 default and shipped weights unchanged; tests+wasm green.
 
+## Iteration update (post nn2e4r, commits up to current HEAD)
+- `e4_rec` is now also `solver.Policy.nn2e4r` (appended at END of Policy enum so existing indices/`algo=` strings unchanged;
+  `scoreRootMove` mapped; root-pool compatible and verified via `zig build solve -- 1 2 2 999 nn2e4r`; `wasm.policies` NOT changed).
+- Added `Mode.m3rec` (row 75: midgame top-2 3-ply cut 2e-2 + mass 0.05 at 3-6 + `e4_rec` endgame): screen pair_score_diff +9,623
+  (-40% leaves), fresh 2 blocks -1,131 / +3,412 (144 pooled mean +3,968, t~1.07). Not better than `e4_rec` alone.
+- Closed negative variants (all reverted, do not retry unchanged):
+  - `top2_rec` (top-2 root + recover cut 3e-2 at <=1): very cheap (-83% leaves, ~1.08 ms/move) BUT fresh score DROPPED
+    (-4,823 and -11,071 on fresh blocks 75100/76100) -> rejected for score regression.
+  - Unrooted 3-ply recovery midgame (3-ply recover cut 2e-2 without root_topk at 3-5): screen -4,559 -> midgame 3-ply needs root_topk anchor.
+  - 5-ply `recover_cut` (cut 5e-2 at <=1): screen -5,998 -> 5-ply hurts score even with recovery.
+  - Widening `e4_rec` 4-ply recover band to <=3 empties: leaf ratio jumped 0.49->0.84 with no score gain.
+  - Endgame recover cut bracket: 2e-2 (leaf 0.83, score -968), **3e-2 peak**, 4e-2 (-1,044), 5e-2 (fresh weak).
+- Best verified policy remains `e4_rec` / `Policy.nn2e4r`: 5/5 positive paired blocks, pooled 240 pairs +3,917 +/- 2,586,
+  leaves ~-52%, ms/move ~-51% (2.95 vs 5.98 ms on 4 P-cores), works with root pool and `scoreRootMove`. Default `phase_e4` untouched.
+- Also cached `Search.nodeContext` per search (lazy field, reset in pad_margin copy): bit-identical moves/scores, ~0.5-1% CPU gain.
+- Note for bash scripts: avoid `cmd && echo OK` under `set -e` (failure on LHS of && does not abort); use plain commands.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
