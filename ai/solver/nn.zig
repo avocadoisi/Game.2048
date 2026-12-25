@@ -6863,28 +6863,28 @@ fn layer2LeafF32(net: *const Net32, a1: []const f32) f32 {
 fn layer2LeafF32Head(net: *const Net32, a1: []const f32, w3: []const f32, b3: f32) f32 {
     @setFloatMode(.optimized);
     const V = @Vector(4, f32);
-    comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 4 == 0);
+    comptime std.debug.assert(h1_size % 8 == 0 and h2_size % 8 == 0);
     var out: f32 = b3;
-    inline for (0..h2_size / 4) |group| {
-        const j = group * 4;
-        var acc_a: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
-        var acc_b: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
+    inline for (0..h2_size / 8) |group| {
+        const j = group * 8;
+        var acc_a: [8]V = @splat(@splat(0));
+        var acc_b: [8]V = @splat(@splat(0));
         var i: usize = 0;
         while (i + 8 <= h1_size) : (i += 8) {
             const a_first = @as(V, a1[i..][0..4].*);
             const a_second = @as(V, a1[i + 4 ..][0..4].*);
-            inline for (0..4) |k| {
+            inline for (0..8) |k| {
                 acc_a[k] = @mulAdd(V, a_first, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
                 acc_b[k] = @mulAdd(V, a_second, @as(V, net.w2[j + k][i + 4 ..][0..4].*), acc_b[k]);
             }
         }
         while (i + 4 <= h1_size) : (i += 4) {
             const a_next = @as(V, a1[i..][0..4].*);
-            inline for (0..4) |k| {
+            inline for (0..8) |k| {
                 acc_a[k] = @mulAdd(V, a_next, @as(V, net.w2[j + k][i..][0..4].*), acc_a[k]);
             }
         }
-        inline for (0..4) |k| {
+        inline for (0..8) |k| {
             out += w3[j + k] * act32(net.b2[j + k] + @reduce(.Add, acc_a[k] + acc_b[k]));
         }
     }
