@@ -226,7 +226,7 @@ pub const policy_info = [_]PolicyInfo{
     .{ .policy = .nn3e, .depth = 0, .ranked = false, .description = "nn3 に終盤の1手を足したもの。空きマスが2以下になったら4手先まで探索する（序中盤は nn3 と同じ）。終盤は分岐が細いので、葉は1手あたり2倍弱で済む（#135）。wasm 版だけ葉を f64 で評価し、値と節点のキャッシュを native と同じ大きさで持つ（#166、wasm では f32 の葉が4.8倍遅かった）。score と reach は同じ net の 80 局 paired フル対局の実測（#501）", .score = "平均 171,849 点", .speed = "30〜100 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=98,8192=98,16384=5" },
     .{ .policy = .nn2e3, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ3手先まで探索する（2-ply + 終盤1手、#501）。2手読みの 2.4 倍の葉で +4% 前後。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 157,727 点", .speed = "2〜40 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=95,16384=0" },
     .{ .policy = .nn2e4, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ4手先まで探索する（2-ply + 終盤2手、#501）。葉は 2手読みの約12倍だが nn3e（3手全面+終盤4手）の約6割の葉で同等以上。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 165,952 点", .speed = "2〜430 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=2" },
-    .{ .policy = .nn2e4r, .depth = 0, .ranked = false, .description = "nn2e4 の終盤 4-ply で低確率 spawn を捨てず一段浅く評価して元の確率で足し合わせる（recover cut 3e-2）。同梱 net との pairrow 240 ペアで 5/5 ブロック正（平均 +3,917 点）、リーフと CPU 時間は約半分", .score = "平均 164,037 点（pairrow 240 局の実測平均）" },
+    .{ .policy = .nn2e4r, .depth = 0, .ranked = false, .description = "nn2e4 の終盤 4-ply で低確率 spawn を捨てず一段浅く評価して元の確率で足し合わせる（recover cut 3e-2）。pairrow 336 ペア（7 独立セット）で nn2e4 比平均 +1,951 ± 2,087 点と統計的には互角、リーフと CPU 時間は約半分", .score = "平均 163,784 点（pairrow 336 局の実測平均、nn2e4 は約 161,834 点）" },
 };
 
 // The table is indexed by `@intFromEnum`, so a missing, out-of-order or unexplained variant is a
