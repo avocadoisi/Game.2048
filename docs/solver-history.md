@@ -5395,3 +5395,27 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
   - 深さホライズン混合 `top2_mix`（top-2 の 4-ply 候補の最終 argmax を `0.35*v_2ply + 0.65*v_deep` にする案、追加の葉コスト 0）:
     64 ペアのスクリーンで score 差 **−8,404 ± 4,633**、reach8192 **58 対 63** と明確に悪化し KEEP されず revert。
     浅い 2-ply の値を混ぜると浅い側の誤りと horizon 差のバイアスまで引き入れ、4-ply の強みが失われる。深さ混合も不採用。
+
+### 2026-12-25: `nn2e4r` の bit 一致高速化 — NodeCache を高ヒット層に絞る（value depth 1 をスキップ、CPU −2〜4%）
+
+`nn2e4r`（行 74）の 4-ply 終盤探索で、NodeCache の probe 内訳を計測した（2 局 8,000 手、seed 101000）:
+
+| ノード種別・深さ | probes | hit率 |
+| --- | ---: | ---: |
+| **value depth 1** | **21,943,153（全体の 63%）** | **15.8%** |
+| value depth 2 | 2,649,479 | 41.3% |
+| value depth 3 | 376,004 | 22.0% |
+| value depth 4（ルート直下） | 34,712 | 0.2% |
+| chance depth 1 | 5,279,101 | 43.8% |
+| chance depth 2 | 998,320 | 3.4% |
+| chance depth 3 | 119,544 | 8.8% |
+| chance depth 4（ルート直下） | 7,964 | 0.0% |
+
+- **KEEP: value depth 1 の NodeCache get/put を省略**（`useValueNode(depth)` = `nodes != null and depth > 1`）。
+  value depth 1 は「葉の直前の 3〜4 個の子を max でまとめるだけ」で、葉の値は ValueCache が既にメモ化している。
+  この 63% の probe と tag ハッシュ計算・store を消した結果、16 局の interleaved 計測で **relative_ms_per_move 101.71 → 97.76（−3.9%）**、
+  score 167,256.75・moves 6,826.25・reach8192 15 が**完全一致**（リーフ評価回数は +0.2% とほぼ増えず、TT 費用だけ削れた）。
+  厳密 bit 一致ゲート（score/moves/reach 完全一致・重み不変・unit test）を通過。コミット `cdd94d1`。
+- **棄却**: chance ノード側で depth 2（hit 3.4%）とルート直下（hit 0%）もキャッシュ対象から外す案は、相対 102.53（+4.9% 悪化）。
+  depth 2 の低ヒットは当たった 1 回が子の 4-ply 部分木を丸ごと省くので、外すと割に合わない。revert 済み。
+- なお `nn2e4r` の実装はこの改善を含むため、単体でも end-to-end の速度対効果はさらに改善している（score は以前と完全に同じ）。

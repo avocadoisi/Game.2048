@@ -143,6 +143,15 @@ with gates leaves_ratio<=0.90 and ms_ratio<=0.98:
 Takeaway: on this fixed net, full-game score saturates around phase_e4/nn2e4r level (~+/-2k); deeper plies (5) or wider 4-ply
 bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, browser default) remains best cost/strength point.
 
+## Latest (2026-12-25): nn2e4r bit-identical NodeCache scope win (HEAD)
+- Measured NodeCache probe hit rates on e4_rec (row 74): value depth 1 = 63% of all probes at 15.8% hit; chance depth 2 = 3.4% hit; root wrappers ~0%.
+- KEPT (commit cdd94d1): skip NodeCache tag/get/put for value depth 1 (`useValueNode(depth)` = nodes!=null and depth>1), keeping chance depth 1 (43.8%) and value depth>=2.
+  Strict bit-identical gate passed (score/moves/reach exactly equal). relative_ms_per_move 101.71 -> 97.76 (-3.9%).
+- REJECTED: also skipping chance depth 2 and chance root wrappers -> relative 102.53 (+4.9%) worse, reverted.
+- Screen instrument: `.auto/measure.sh` builds tree and compares row 74 vs `.auto/cache/nn2e4r-base/nn` (pre-change binary) interleaved ABBA BAAB on seeds 101000..101015,
+  primary metric `relative_ms_per_move` (lower better, base ~100). `.auto/checks.sh` requires EXACT score/moves/reach8192 equality (strict bit-identical).
+  Keep `.auto/checks.sh` strict for pure speedups; only change if the session intent changes to move-changing search changes.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
