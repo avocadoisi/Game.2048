@@ -3056,8 +3056,8 @@ const phase_schedules = struct {
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
     };
     const exp_cand = [_]Phase{
-        .{ .min_empty = 2, .ply = 2, .cutoff = full_width_cutoff },
-        .{ .min_empty = 0, .ply = 5, .cutoff = 2e-2, .recover_cut = true },
+        .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
     };
     const phase_e3w = [_]Phase{
         .{ .min_empty = 4, .ply = 2, .cutoff = full_width_cutoff },
