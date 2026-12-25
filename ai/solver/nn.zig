@@ -2031,13 +2031,19 @@ pub const Search = struct {
         return if (h == 0) 1 else h;
     }
 
+    inline fn useValueNode(self: *const Search, depth: u8) bool {
+        return self.nodes != null and depth > 1;
+    }
+
     fn nodeGet(self: *Search, tag: u64) ?SearchResult {
         const nodes = self.nodes orelse return null;
+        if (tag == 0) return null;
         return nodes.get(tag, &self.stats);
     }
 
     fn nodePut(self: *Search, tag: u64, result: SearchResult) void {
         const nodes = self.nodes orelse return;
+        if (tag == 0) return;
         if (self.out_of_budget) return;
         nodes.put(tag, result);
     }
@@ -2099,7 +2105,7 @@ pub const Search = struct {
     /// Max over legal moves of reward + expected value after the spawn; 0 when no move changes the board.
     fn valueResult(self: *Search, state: GameState, depth: u8, cprob: f64) SearchResult {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
-        const tag = if (self.nodes != null) nodeTag(state.board, .value, depth, cprob, self.nodeContext()) else 0;
+        const tag = if (self.useValueNode(depth)) nodeTag(state.board, .value, depth, cprob, self.nodeContext()) else 0;
         if (self.nodeGet(tag)) |cached| return cached;
         self.stats.value_nodes += 1;
         // One pass for all four directions: `slideAll` packs the eight line keys the two
@@ -2152,7 +2158,7 @@ pub const Search = struct {
     /// (`core.GameState.SlideAll.patch`) instead of four full slides.
     fn valueResultPatched(self: *Search, state: GameState, all: *const core.GameState.SlideAll, branch: ChanceBranch, depth: u8, cprob: f64) SearchResult {
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
-        const tag = if (self.nodes != null) nodeTag(state.board, .value, depth, cprob, self.nodeContext()) else 0;
+        const tag = if (self.useValueNode(depth)) nodeTag(state.board, .value, depth, cprob, self.nodeContext()) else 0;
         if (self.nodeGet(tag)) |cached| return cached;
         self.stats.value_nodes += 1;
         var children: [4]GameState = undefined;
