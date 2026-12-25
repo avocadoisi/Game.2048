@@ -165,6 +165,18 @@ bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, 
 - NOTE: browser wasm still uses f64 leaf (`forwardImpl(.leaf)` / layer1Leaf with @Vector(16,f64) / dotLeaf);
   optimizing the f64 leaf (or verifying the NodeCache gain in V8) is the main remaining speed lever for the browser.
 
+## Iteration 2026-12-26 (part 2): pair LUT pairLevel hoist + wasm f64 leaf probes
+- KEPT #108 (commit 397fdca): forwardLeafF32PairLut hoists the 8 pairLevel(board,pair) indices out of the
+  chunk loop (was recomputed up to 256x/leaf). microbench leafl32_pairlut 223.66 -> 221.24 ns; row 74 relative
+  86.66 -> 86.33. Cumulative from pre-cdd94d1 baseline: 101.71 -> 86.33 (-15.2%).
+- Wasm (V8) f64-leaf experiments all REJECTED:
+  layer1Leaf V16->V8 = 0.9975 (noise-level), V16->V4 = 1.043 worse; dotLeaf 2-output grouping = 1.063 (4 acc)
+  and 1.046 (2 acc) worse. Harness: `.auto/wasm_bench.mjs <base.wasm> <cand.wasm> .auto/cache/wasm-boards.json nn2e4r 2`
+  (240 fixed <=4-empty boards, A/A ratio 1.00018), base wasm at `.auto/cache/wasm-base/game2048.wasm`,
+  board list `.auto/cache/wasm-boards.json`, generator `.auto/wasm_gen_boards.mjs`. wasm uses f64 leaf so
+  native f32 optimizations do not affect it.
+- Current best native: relative_ms_per_move 86.33 (row 74 nn2e4r). Browser wasm nn2e4r ~7.87 ms/move mean.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k

@@ -5437,3 +5437,20 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
    wasm は f32_weights=false（f64 葉）なので 1 MiB の静的 LUT は含まれない（wasm サイズ・smoke テスト不変）。
 3. 棄却: native `ValueCache` 2^16 → 2^18（heap 4 MiB/スレッド）はリーフ数 −2.4% でも L2 圧迫で相対 105.6（+8%）に悪化。
    layer1 の行優先書き換えは 361 ns（悪化・値も非一致）、layer2 16 出力グループはレジスタスピルで 324 ns（悪化）。
+
+### 2026-12-26 追加: pair LUT の pairLevel 事前計算（KEEP）と wasm f64 葉の試行（不採用）
+
+- **KEEP #108（コミット `397fdca`）**: `forwardLeafF32PairLut` で `pairLevel(board, pair)` がチャンクループ内
+  （最大 32 × 8 = 256 回/リーフ）で再計算されていたのを、リーフ先頭で 8 ペア分だけ計算して再利用するよう変更。
+  microbench `leafl32_pairlut` 223.66 → 221.24 ns（sum 同一）、行 74 の相対 ms/手 86.66 → 86.33。
+  これで今イテレーションの累積は 101.71 → 86.33（−15.2%）。
+- **ブラウザ wasm（f64 葉, V8 simd128）向け試行（すべて不採用）**:
+  固定 240 局面（≤4 空き、`.auto/cache/wasm-boards.json`）での A/B は `.auto/wasm_bench.mjs` を使用
+  （同一セットを交互に `solve`、A/A 比 1.00018 と高精度）。ベースは `.auto/cache/wasm-base/game2048.wasm`。
+  - `layer1Leaf` の V16 → V8 は 0.9975（わずかに速いが誤差並み）、V4 は 1.043 と悪化。
+  - `dotLeaf` を 2 出力同時にして a1 ロードを共有する版は 4 アキュムレータで 1.063、2 アキュムレータで 1.046 と
+    どちらも悪化（V8 の wasm コード生成ではレジスタ圧が増える方が不利）。
+  → wasm の f64 葉は V8 上で既に素直な実装が最適に近く、単純なループ変形では伸びなかった。
+  なお wasm は f32_weights=false のため、native f32 葉向けの pair LUT / layer2 8 グループ化は wasm に入らない。
+  ブラウザの高速化は f64 葉のアルゴリズム変更（a1 再利用の別形や f64->wasm 専用の実装）か、
+  探索側の葉数削減（決定に影響しない範囲）が次のレバー。
