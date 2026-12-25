@@ -26,7 +26,7 @@ for line in open('/tmp/search-bench-summary.env'):
     vals[k] = float(v)
 
 max_leaf_ratio = float(os.environ.get('MAX_LEAF_RATIO', '0.90'))
-max_ms_ratio = float(os.environ.get('MAX_MS_RATIO', '1.10'))
+max_ms_ratio = float(os.environ.get('MAX_MS_RATIO', '0.98'))
 
 print('summary:', vals)
 assert vals['leaves_ratio'] <= max_leaf_ratio, \
