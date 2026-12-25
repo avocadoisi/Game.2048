@@ -1938,6 +1938,8 @@ pub const Search = struct {
     /// Own-move plies this whole search runs at; with `cutoff` it keys every leaf lookup.
     ply: u8 = 0,
     root_topk: usize = 0,
+    node_ctx: u64 = 0,
+    node_ctx_ready: bool = false,
     /// : omit the reward of a move whose following chance node resolves directly to a leaf.
     omit_leaf_reward: bool = false,
     /// Scale applied to every leaf's value (#501); 1 is the plain value.
@@ -1986,7 +1988,14 @@ pub const Search = struct {
 
     /// Completed-node lookup in the table; null when this search has no table or the slot holds
     /// another node. The counters stay at 0 without a table, so every pre-#263 search is unchanged.
-    inline fn nodeContext(self: *const Search) u64 {
+    inline fn nodeContext(self: *Search) u64 {
+        if (self.node_ctx_ready) return self.node_ctx;
+        self.node_ctx = self.computeNodeContext();
+        self.node_ctx_ready = true;
+        return self.node_ctx;
+    }
+
+    fn computeNodeContext(self: *const Search) u64 {
         var h: u64 = (@as(u64, @bitCast(self.cutoff)) *% 0x9e3779b97f4a7c15) ^ @as(u64, self.ply);
         h = (h ^ @as(u64, @bitCast(self.mass_cutoff))) *% 0xbf58476d1ce4e5b9;
         var flags: u64 = 0;
@@ -2369,6 +2378,7 @@ fn rootMove(search: *Search, state: GameState, order: [4]Direction, rerank: ?Rer
         // priced with every 4-spawn visible, and nothing else pays.
         deeper.cutoff = 0;
         deeper.mass_cutoff = 0;
+        deeper.node_ctx_ready = false;
         const deeper_best = rootMoveScore(&deeper, state, best.dir.?) orelse null;
         const deeper_second = rootMoveScore(&deeper, state, second.dir.?) orelse null;
         search.stats.leaves += deeper.stats.leaves;
