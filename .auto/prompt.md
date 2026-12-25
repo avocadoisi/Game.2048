@@ -111,6 +111,19 @@ So there is large headroom in (a) TT/cache hit rates and hashing overhead with *
 - Also cached `Search.nodeContext` per search (lazy field, reset in pad_margin copy): bit-identical moves/scores, ~0.5-1% CPU gain.
 - Note for bash scripts: avoid `cmd && echo OK` under `set -e` (failure on LHS of && does not abort); use plain commands.
 
+## Correction on e4_rec / nn2e4r (commit 0eab833 — read this before quoting earlier numbers)
+- After the earlier 5/5 positive 240-pair result for `e4_rec` (+3,917 +/- 2,586), two NEW fresh 48-pair blocks (seeds 79000, 80000)
+  came back NEGATIVE (-3,319 and -2,614). All 7 blocks pooled (336 pairs = 672 games) is now **+1,951 +/- 2,087 (t~0.93, 5/7 blocks
+  positive)** -> statistically level with phase_e4, NOT a proven score gain (winner's curse on 48-pair blocks). PolicyInfo for
+  `nn2e4r` was corrected to these numbers and `docs/solver-history.md` has a dated correction entry.
+- Adding `mass_cutoff = 0.05` on `e4_rec`'s 2-ply band also failed to improve: screen +6,866 but fresh blocks -5,824 / +6,069
+  (reverted; `e4_rec` schedule in HEAD is still clean cut 3e-2 + recover at <=2 empties, 2-ply mass_cutoff = 0).
+- `nn2e4r` remains exposed as opt-in `solver.Policy.nn2e4r` (works with root pool; `solve` CLI verified), NOT default.
+- Most reliable adoptable gain = bit-identical implementation speedups (NodeCache 16B Zobrist hash-once, ValueCache depth-free key,
+  cached nodeContext): moves and scores bit-identical by construction (~9-10% CPU faster on `phase_e4`).
+- Method lesson: 48-pair pairrow stderr is +-5-7k; do not judge score changes from n/n positive small blocks. Use >=128 pairs
+  per confirmation block or pool multiple new-seed sets before claiming any score gain or non-drop.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
