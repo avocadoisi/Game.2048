@@ -2573,6 +2573,9 @@ pub fn main(init: std.process.Init) !void {
         break :blk .{ .tail_head = tail_head };
     } else if (comptime nn.f32_weights) blk: {
         net32 = nn.toF32(&net);
+        // Two-cell first-layer LUT (#422): built once and left installed for every f32 leaf.
+        const table = try nn.buildPairLut(init.arena.allocator(), &net32);
+        nn.setPairLutTable(table);
         break :blk .{ .f32 = &net32 };
     } else .{ .single = &net };
     if (spec.pair) |pair_kind| {

@@ -6917,7 +6917,6 @@ fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize,
         out[c..][0..4].* = if (comptime relu) @max(z, @as(V, @splat(0))) else z;
     }
 }
-
 /// Bench-only switch (#422): when a table is installed, `forwardLeafF32` reads the pair LUT instead of
 /// `w1`. Null in every build that does not install one, so the shipped search is unchanged.
 var pair_lut_table: ?[]const f32 = null;
