@@ -5331,3 +5331,9 @@ cut 4e-2 は score −1,044、cut 5e-2 はスクリーン +2,335 だが fresh �
   （`node cache root parallel` テストのモード配列に `.e4_rec` を追加して serial/pool 一致を担保）。
 - 一方、`top2_e1`（行 72、約 4x 高速・score 互角）や `top2_mid3`（行 73、3-ply 中盤でリーフ −26%）は `root_topk` を使うため
   per-direction プールからは外している。既定 `phase_e4` と出荷重みは変更していない（採用判断はユーザーの選択）。
+
+### 追補: `e4_rec` を `solver.Policy` の `.nn2e4r` として接続（コミットで利用可能に）
+
+末尾にのみ追記（既存の `Policy` 順・`algo=` 文字列・`wasm.policies` は不変）。`scoreRootMove` は `.e4_rec` にマップするので
+per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999 nn2e4r` で動作確認済み。
+ブラウザの既定方針や `wasm.policies` への追加は行っていない（並列検証や別ブランチの web 変更との衝突を避けるため）。
