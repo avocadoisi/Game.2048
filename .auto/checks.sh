@@ -13,6 +13,8 @@ zig build test-nn -Dslow-tests=false
 zig build test-nn-main -Dslow-tests=false
 
 python3 - <<'PY'
+import os
+
 vals = {}
 for line in open('/tmp/search-bench-summary.env'):
     k, v = line.strip().split('=', 1)
