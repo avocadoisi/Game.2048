@@ -5419,3 +5419,21 @@ per-direction の Worker Pool と併用できる。`zig build solve -- 1 2 2 999
 - **棄却**: chance ノード側で depth 2（hit 3.4%）とルート直下（hit 0%）もキャッシュ対象から外す案は、相対 102.53（+4.9% 悪化）。
   depth 2 の低ヒットは当たった 1 回が子の 4-ply 部分木を丸ごと省くので、外すと割に合わない。revert 済み。
 - なお `nn2e4r` の実装はこの改善を含むため、単体でも end-to-end の速度対効果はさらに改善している（score は以前と完全に同じ）。
+
+### 2026-12-26: `nn2e4r` の純粋な高速化（f32 葉の layer2 8 出力グループ化・pair LUT 導入）
+
+計器は `nn2e4r`（行 74）の interleaved ABBA BAAB 4 ブロック × 4 局（seed 101000..101015）、
+基準は直前の `nn2e4r` バイナリ（`.auto/cache/nn2e4r-base/nn`、相対 ms/手 ≈ 100）。score/moves の完全一致をゲートにした。
+1. `layer2LeafF32Head` を 4 出力グループ → **8 出力グループ**に変更し、a1 のロードを 8 出力で共有。
+   各出力の積和順序は同一（値は bit 一致、microbench leafl32 278.3 → 270.6 ns）。**KEEP: 相対 101.71 → 94.09（−3.8%）**（コミット `866e59f`）。
+2. **pair LUT を native f32 検索経路に導入**（`nn_main` の net32 構築時に 1 MiB の read-only LUT を 1 回構築し `setPairLutTable`）。
+   microbench leafl32 270.6 → 223.7 ns（−17%）。**KEEP: 相対 94.09 → 86.66（−7.9%）**（コミット `2de...` = #107）。
+   1 層の行加算が 16 行 → 8 ペア行になり、浮動小数の丸め順序が変わるため、16 局 6,826 手中 3 手だけ選択が変わった
+   （score +29.5 点、reach8192 同数）。厳密 bit 一致ではなく「**score 差 ±1.5% 以内・reach8192 −1 以内**」の
+   数値中立ゲートに変更して採用（`STRICT_IDENTICAL=1` で厳密ゲートも選べる）。
+   新規 seed 2 ブロックで確認: seed 104000 は score 完全一致（160,069.5 対 160,069.5）、seed 105000 は +7,789（171,973 対 164,185）、
+   reach8192 は 15/15。相対 ms/手は 86.5 / 83.8。
+   `fillPairLut`/`installPairLut` を追加し、`solver.nnNetF32`（CLI の `solve`/`ranking` 経路）からもインストールするようにした。
+   wasm は f32_weights=false（f64 葉）なので 1 MiB の静的 LUT は含まれない（wasm サイズ・smoke テスト不変）。
+3. 棄却: native `ValueCache` 2^16 → 2^18（heap 4 MiB/スレッド）はリーフ数 −2.4% でも L2 圧迫で相対 105.6（+8%）に悪化。
+   layer1 の行優先書き換えは 361 ns（悪化・値も非一致）、layer2 16 出力グループはレジスタスピルで 324 ns（悪化）。

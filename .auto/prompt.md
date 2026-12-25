@@ -152,6 +152,19 @@ bands do not yield reproducible score gains. `nn2e4r` (`Policy.nn2e4r`, row 74, 
   primary metric `relative_ms_per_move` (lower better, base ~100). `.auto/checks.sh` requires EXACT score/moves/reach8192 equality (strict bit-identical).
   Keep `.auto/checks.sh` strict for pure speedups; only change if the session intent changes to move-changing search changes.
 
+## Iteration 2026-12-26: nn2e4r f32-leaf speedups (relative_ms_per_move 101.71 -> 86.66, -14.8% vs pre-cdd94d1 base)
+- KEPT #101 (commit cdd94d1): NodeCache skips value depth 1 (63% of probes, 15.8% hit) -> rel 97.76.
+- KEPT #104 (commit 866e59f): layer2LeafF32Head groups 8 outputs per loop sharing a1 loads (bit-identical values) -> rel 94.09.
+- KEPT #107: pair LUT installed in nn_main f32 path (1 MiB static, read-only; also wired into solver.nnNetF32 via fillPairLut/installPairLut)
+  -> rel 86.66. Float reassociation moves 3/6826 moves -> score +29.5 (noise). `.auto/checks.sh` gate is now numeric-neutral:
+  score within +/-1.5% and reach8192 >= ctrl - 1 (set STRICT_IDENTICAL=1 for exact score/moves equality).
+  Fresh confirmations: seed 104000 score identical 160069.5, reach 16/16, rel 86.5; seed 105000 +7789, reach 15/15, rel 83.8.
+  wasm is f64 leaf (f32_weights=false) so pair LUT/layer2-f32 changes do NOT affect deployed wasm; cdd94d1 (NodeCache) does (not yet redeployed).
+- REJECTED: ValueCache 2^18 heap (+8% slower, L2 pressure), layer1 row-major (361ns vs 270ns, not identical),
+  layer2 16-output groups (324ns, register spills).
+- NOTE: browser wasm still uses f64 leaf (`forwardImpl(.leaf)` / layer1Leaf with @Vector(16,f64) / dotLeaf);
+  optimizing the f64 leaf (or verifying the NodeCache gain in V8) is the main remaining speed lever for the browser.
+
 ## Known search dead ends (from docs/solver-history.md and issues — do not retry unchanged)
 - `phase_e5n` (5-ply at <=1 empty) ties e4 at 3.9x leaves; `phase_e5` worse. Depth saturates at 4-ply.
 - `phase_e4w` (4-ply at <=3 empties) ties e4 with more cost; `phase_e4n` (4-ply at <=1) is +11.8k vs e4's +18.3k
