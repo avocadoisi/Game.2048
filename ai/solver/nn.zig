@@ -6979,6 +6979,9 @@ pub fn forwardLeafF32PairLut(net: *const Net32, table: []const f32, board: Board
     @setFloatMode(.optimized);
     const V = @Vector(4, f32);
     std.debug.assert(table.len == pair_lut_floats);
+    // The eight pair indices depend only on the board: compute them once instead of per hidden chunk.
+    var pair_vals: [pair_lut_pairs]usize = undefined;
+    inline for (0..pair_lut_pairs) |pair| pair_vals[pair] = pairLevel(board, pair);
     var a1: [h1_size]f32 = undefined;
     for (0..h1_size / 4) |chunk| {
         const c = chunk * 4;
@@ -6987,7 +6990,7 @@ pub fn forwardLeafF32PairLut(net: *const Net32, table: []const f32, board: Board
             // Two pairs per lane, the same 4-lane shape `layer1LeafF32Into` uses for its 16 rows.
             inline for (0..pair_lut_pairs / 4) |k| {
                 const pair = lane + 4 * k;
-                const value = pairLevel(board, pair);
+                const value = pair_vals[pair];
                 acc[lane] += @as(V, table[(pair * pair_lut_len + value) * h1_size + c ..][0..4].*);
             }
         }
