@@ -6023,3 +6023,14 @@ f64 の `dotLeaf` は普通の `*` + `+` なので影響を受けず、f32 だ�
 - layer2 の i ループを `inline for` で完全展開: ratio 0.765（悪化、コード肥大で V8 のコード生成が不利）。
 - 教訓: wasm/V8 ではループ構造を変える最適化はコード生成次第で逆効果になりやすい。現行（8 出力グループ +
   通常積和 + pair LUT + 2^17 ValueCache + BSS）が現在の最適点（ratio ≈ 0.70、file 885KB）。
+
+### 2026-12-26: 441-sprt-replay を main にマージ・gh-pages デプロイ
+
+- `441-sprt-replay`（探索性能キャンペーン + value-net キャンペーン）を `origin/main`（22 コミット先行）にマージして main へ push。
+  衝突は `build.zig`/`nn.zig`/`solver.zig`/`docs/*`/`.auto/measure.sh` を手で統合:
+  main の `pair_lut` オプションと新しい学習 knob（TC / per-move Adam / temporal coherence）を残し、こちらの
+  wasm f32 葉・BSS キャッシュ・`nn2e4r`/`e4_rec`・パターンテーブル学習を統合。
+  `fillTouched` に line/corner/block コードを追加し、`forwardLeafF32Pair` にパターンヘッド加算を追加（main の #429/#430/#439/#502 テスト修正）。
+- main に既存の web バグ (#516: `previousBoard is not defined`) があったため PR の修正 `3495b85` も main に取り込み（`e588731`）。
+- `scripts/deploy-pages.sh` で gh-pages デプロイ（`b654dda` built）。本番 wasm は **885,415 B**（旧 1,933,790 B）、
+  既定 `nn2e4r`、`game2048.wasm` の sha256 はローカルビルドと一致。実ブラウザで New game / 自動対局 / Undo 動作・エラー 0 を確認。
