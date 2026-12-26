@@ -6034,3 +6034,36 @@ f64 の `dotLeaf` は普通の `*` + `+` なので影響を受けず、f32 だ�
 - main に既存の web バグ (#516: `previousBoard is not defined`) があったため PR の修正 `3495b85` も main に取り込み（`e588731`）。
 - `scripts/deploy-pages.sh` で gh-pages デプロイ（`b654dda` built）。本番 wasm は **885,415 B**（旧 1,933,790 B）、
   既定 `nn2e4r`、`game2048.wasm` の sha256 はローカルビルドと一致。実ブラウザで New game / 自動対局 / Undo 動作・エラー 0 を確認。
+
+### 2026-12-26: deeper-search screen at 2x nn2e4r budget — no confirmed score gain
+
+新しい計器（`pairrow` A = row 74 `nn2e4r`, B = candidate、64 pairs = seed 200000、生 cost gate
+`leaves_ratio <= 2.0` / `ms_ratio <= 2.2`）で、`nn2e4r` の節約時間を深さに再投資する案を測った。
+screen のベースラインは row 74 同士で `pair_score_diff = 0`。
+
+| 候補 | 内容 | leaves比 | screen diff | 結果 |
+| --- | --- | ---: | ---: | --- |
+| `m3rec` (row75) | top-2 3-ply 3-6 + e4_rec | 1.24x | −4,748 ± 4,057 | 却下 |
+| `top2_mid3` (row73) | top-2 3-ply 3-6 + top-2 4-ply ≤2 | 1.56x | −352 ± 3,682 | 却下 |
+| `e4_rec3` | 4-ply recover cut 3e-2 を ≤3 空きへ拡張 | 1.75x | +38 ± 3,770（旧計器 192 ペアでも +1,259 ± 2,950） | 中立 |
+| graded recovery | 2 段 cutoff 2e-2 / 5e-3、≤3 拡張 | 3.07x | gate 超過（−2,226 ± 4,833） | 却下 |
+| local spawn-class recovery | 4-tile 枝を局所確率で 1 段浅く | 0.84–1.18x | −7,939 / −5,728 | 却下 |
+| conditional big_min=4 | 3-4 空きで 1024+ タイル 4 枚以上のときだけ 4-ply | 0.96x | +746 ± 3,748 | ほぼ発火せず |
+| forced-move quiescence | 境界で強制手を 1 ply 延長（1-2 空き） | 0.95x | 完全に未発火（bit-identical） | 却下 |
+| death quiescence | 境界 afterstate 1 空きで spawn+1 手を解決 | 1.21x | −1,780 ± 3,702 | 却下 |
+| `e4_rec_all` (row76) | 2-ply 中盤にも recover cut 3e-2 | 0.95x | +1,450 ± 4,107、fresh 2 ブロック +1,878 / −4,950（pooled 中立） | 未確認 |
+| `e4_rec_top2` | 3-4 空きを top-2 4-ply recover | 1.94x | −956 ± 5,095 | 却下 |
+| `e5_norm` | 5-ply ≤2 + 正規化 cutoff 3e-2 | 1.56x | −2,056 ± 4,560、reach 61/64 | 却下 |
+
+**`normalize_cprob` の発見**: `chanceResult` は子へ `branch.p = cprob * spawn.p` を渡しており、
+`empties` で割っていないため、cutoff 判定の `rel = cprob*spawn.p/empties` は深さとともに実際の
+経路確率より大きくなる。真の経路確率（`branch.rel`）を伝播する opt-in を追加すると、同じ cutoff
+3e-2 でリーフがほぼ半減した。正規化 cutoff を 1.3e-3 まで下げた `e4_rec_all_norm`（row 77、≤2 空き
+4-ply recover、leaves 1.79x）は screen +2,222.5 ± 4,763 だったが、fresh 64 ペア 3 ブロック
+（220000 +526 ± 6,438、221000 +1,113 ± 6,071、222000 −4,259 ± 4,595）を加えた 4 ブロック合計は
+平均 **−420 ± 2,650**（reach8192 は両者 250/256）で、score 改善は確認できなかった。
+cutoff 1.1e-3 は leaves 1.91x で screen 差ほぼ 0、5e-3 は leaves 1.05x で −11,432 ± 4,788、
+3e-2 は leaves 0.50x で −2,430 ± 3,875。cutoff 5e-4 + root_topk=2 も −6,202 ± 4,317（reach 62 vs 63）
+で棄却。正規化経路確率の追加と row 77 は opt-in として残すが、既定 `nn2e4r` は変更しない。
+結論は前回までと同じ: 固定 value net では探索スケジュール/深さの再投資による score 改善は
+検出できず、深さより価値関数そのものが律速。
