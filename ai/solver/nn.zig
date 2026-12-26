@@ -3385,8 +3385,8 @@ const phase_schedules = struct {
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
     };
     const e4_rec_all_norm = [_]Phase{
-        .{ .min_empty = 3, .ply = 2, .cutoff = 1.3e-3, .recover_cut = true, .normalize_cprob = true },
-        .{ .min_empty = 0, .ply = 4, .cutoff = 1.3e-3, .recover_cut = true, .normalize_cprob = true },
+        .{ .min_empty = 3, .ply = 2, .cutoff = 1.2e-3, .recover_cut = true, .normalize_cprob = true },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 1.2e-3, .recover_cut = true, .normalize_cprob = true },
     };
     const m3rec = [_]Phase{
         .{ .min_empty = 7, .ply = 2, .cutoff = full_width_cutoff },
