@@ -1,0 +1,41 @@
+{
+  "name": "nn_terminal8192_e1_g5000_s1",
+  "file": "nn_terminal8192_e1_g5000_s1.bin",
+  "format": "2048-NN f64",
+  "architecture": "128/32",
+  "bytes": 296472,
+  "sha256": "6a3271df87407703a900a8e6add67200ff03dda2d6d0c878a48529007e337c55",
+  "status": "experimental",
+  "active_default": false,
+  "issue": 399,
+  "training": {
+    "base_sha256": "7e07f1d0c8072dffcca3c2c22674048ecf444450139f11d54b1685e2b0bdc7d1",
+    "variant": "riskmix",
+    "risk_percent": 100,
+    "checkpoint_filter": {
+      "source_entries": 65535,
+      "kept_entries": 1393,
+      "minimum_max_tile": 8192,
+      "empties": 1
+    },
+    "games": 5000,
+    "learning_rate": 0.0003,
+    "seed": 1,
+    "learning_moves": 2816682,
+    "wall_seconds": 52.2
+  },
+  "evaluation": {
+    "games": 40,
+    "depth": 2,
+    "paired_advantage": 9881.9,
+    "paired_stderr": 6520.0,
+    "score": 143146.0,
+    "shipped_score": 145775.8,
+    "score_ratio": 0.98196,
+    "reach4096": "39/40",
+    "shipped_reach4096": "40/40",
+    "reach8192": "33/40",
+    "shipped_reach8192": "37/40",
+    "milliseconds_per_move": 0.08
+  }
+}
