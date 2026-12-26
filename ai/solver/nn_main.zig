@@ -1213,6 +1213,7 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn 2-ply + end 4-ply recover cut 3e-2 (#search-perf)", .spec = .{ .nn = .{ .mode = .e4_rec } } },
     .{ .name = "nn top-2 3-ply mid + recover 4-ply end (#search-perf)", .spec = .{ .nn = .{ .mode = .m3rec } } },
     .{ .name = "nn 2-ply + end 4-ply recover cut 3e-2 on both bands (#search-perf)", .spec = .{ .nn = .{ .mode = .e4_rec_all } } },
+    .{ .name = "nn recover all with true path-probability propagation (#search-perf)", .spec = .{ .nn = .{ .mode = .e4_rec_all_norm } } },
 };
 
 const Eval = struct {
@@ -2868,7 +2869,7 @@ test "recovered cut branch row 20 stays the default deep3 path (#261)" {
 }
 
 test "eval row table is the single row source (#310)" {
-    try std.testing.expectEqual(@as(usize, 77), all_rows.len);
+    try std.testing.expectEqual(@as(usize, 78), all_rows.len);
     try std.testing.expectEqualStrings("nn 1-ply", all_rows[0].name);
     try std.testing.expectEqualStrings("nn 3-ply + node TT default (#266)", all_rows[15].name);
     try std.testing.expectEqualStrings("nn 3-ply cut branches recovered 1 ply shallow (#261)", all_rows[20].name);

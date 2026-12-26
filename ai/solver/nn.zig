@@ -1622,6 +1622,9 @@ pub const Depth = struct {
     /// trade-off between an immediate reward and the future the leaf represents. 1 = off.
     leaf_scale: f64 = 1.0,
     recover_cut_branches: bool = false,
+    /// Pass true path probability (branch probability including /empties) to child nodes instead of
+    /// the unnormalized spawn-probability product. Only meaningful with a nonzero cutoff; opt-in.
+    normalize_cprob: bool = false,
     /// At most this many spawn branches per chance node, drawn by weighted sampling without replacement.
     /// `0` (the default) keeps every branch.
     sample: usize = 0,
@@ -2234,6 +2237,8 @@ pub const Search = struct {
     leaf_scale: f64 = 1.0,
     /// : evaluate cutoff spawn children one own-move layer shallower instead of dropping their mass.
     recover_cut_branches: bool = false,
+    /// : propagate true path probability to children (affects probability cutoff decisions only).
+    normalize_cprob: bool = false,
     /// : average every leaf over the 8 dihedral transforms instead of one forward pass.
     sym_leaf: bool = false,
     /// : average every leaf with the transposed board's value (#359).
@@ -2291,6 +2296,7 @@ pub const Search = struct {
         if (self.recover_cut_branches) flags |= 2;
         if (self.sym_leaf) flags |= 4;
         if (self.transpose_leaf) flags |= 8;
+        if (self.normalize_cprob) flags |= 16;
         h = (h ^ (flags << 12)) *% 0x94d049bb133111eb;
         h = (h ^ @as(u64, @bitCast(self.leaf_scale)) ^ (@as(u64, @bitCast(self.risk_weight)) << 7)) *% 0x517cc1b727220a95;
         if (self.corner_weight != 0 or self.tail_weight != 0) {
@@ -2465,6 +2471,10 @@ pub const Search = struct {
     /// the fixed `cutoff` and the mass `mass_cutoff` both keep.
     /// Direct leaves include both the depth boundary and all-pruned chance nodes; a full board instead
     /// keeps moving at the same depth, and a terminal board's value remains 0 (no legal move).
+    inline fn childProbability(self: *const Search, branch: ChanceBranch) f64 {
+        return if (self.normalize_cprob) branch.rel else branch.p;
+    }
+
     fn chanceResult(self: *Search, state: GameState, depth: u8, cprob: f64) SearchResult {
         if (depth == 0) return .{ .value = self.leaf(state.board), .direct_leaf = true };
         if (self.out_of_budget) return .{ .value = 0 }; // #183: the caller discards this iteration
@@ -2530,7 +2540,7 @@ pub const Search = struct {
                     const cut = depth > 1 and branch.rel < self.cutoff;
                     var child = state;
                     child.board[branch.r][branch.c] = branch.tile;
-                    const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), branch.p);
+                    const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), self.childProbability(branch));
                     total += result.value * branch.prob;
                 }
                 return .{ .value = total };
@@ -2543,7 +2553,7 @@ pub const Search = struct {
                 const cut = depth > 1 and branch.rel < self.cutoff;
                 var child = state;
                 child.board[branch.r][branch.c] = branch.tile;
-                const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), branch.p);
+                const result = self.valueResultPatched(child, &all, branch, spawnBranchDepth(depth, cut, true), self.childProbability(branch));
                 values[evaluated] = result.value;
                 probabilities[evaluated] = branch.prob;
                 evaluated += 1;
@@ -2562,7 +2572,7 @@ pub const Search = struct {
             if (dropped[i] or (depth > 1 and branch.rel < self.cutoff)) continue;
             var child = state;
             child.board[branch.r][branch.c] = branch.tile;
-            const result = self.valueResultPatched(child, &all, branch, depth, branch.p);
+            const result = self.valueResultPatched(child, &all, branch, depth, self.childProbability(branch));
             total += branch.p * result.value;
             mass += branch.p;
             kept_values[kept] = result.value;
@@ -2983,6 +2993,7 @@ fn newSearch(vfn: Value, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, s
         .omit_leaf_reward = depth.omit_leaf_reward,
         .leaf_scale = depth.leaf_scale,
         .recover_cut_branches = depth.recover_cut_branches,
+        .normalize_cprob = depth.normalize_cprob,
         .sym_leaf = sym_leaf,
         .transpose_leaf = depth.transpose_leaf,
         .sample = depth.sample,
@@ -3033,7 +3044,7 @@ pub fn deepMoveId(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCach
     var best_ply: u8 = 0;
     var ply: u8 = @max(start.ply, 2);
     while (ply <= max_id_ply) : (ply += 1) {
-        var search = newSearch(vfn, cache, nodes, .{ .ply = ply, .cutoff = start.cutoff, .mass_cutoff = start.mass_cutoff, .omit_leaf_reward = start.omit_leaf_reward, .leaf_scale = start.leaf_scale, .recover_cut_branches = start.recover_cut_branches, .sample = start.sample, .sample_seed = start.sample_seed, .sample_min_depth = start.sample_min_depth, .stratified_cells = start.stratified_cells }, sym_leaf, risk_weight);
+        var search = newSearch(vfn, cache, nodes, .{ .ply = ply, .cutoff = start.cutoff, .mass_cutoff = start.mass_cutoff, .omit_leaf_reward = start.omit_leaf_reward, .leaf_scale = start.leaf_scale, .recover_cut_branches = start.recover_cut_branches, .normalize_cprob = start.normalize_cprob, .sample = start.sample, .sample_seed = start.sample_seed, .sample_min_depth = start.sample_min_depth, .stratified_cells = start.stratified_cells }, sym_leaf, risk_weight);
         // what this iteration may still spend: the budget minus every iteration before it
         search.nodes_left = budget -| @as(usize, @intCast(spent));
         const root = rootMove(&search, state, order, rerank);
@@ -3270,6 +3281,8 @@ pub const Mode = enum {
     /// `e4_rec` with the same probability-preserving recovery cut on the 2-ply midgame row too:
     /// rare 4-tile spawn branches in wide positions are evaluated one move shallower instead of full width.
     e4_rec_all,
+    /// `e4_rec_all` with true path-probability propagation (dividing by empties each chance layer).
+    e4_rec_all_norm,
 };
 
 /// One row of a phase schedule: a board with at least `min_empty` empty cells searches `ply`
@@ -3280,7 +3293,7 @@ pub const Mode = enum {
 /// `big_min` asks for a ladder: the row applies only when the board holds at least that many tiles of
 /// 1024 or more, so a schedule can raise the ply on a tight board that still has big tiles on it
 /// while leaving the same empty-cell count alone earlier in the game (#381).
-pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0, root_topk: usize = 0, recover_cut: bool = false };
+pub const Phase = struct { min_empty: u8, ply: u8, cutoff: f64, mass_cutoff: f64 = 0, risk_weight: f64 = 0, sample: usize = 0, sample_min_depth: u8 = 1, big_min: u8 = 0, root_topk: usize = 0, recover_cut: bool = false, normalize_cprob: bool = false };
 
 /// A row cutoff that keeps every spawn branch: no branch probability ever reaches 1.
 const full_width_cutoff: f64 = 1;
@@ -3370,6 +3383,10 @@ const phase_schedules = struct {
     const e4_rec_all = [_]Phase{
         .{ .min_empty = 3, .ply = 2, .cutoff = 3e-2, .recover_cut = true },
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
+    };
+    const e4_rec_all_norm = [_]Phase{
+        .{ .min_empty = 3, .ply = 2, .cutoff = 1.3e-3, .recover_cut = true, .normalize_cprob = true },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 1.3e-3, .recover_cut = true, .normalize_cprob = true },
     };
     const m3rec = [_]Phase{
         .{ .min_empty = 7, .ply = 2, .cutoff = full_width_cutoff },
@@ -3472,6 +3489,7 @@ fn schedule(mode: Mode) []const Phase {
         .top2_mid3 => &phase_schedules.top2_mid3,
         .e4_rec => &phase_schedules.e4_rec,
         .e4_rec_all => &phase_schedules.e4_rec_all,
+        .e4_rec_all_norm => &phase_schedules.e4_rec_all_norm,
         .m3rec => &phase_schedules.m3rec,
         .phase_e3w => &phase_schedules.phase_e3w,
         .phase_e4n => &phase_schedules.phase_e4n,
@@ -3523,6 +3541,7 @@ pub fn phaseDepth(mode: Mode, board: Board) Depth {
             .mass_cutoff = searchMassCutoff(row.mass_cutoff),
             .risk_weight = row.risk_weight,
             .recover_cut_branches = row.recover_cut or mode == .deep3_recover,
+            .normalize_cprob = row.normalize_cprob,
             .sample = row.sample,
             .sample_min_depth = row.sample_min_depth,
         };
@@ -3624,7 +3643,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .e4_rec_all_norm, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -3633,7 +3652,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .e4_rec_all_norm, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
