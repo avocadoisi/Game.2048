@@ -3267,6 +3267,9 @@ pub const Mode = enum {
     /// board: the tail's decisions are worth a ply before the board is nearly full, but only while a
     /// ladder of big tiles makes one bad slide fatal (#381).
     phase_h4b,
+    /// `e4_rec` with the same probability-preserving recovery cut on the 2-ply midgame row too:
+    /// rare 4-tile spawn branches in wide positions are evaluated one move shallower instead of full width.
+    e4_rec_all,
 };
 
 /// One row of a phase schedule: a board with at least `min_empty` empty cells searches `ply`
@@ -3362,6 +3365,10 @@ const phase_schedules = struct {
     /// one own-move shallower with their original probabilities instead of dropped and renormalized.
     const e4_rec = [_]Phase{
         .{ .min_empty = 3, .ply = 2, .cutoff = full_width_cutoff },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
+    };
+    const e4_rec_all = [_]Phase{
+        .{ .min_empty = 3, .ply = 2, .cutoff = 3e-2, .recover_cut = true },
         .{ .min_empty = 0, .ply = 4, .cutoff = 3e-2, .recover_cut = true },
     };
     const m3rec = [_]Phase{
@@ -3464,6 +3471,7 @@ fn schedule(mode: Mode) []const Phase {
         .top2_e1 => &phase_schedules.top2_e1,
         .top2_mid3 => &phase_schedules.top2_mid3,
         .e4_rec => &phase_schedules.e4_rec,
+        .e4_rec_all => &phase_schedules.e4_rec_all,
         .m3rec => &phase_schedules.m3rec,
         .phase_e3w => &phase_schedules.phase_e3w,
         .phase_e4n => &phase_schedules.phase_e4n,
@@ -3616,7 +3624,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -3625,7 +3633,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
