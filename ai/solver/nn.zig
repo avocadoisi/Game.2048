@@ -712,6 +712,23 @@ inline fn updateTable(table: []f64, codes: []const usize, rate: f64, step_clip: 
 /// `train` with a per-element ceiling on `|dw|`: the serial per-move step and the merged `par` step are the
 /// two places that apply a step, and both pass their `step_clip` here.
 pub fn trainCapped(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
+    trainCappedTc(net, cache, target, lr, step_clip, null);
+}
+
+/// `trainCapped` with temporal coherence (#439): the step is taken as usual and then every weight's
+/// part of it is scaled by that weight's own |E| / A, so a weight whose updates keep reversing takes a
+/// smaller step. `null` is the plain step, bit for bit.
+pub fn trainCappedTc(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64, tc: ?*TemporalCoherence) void {
+    if (tc) |state| {
+        state.save(net, cache.rows);
+        trainCappedInner(net, cache, target, lr, step_clip);
+        state.apply(net);
+        return;
+    }
+    trainCappedInner(net, cache, target, lr, step_clip);
+}
+
+fn trainCappedInner(net: *Net, cache: *const Cache, target: f64, lr: f64, step_clip: f64) void {
     const d = cache.out - target;
     if (comptime line_head) {
         if (d != 0 and line_lr_scale != 0) updateTable(net.line[0..], &cache.line_codes, lr * d * line_lr_scale, step_clip);
@@ -983,6 +1000,225 @@ pub const Adam = struct {
     m: Net = std.mem.zeroes(Net),
     v: Net = std.mem.zeroes(Net),
     t: u64 = 0,
+};
+
+/// Temporal coherence (#439): per-weight step scaling by how consistently that weight's own updates
+/// point one way. `signed` is the running sum of a weight's steps and `absolute` the running sum of
+/// their magnitudes, so `|signed| / absolute` is 1 for a weight that only ever moves one way and near
+/// 0 for one that keeps reversing. The statistics never decay, as in the n-tuple learner (#288).
+/// Cross-game state shared by pointer, so `par` refuses it.
+pub const TemporalCoherence = struct {
+    signed: []f64,
+    absolute: []f64,
+    /// Number of valid entries at the front of `indices` / `before` (repeated pattern codes
+    /// collapse to one weight, so this can be less than `touched_len`).
+    count: usize = 0,
+    /// The weights one update can move, in flat order: the `w1` rows of the board's own tile levels
+    /// plus every dense block (#502). `before` holds their values from before the step, so the pass
+    /// never copies or scans the `w1` rows the board does not touch.
+    indices: []u32,
+    before: []f64,
+
+    pub fn init(gpa: std.mem.Allocator) !TemporalCoherence {
+        const signed = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(signed);
+        const absolute = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(absolute);
+        const indices = try gpa.alloc(u32, PerMoveAdam.touched_len);
+        errdefer gpa.free(indices);
+        const before = try gpa.alloc(f64, PerMoveAdam.touched_len);
+        @memset(signed, 0);
+        @memset(absolute, 0);
+        return .{ .signed = signed, .absolute = absolute, .indices = indices, .before = before };
+    }
+
+    pub fn deinit(self: *TemporalCoherence, gpa: std.mem.Allocator) void {
+        gpa.free(self.signed);
+        gpa.free(self.absolute);
+        gpa.free(self.indices);
+        gpa.free(self.before);
+    }
+
+    /// The scale one weight's next step gets: 0 while the weight has never moved, then |E| / A.
+    pub fn scaleOf(signed: f64, absolute: f64) f64 {
+        return if (absolute == 0) 0 else @abs(signed) / absolute;
+    }
+
+    /// Remember the weights this update can move, before the step takes them.
+    pub fn save(self: *TemporalCoherence, net: *const Net, rows: [core.BoardCellCount]usize) void {
+        self.count = fillTouched(self.indices, rows);
+        const w = flatConst(net);
+        for (self.indices[0..self.count], self.before[0..self.count]) |k, *s| s.* = w[k];
+    }
+
+    /// Scale every step the update took from the saved weights by that weight's coherence, then
+    /// record the step. A scale of 1 leaves the plain update exactly as it is, so a consistent weight
+    /// keeps its bits, and a weight no update moved keeps both its value and its statistics.
+    pub fn apply(self: *TemporalCoherence, net: *Net) void {
+        const w = flat(net);
+        for (self.indices[0..self.count], self.before[0..self.count]) |k, start| {
+            const step = w[k] - start;
+            const scale = scaleOf(self.signed[k], self.absolute[k]);
+            if (scale != 1) w[k] = start + step * scale;
+            self.signed[k] += step;
+            self.absolute[k] += @abs(step);
+        }
+    }
+};
+
+/// The flat indices of the weights one update from a board with these `w1` rows can move: those rows
+/// plus every dense block. Shared by the per-move Adam and the temporal-coherence pass (#430, #502).
+fn levelsFromRows(rows: *const [core.BoardCellCount]usize) [core.BoardCellCount]usize {
+    var lv: [core.BoardCellCount]usize = undefined;
+    for (0..core.BoardCellCount) |cell| lv[cell] = rows[cell] - cell * levels;
+    return lv;
+}
+
+/// Add one pattern-table weight once: repeated codes on one board update the same entry, so the
+/// optimizer lists (and scales) that entry once.
+fn addUniqueEntry(indices: []u32, n: *usize, base: usize, code: usize) void {
+    const k: u32 = @intCast(base + code);
+    for (indices[0..n.*]) |seen| if (seen == k) return;
+    indices[n.*] = k;
+    n.* += 1;
+}
+
+pub fn fillTouched(indices: []u32, rows: [core.BoardCellCount]usize) usize {
+    var n: usize = 0;
+    const w1 = blockOf("w1");
+    for (rows) |row| {
+        const base = w1.offset + row * h1_size;
+        for (0..h1_size) |h| {
+            indices[n] = @intCast(base + h);
+            n += 1;
+        }
+    }
+    inline for (.{ "b1", "w2", "b2", "w3", "b3" }) |field| {
+        const block = blockOf(field);
+        for (0..block.len) |i| {
+            indices[n] = @intCast(block.offset + i);
+            n += 1;
+        }
+    }
+    if (comptime feature_count > 0) {
+        const block = blockOf("wf");
+        for (0..block.len) |i| {
+            indices[n] = @intCast(block.offset + i);
+            n += 1;
+        }
+    }
+    const lv = levelsFromRows(&rows);
+    if (comptime line_head) {
+        const block = blockOf("line");
+        for (0..core.BoardSize) |i| {
+            const r = i * core.BoardSize;
+            addUniqueEntry(indices, &n, block.offset, lineCode(lv[r], lv[r + 1], lv[r + 2], lv[r + 3]));
+            addUniqueEntry(indices, &n, block.offset, lineCode(lv[i], lv[i + 4], lv[i + 8], lv[i + 12]));
+        }
+    }
+    if (comptime corner_head) {
+        const block = blockOf("corner");
+        const last = core.BoardSize - 1;
+        addUniqueEntry(indices, &n, block.offset, cornerCode(lv[0], lv[1], lv[4], lv[5]));
+        addUniqueEntry(indices, &n, block.offset, cornerCode(lv[last], lv[last * 4 + last - 1], lv[4 + last], lv[4 + last - 1]));
+        addUniqueEntry(indices, &n, block.offset, cornerCode(lv[last * 4], lv[last * 4 + 1], lv[(last - 1) * 4], lv[(last - 1) * 4 + 1]));
+        addUniqueEntry(indices, &n, block.offset, cornerCode(lv[last * 4 + last], lv[last * 4 + last - 1], lv[(last - 1) * 4 + last], lv[(last - 1) * 4 + last - 1]));
+    }
+    if (comptime block_head) {
+        const block = blockOf("block");
+        for (0..core.BoardSize - 1) |r| {
+            for (0..core.BoardSize - 1) |c| {
+                const a = lv[r * 4 + c];
+                const b = lv[r * 4 + c + 1];
+                const cc = lv[(r + 1) * 4 + c];
+                const d = lv[(r + 1) * 4 + c + 1];
+                addUniqueEntry(indices, &n, block.offset, blockCanon(a | (b << 4) | (cc << 8) | (d << 12)));
+            }
+        }
+    }
+    std.debug.assert(n <= indices.len);
+    return n;
+}
+
+/// Per-move Adam (#430): one optimizer step per TD update instead of one per batch. `m` and `v` are
+/// every weight's moments and `last` the step each weight was last updated on, so a weight whose
+/// gradient is zero is skipped and its moments decay by `beta^gap` at its next update — the moments a
+/// dense Adam would hold, without paying for the `w1` rows the board's tiles do not touch. Cross-game
+/// state shared by pointer, so `par` refuses it.
+pub const PerMoveAdam = struct {
+    pub const beta1: f64 = 0.9;
+    pub const beta2: f64 = 0.999;
+    pub const eps: f64 = 1e-8;
+    /// The weights one update can move: the `w1` rows of the board's own tile levels plus every dense
+    /// block (`b1`, `w2`, `b2`, `w3`, `b3` and the feature rows of a `-Dfeat` build).
+    pub const touched_len = core.BoardCellCount * h1_size + h1_size + @as(usize, h2_size) * h1_size + h2_size + h2_size + 1 + @as(usize, feature_count) * h1_size + (if (line_head) 8 else 0) + (if (corner_head) 4 else 0) + (if (block_head) 9 else 0);
+
+    m: []f64,
+    v: []f64,
+    last: []u32,
+    indices: []u32,
+    /// Valid entries at the front of `indices` / `scratch` (see `TemporalCoherence.count`).
+    count: usize = 0,
+    scratch: []f64,
+    steps: u32 = 0,
+    /// Adam's own step size, independent of the training `lr`.
+    lr: f64 = 0.01,
+
+    pub fn init(gpa: std.mem.Allocator, lr: f64) !PerMoveAdam {
+        const m = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(m);
+        const v = try gpa.alloc(f64, weight_count);
+        errdefer gpa.free(v);
+        const last = try gpa.alloc(u32, weight_count);
+        errdefer gpa.free(last);
+        const indices = try gpa.alloc(u32, touched_len);
+        errdefer gpa.free(indices);
+        const scratch = try gpa.alloc(f64, touched_len);
+        @memset(m, 0);
+        @memset(v, 0);
+        @memset(last, 0);
+        return .{ .m = m, .v = v, .last = last, .indices = indices, .scratch = scratch, .lr = lr };
+    }
+
+    pub fn deinit(self: *PerMoveAdam, gpa: std.mem.Allocator) void {
+        gpa.free(self.m);
+        gpa.free(self.v);
+        gpa.free(self.last);
+        gpa.free(self.indices);
+        gpa.free(self.scratch);
+    }
+
+    fn fillIndices(self: *PerMoveAdam, rows: [core.BoardCellCount]usize) void {
+        self.count = fillTouched(self.indices, rows);
+    }
+
+    /// Remember the weights this update can move, before the plain step takes them.
+    pub fn save(self: *PerMoveAdam, net: *const Net, rows: [core.BoardCellCount]usize) void {
+        self.fillIndices(rows);
+        const w = flatConst(net);
+        for (self.indices[0..self.count], self.scratch[0..self.count]) |k, *s| s.* = w[k];
+    }
+
+    /// Replace the plain SGD step with one Adam step per touched weight. `lr` is the plain step's
+    /// learning rate, which turns the step it took back into this sample's gradient.
+    pub fn apply(self: *PerMoveAdam, net: *Net, lr: f64) void {
+        self.steps += 1;
+        const t: f64 = @floatFromInt(self.steps);
+        const c1 = 1 - std.math.pow(f64, beta1, t);
+        const c2 = 1 - std.math.pow(f64, beta2, t);
+        const w = flat(net);
+        for (self.indices[0..self.count], self.scratch[0..self.count]) |k, start| {
+            const g = -(w[k] - start) / lr;
+            if (g == 0) continue;
+            const gap = self.steps - self.last[k];
+            self.last[k] = self.steps;
+            const m = std.math.pow(f64, beta1, @floatFromInt(gap)) * self.m[k] + (1 - beta1) * g;
+            const v = std.math.pow(f64, beta2, @floatFromInt(gap)) * self.v[k] + (1 - beta2) * g * g;
+            self.m[k] = m;
+            self.v[k] = v;
+            w[k] = start - self.lr * (m / c1) / (@sqrt(v / c2) + eps);
+        }
+    }
 };
 
 /// One Adam step on `net` from the raw gradient `g` (= d loss / d w, the gradient of `train`'s
@@ -1945,6 +2181,25 @@ fn stratifiedMask(branches: []const ChanceBranch, keep: usize, seed: u64, hash: 
 
 /// Depth-limited expectimax: our moves and every spawn (2 at 0.9, 4 at 0.1), no RNG.
 /// The caller owns the value cache so a game can reuse one workspace for all of its moves.
+/// Root downgrade (#436): write the board a tile at or above this size would leave into the region the
+/// shipped net was trained on, then search that board and play the direction it picks. `0` (the default)
+/// searches the real board, so every existing run is unchanged; `GAME2048_DOWNGRADE=16384` halves every
+/// 16384+ tile at the root, and a board whose largest tile is smaller is searched as is.
+pub var downgrade_threshold: core.Tile = 0;
+
+/// Halve every tile at or above `threshold` (exponent − 1). Equal tiles stay equal and a tile that can
+/// merge still can, so the legal moves and the merge structure of the original board are unchanged.
+pub fn downgradeBoard(board: Board, threshold: core.Tile) Board {
+    if (threshold == 0) return board;
+    const set = std.math.log2_int(core.Tile, threshold);
+    var out = board;
+    for (&out) |*row| for (row) |*cell| {
+        if (cell.* >= threshold) cell.* >>= 1;
+    };
+    _ = set;
+    return out;
+}
+
 pub const Search = struct {
     vfn: Value,
     cache: *ValueCache,
@@ -2690,6 +2945,12 @@ fn rootMoveParallel(state: GameState, vfn: Value, nodes: ?*NodeCache, depth: Dep
 /// `ply` 4 is `deep4` or `phase_h4`, the former everywhere at that cut and the latter
 /// only where the board is nearly full.
 fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nodes: ?*NodeCache, depth: Depth, sym_leaf: bool, rerank: ?Rerank, risk_weight: f64) ?Direction {
+    // #436: the root may be searched on a halved board. Only the board handed to the search changes:
+    // the direction it returns is legal on the real board too, since halving preserves merges.
+    const searched = if (downgrade_threshold != 0 and core.maxTile(state.board) >= downgrade_threshold)
+        GameState{ .board = downgradeBoard(state.board, downgrade_threshold), .score = state.score }
+    else
+        state;
     // The per-direction root caches are keyed on board, depth and sym_leaf only, so a risk-weighted
     // search (a different value for the same key) keeps the shared cache and the serial loop. A
     // caller that already runs one search per core (a batch of games) turns the root pool off with
@@ -2699,12 +2960,12 @@ fn deepMove(vfn: Value, state: GameState, stats: *Stats, cache: *ValueCache, nod
         // tie-margin deepening has nothing to compare: pad_margin asks for the serial loop (#383).
         if (risk_weight == 0 and depth.pad_margin == 0 and depth.root_topk == 0 and rootPoolWanted() and claimRootPool()) {
             defer releaseRootPool();
-            return rootMoveParallel(state, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
+            return rootMoveParallel(searched, vfn, nodes, depth, sym_leaf, rerank, risk_weight, stats).dir;
         }
     }
     var search = newSearch(vfn, cache, nodes, depth, sym_leaf, risk_weight);
     defer stats.* = search.stats;
-    return rootMove(&search, state, dir_order, rerank).dir;
+    return rootMove(&search, searched, dir_order, rerank).dir;
 }
 
 /// A `Search` over the depth row `depth` (#183 factored this out of `deepMove` so the iterative
@@ -3979,6 +4240,19 @@ pub const Options = struct {
     /// Adam's own step size, independent of `lr` (which only sets how far the per-game nets walk while
     /// the batch gradient accumulates, and cancels out of the normalised step).
     adam_lr: f64 = 0.01,
+    /// Per-move Adam (#430): one lazy Adam step per TD update instead of the plain SGD step. Null =
+    /// off, bit-identical. It replaces the plain step, so a shaped target (PopArt), a lambda trace or
+    /// a variant whose step is not one plain update is refused; cross-game state, so `par` refuses it.
+    per_move_adam: ?*PerMoveAdam = null,
+    /// Temporal coherence (#439): scale each weight's per-move TD step by |E| / A, the consistency of
+    /// that weight's own update direction. Null = off, bit-identical. It scales the per-move step only:
+    /// the replay sweeps, the lambda trace and the merged `par` step keep the plain step. Cross-game
+    /// state, so `par` refuses it.
+    temporal_coherence: ?*TemporalCoherence = null,
+    /// (#417) Percent of pool starts whose drawn board also takes one regression step toward the
+    /// return its own recording game earned (`mcTarget`). 0 = off, and the decision then draws
+    /// nothing from the rng, so every existing seed stays bit-identical.
+    mc_mix: u8 = 0,
     /// Weight each per-move sample by how few empty cells its board has, so the tail that decides the
     /// 8192 rate takes a larger step. 0 = off, bit-identical to the historical run: for plain SGD a
     /// per-sample loss weight *is* an `lr` multiplier, so this scales the step (`1 + alpha` at 0 empties,
@@ -4062,6 +4336,12 @@ pub const Options = struct {
     /// (one draw splits `[0, restart_percent)` risk, then `shallow_percent` shallow, rest opening),
     /// and zero draws nothing, so every existing variant stays bit-identical.
     shallow_percent: u8 = 0,
+    /// Batch quota for the start mix (#415): `trainBatchOpts` then pins each game's start class so a
+    /// batch of 6 at 30% carries exactly 2 non-opening starts instead of 0..3. Off by default, which
+    /// keeps `mixedStartState`'s one draw and its rng consumption exactly as shipped.
+    start_quota: bool = false,
+    /// The start class the quota plan pinned for this game; null draws it (#415).
+    start_class: ?StartBand = null,
     /// Average every search leaf (`Search.leaf`) over the 8 dihedral transforms of the board instead of
     /// one forward pass: less evaluation noise at 8x the leaf cost. The 1-ply modes (`.greedy`/`.chance`)
     /// have no `Search` and are unchanged.
@@ -4156,12 +4436,16 @@ pub const Options = struct {
 /// PopArt is also restricted to the plain serial TD(0) path: its EMA lives at `trainStep`, so
 /// any other field would change the update, the target or the game against statistics that no longer
 /// describe what is being trained.
-pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump, NStepNeedsPlainTd1 };
+pub const OptionsError = error{ ShapeRequiresPlainTd1, PopArtRequiresPlainTd1, ExpectedSpawnRequiresPlainTd1, ExpectedSpawnCellsOutOfRange, RestartPercentOutOfRange, ShallowStartNeedsDump, NStepNeedsPlainTd1, PerMoveAdamNeedsPlainStep };
 
 /// Everything but the PopArt pointer itself must stay at its default; `move_cap` is a safety
-/// bound on one game, not an update, so it is carried over.
+/// bound on one game, not an update, so it is carried over. `target = .search2` is the one other
+/// target the normalization composes with (#437): the 2-ply search prices the next board in raw units
+/// before `startTrainingUpdate` normalizes it, so the target alone is normalized.
 fn popartIsPlainTd1(opts: Options) bool {
-    return std.meta.eql(opts, Options{ .popart = opts.popart, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns });
+    const plain: Options = .{ .popart = opts.popart, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns };
+    const search2: Options = .{ .popart = opts.popart, .move_cap = opts.move_cap, .game_time_limit_ns = opts.game_time_limit_ns, .target = .search2 };
+    return std.meta.eql(opts, plain) or std.meta.eql(opts, search2);
 }
 
 /// Same shape as `popartIsPlainTd1`: the expected-spawn target replaces the sampled bootstrap, so a
@@ -4192,6 +4476,12 @@ pub fn validateOptions(opts: Options) OptionsError!void {
     if (opts.restart_percent > 100) return error.RestartPercentOutOfRange;
     if (@as(u16, opts.restart_percent) + opts.shallow_percent > 100) return error.RestartPercentOutOfRange;
     if (opts.shallow_percent > 0 and opts.shallow_dump == null) return error.ShallowStartNeedsDump;
+    // The per-move Adam step reads the plain step's weights back as this sample's gradient, so a
+    // target the plain step would not have produced (PopArt's normalized one, a lambda trace) is
+    // refused, and so is a variant whose step is not the single plain update it replaces.
+    if (opts.per_move_adam != null and
+        (opts.popart != null or opts.lambda > 0 or opts.symmetry or opts.sym_batch or opts.backward or opts.death))
+        return error.PerMoveAdamNeedsPlainStep;
     if (opts.popart != null and !popartIsPlainTd1(opts)) return error.PopArtRequiresPlainTd1;
     if (opts.expected_spawn and !expectedSpawnIsPlainTd1(opts)) return error.ExpectedSpawnRequiresPlainTd1;
     if (opts.expected_spawn_cells > core.BoardCellCount) return error.ExpectedSpawnCellsOutOfRange;
@@ -4558,9 +4848,29 @@ fn decodeProvenance(bytes: []const u8) !Provenance {
 pub const banked_magic = "2048-BNK";
 pub const banked_version: u32 = 1;
 
+/// (#417) What a pool draw knows about the board it returned: the board itself (before the start
+/// spawn), the score banked before it, and the final score of the game that recorded it (0 = unknown).
+pub const DrawInfo = struct { drawn: Board = @splat(@splat(0)), banked: u32 = 0, final: u32 = 0 };
+
+/// (#417) The Monte-Carlo target of a recorded board: what its own game went on to earn, in
+/// `reward_scale` units. 0 when the recording has no final score.
+pub fn mcTarget(info: DrawInfo) f64 {
+    if (info.final == 0) return 0;
+    return (@as(f64, @floatFromInt(info.final)) - @as(f64, @floatFromInt(info.banked))) / reward_scale;
+}
+
+/// (#417) The final score of the recording game, in the same layout as the banked scores.
+pub const final_magic = "2048-FNL";
+pub const final_version: u32 = 1;
+
 /// Bytes a sidecar of these counts takes.
 pub fn banked_len(deep: usize, shallow: usize, mid: usize) usize {
     return banked_magic.len + 4 * 4 + 4 * (deep + shallow + mid);
+}
+
+/// Bytes a final-score sidecar of these counts takes.
+pub fn final_len(deep: usize, shallow: usize, mid: usize) usize {
+    return final_magic.len + 4 * 4 + 4 * (deep + shallow + mid);
 }
 
 pub const Dump = struct {
@@ -4589,6 +4899,18 @@ pub const Dump = struct {
     banked: [dump_cap]u32 = @splat(0),
     shallow_banked: [shallow_cap]u32 = @splat(0),
     mid_banked: [mid_cap]u32 = @splat(0),
+    /// (#417) The final score of the game that recorded each entry, written when that game ends
+    /// (`endGame`). Parallel to `entries` / `shallow_entries` / `mid_entries` and kept out of the dump
+    /// file (`save` writes `<path>.final` beside it), like the banked scores. 0 = unknown.
+    final: [dump_cap]u32 = @splat(0),
+    shallow_final: [shallow_cap]u32 = @splat(0),
+    mid_final: [mid_cap]u32 = @splat(0),
+    /// (#417) Which recording game wrote each slot, so `endGame` patches only its own entries even
+    /// after a reservoir replacement. Not part of any file; 0 is never a recording game.
+    game_of: [dump_cap]u32 = @splat(0),
+    shallow_game_of: [shallow_cap]u32 = @splat(0),
+    mid_game_of: [mid_cap]u32 = @splat(0),
+    current_game: u32 = 1,
     /// (#413) Reservoir bookkeeping per capped pool, plus where each risk-bucket board sits in
     /// `entries`: the reservoir replaces the k-th board of a bucket, and `risk_counts` alone does not
     /// say which slots those are. Not part of the file; `parse` rebuilds `risk_entry`.
@@ -4611,6 +4933,7 @@ pub const Dump = struct {
         const position = self.deep_trace.seen - 1;
         if (self.len < dump_cap) {
             self.banked[self.len] = score;
+            self.game_of[self.len] = self.current_game;
             self.append(board);
             self.deep_trace.last_seen = position;
             return;
@@ -4618,6 +4941,7 @@ pub const Dump = struct {
         self.dropped += 1;
         const slot = reservoirSlot(position, dump_cap, board) orelse return;
         self.banked[slot] = score;
+        self.game_of[slot] = self.current_game;
         self.entries[slot] = encodeBoard(board);
         self.deep_trace.replaced += 1;
         self.deep_trace.last_seen = position;
@@ -4632,6 +4956,7 @@ pub const Dump = struct {
         if (self.risk_counts[bucket] < risk_bucket_cap) {
             self.risk_entry[bucket][self.risk_counts[bucket]] = @intCast(self.len);
             self.banked[self.len] = score;
+            self.game_of[self.len] = self.current_game;
             self.append(board);
             self.risk_counts[bucket] += 1;
             trace.last_seen = position;
@@ -4640,6 +4965,7 @@ pub const Dump = struct {
         self.dropped += 1;
         const slot = reservoirSlot(position, risk_bucket_cap, board) orelse return;
         self.banked[self.risk_entry[bucket][slot]] = score;
+        self.game_of[self.risk_entry[bucket][slot]] = self.current_game;
         self.entries[self.risk_entry[bucket][slot]] = encodeBoard(board);
         trace.replaced += 1;
         trace.last_seen = position;
@@ -4653,6 +4979,7 @@ pub const Dump = struct {
             const position = self.mid_trace.seen - 1;
             if (self.mid_count < mid_cap) {
                 self.mid_banked[self.mid_count] = score;
+                self.mid_game_of[self.mid_count] = self.current_game;
                 self.mid_entries[self.mid_count] = encodeBoard(board);
                 self.mid_count += 1;
                 self.mid_trace.last_seen = position;
@@ -4661,6 +4988,7 @@ pub const Dump = struct {
             self.mid_dropped += 1;
             const slot = reservoirSlot(position, mid_cap, board) orelse return;
             self.mid_banked[slot] = score;
+            self.mid_game_of[slot] = self.current_game;
             self.mid_entries[slot] = encodeBoard(board);
             self.mid_trace.replaced += 1;
             self.mid_trace.last_seen = position;
@@ -4671,6 +4999,7 @@ pub const Dump = struct {
         const position = self.shallow_trace.seen - 1;
         if (self.shallow_count < shallow_cap) {
             self.shallow_banked[self.shallow_count] = score;
+            self.shallow_game_of[self.shallow_count] = self.current_game;
             self.shallow_entries[self.shallow_count] = encodeBoard(board);
             self.shallow_count += 1;
             self.shallow_trace.last_seen = position;
@@ -4679,9 +5008,27 @@ pub const Dump = struct {
         self.shallow_dropped += 1;
         const slot = reservoirSlot(position, shallow_cap, board) orelse return;
         self.shallow_banked[slot] = score;
+        self.shallow_game_of[slot] = self.current_game;
         self.shallow_entries[slot] = encodeBoard(board);
         self.shallow_trace.replaced += 1;
         self.shallow_trace.last_seen = position;
+    }
+
+    /// (#417) The recording game ended: write its final score onto every entry it still owns, then
+    /// move to the next game. A slot a later game replaced already carries that game's number, so it
+    /// keeps the later game's score.
+    pub fn endGame(self: *Dump, final_score: u32) void {
+        const game = self.current_game;
+        for (0..self.len) |i| {
+            if (self.game_of[i] == game) self.final[i] = final_score;
+        }
+        for (0..self.shallow_count) |i| {
+            if (self.shallow_game_of[i] == game) self.shallow_final[i] = final_score;
+        }
+        for (0..self.mid_count) |i| {
+            if (self.mid_game_of[i] == game) self.mid_final[i] = final_score;
+        }
+        self.current_game +%= 1;
     }
 
     /// (#413) One `METRIC` line per capped pool: how many boards the run offered, how many of them
@@ -4791,10 +5138,13 @@ pub const Dump = struct {
 
     /// Uniform draw of one stored afterstate, counted so the 50/50 mix of `ft2` is observable.
     /// Uniform on purpose: lost with |TD error| and midgame resampling of existing data.
-    pub fn draw(self: *Dump, rng: std.Random) Board {
+    pub fn draw(self: *Dump, rng: std.Random, info: ?*DrawInfo) Board {
         std.debug.assert(self.len > 0);
         _ = self.draws.fetchAdd(1, .monotonic);
-        return self.boardAt(rng.uintLessThan(usize, self.len));
+        const index = rng.uintLessThan(usize, self.len);
+        const board = self.boardAt(index);
+        if (info) |out| out.* = .{ .drawn = board, .banked = self.banked[index], .final = self.final[index] };
+        return board;
     }
 
     /// Draw one occupied stage first, then one real board uniformly inside that stage.
@@ -4802,17 +5152,17 @@ pub const Dump = struct {
     /// bounded number of times, so a pool that holds no board above the threshold still returns a start
     /// instead of looping; with `risk_min_tile == 0` no extra draw happens and every older seed is
     /// bit-identical.
-    pub fn drawRisk(self: *Dump, rng: std.Random) Board {
+    pub fn drawRisk(self: *Dump, rng: std.Random, info: ?*DrawInfo) Board {
         const counted = start_stats;
         if (risk_min_tile == 0) {
-            const board = self.drawRiskOnce(rng);
+            const board = self.drawRiskOnce(rng, info);
             if (counted) _ = start_risk_draws.fetchAdd(1, .monotonic);
             return board;
         }
         var fallback: Board = undefined;
         var tries: usize = 0;
         while (tries < risk_min_tries) : (tries += 1) {
-            const board = self.drawRiskOnce(rng);
+            const board = self.drawRiskOnce(rng, info);
             fallback = board;
             if (core.maxTile(board) >= risk_min_tile) {
                 if (counted) {
@@ -4830,7 +5180,7 @@ pub const Dump = struct {
         return fallback;
     }
 
-    fn drawRiskOnce(self: *Dump, rng: std.Random) Board {
+    fn drawRiskOnce(self: *Dump, rng: std.Random, info: ?*DrawInfo) Board {
         var occupied: [risk_bucket_count]usize = undefined;
         var n: usize = 0;
         for (self.risk_counts, 0..) |count, bucket| {
@@ -4846,6 +5196,7 @@ pub const Dump = struct {
             if (riskBucket(board) != bucket) continue;
             if (rank == 0) {
                 _ = self.draws.fetchAdd(1, .monotonic);
+                if (info) |out| out.* = .{ .drawn = board, .banked = self.banked[i], .final = self.final[i] };
                 return board;
             }
             rank -= 1;
@@ -4856,7 +5207,7 @@ pub const Dump = struct {
     /// Uniform draw of one stored mid-depth checkpoint over both halves of the band, counted like
     /// `drawRisk`. The share of each half is the share of the pool, so a run can lean deeper by
     /// recording more of those boards.
-    pub fn drawShallow(self: *Dump, rng: std.Random) Board {
+    pub fn drawShallow(self: *Dump, rng: std.Random, info: ?*DrawInfo) Board {
         const total = self.shallow_count + self.mid_count;
         std.debug.assert(total > 0);
         _ = self.draws.fetchAdd(1, .monotonic);
@@ -4864,8 +5215,8 @@ pub const Dump = struct {
         if (weights[0] == 1 and weights[1] == 1) {
             // Historical path: one draw over both halves, so the stream is unchanged for every seed.
             const index = rng.uintLessThan(usize, total);
-            if (index < self.shallow_count) return decodeBoard(&self.shallow_entries[index]);
-            return decodeBoard(&self.mid_entries[index - self.shallow_count]);
+            if (index < self.shallow_count) return self.shallowAt(index, info);
+            return self.midAt(index - self.shallow_count, info);
         }
         // Weighted half choice: one draw over `w_shallow * shallow_count + w_mid * mid_count`, then a
         // uniform pick inside the half, so a zero weight never lands on that half and no rejection loop
@@ -4874,8 +5225,20 @@ pub const Dump = struct {
         const slots = shallow_slots + weights[1] * self.mid_count;
         std.debug.assert(slots > 0);
         const pick = rng.uintLessThan(usize, slots);
-        if (pick < shallow_slots) return decodeBoard(&self.shallow_entries[pick / weights[0]]);
-        return decodeBoard(&self.mid_entries[(pick - shallow_slots) / weights[1]]);
+        if (pick < shallow_slots) return self.shallowAt(pick / weights[0], info);
+        return self.midAt((pick - shallow_slots) / weights[1], info);
+    }
+
+    fn shallowAt(self: *const Dump, index: usize, info: ?*DrawInfo) Board {
+        const board = decodeBoard(&self.shallow_entries[index]);
+        if (info) |out| out.* = .{ .drawn = board, .banked = self.shallow_banked[index], .final = self.shallow_final[index] };
+        return board;
+    }
+
+    fn midAt(self: *const Dump, index: usize, info: ?*DrawInfo) Board {
+        const board = decodeBoard(&self.mid_entries[index]);
+        if (info) |out| out.* = .{ .drawn = board, .banked = self.mid_banked[index], .final = self.mid_final[index] };
+        return board;
     }
 
     /// The shallow pool as its own file, so a run can carry a risk pool and a mid-depth pool without
@@ -4892,6 +5255,7 @@ pub const Dump = struct {
         w.writeU64(self.mid_dropped);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
         try self.saveBanked(io, gpa, path);
+        try self.saveFinal(io, gpa, path);
     }
 
     pub fn parseShallow(self: *Dump, bytes: []const u8) !void {
@@ -4930,6 +5294,7 @@ pub const Dump = struct {
         defer gpa.free(bytes);
         try self.parseShallow(bytes);
         self.loadBanked(io, gpa, path);
+        self.loadFinal(io, gpa, path);
     }
 
     fn encodeInto(self: *const Dump, bytes: []u8) void {
@@ -4976,6 +5341,7 @@ pub const Dump = struct {
         if (self.recorder) |recorder| try self.encodeProvenance(recorder, bytes[v1_len..]);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
         try self.saveBanked(io, gpa, path);
+        try self.saveFinal(io, gpa, path);
     }
 
     /// (#409) The banked scores as `<path>.banked`. They live beside the dump so the entry format stays
@@ -5024,6 +5390,47 @@ pub const Dump = struct {
         }
     }
 
+    /// (#417) The final scores as `<path>.final`, the same way `saveBanked` writes `<path>.banked`.
+    pub fn saveFinal(self: *const Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) !void {
+        const side = try std.fmt.allocPrint(gpa, "{s}.final", .{path});
+        defer gpa.free(side);
+        const bytes = try gpa.alloc(u8, final_len(self.len, self.shallow_count, self.mid_count));
+        defer gpa.free(bytes);
+        var w = blob.Writer.init(bytes);
+        w.raw(final_magic);
+        w.writeU32(final_version);
+        w.writeU32(@intCast(self.len));
+        for (self.final[0..self.len]) |score| w.writeU32(score);
+        w.writeU32(@intCast(self.shallow_count));
+        for (self.shallow_final[0..self.shallow_count]) |score| w.writeU32(score);
+        w.writeU32(@intCast(self.mid_count));
+        for (self.mid_final[0..self.mid_count]) |score| w.writeU32(score);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = side, .data = bytes });
+    }
+
+    /// Read `<path>.final` when it is there and matches this pool's counts, like `loadBanked`.
+    pub fn loadFinal(self: *Dump, io: std.Io, gpa: std.mem.Allocator, path: []const u8) void {
+        const side = std.fmt.allocPrint(gpa, "{s}.final", .{path}) catch return;
+        defer gpa.free(side);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, side, gpa, .limited(final_len(dump_cap, shallow_cap, mid_cap) + 1)) catch return;
+        defer gpa.free(bytes);
+        var r = blob.Reader.init(bytes);
+        if (!std.mem.eql(u8, r.take(final_magic.len) catch return, final_magic)) return;
+        if ((r.readU32() catch return) != final_version) return;
+        const deep = r.readU32() catch return;
+        if (deep == self.len) {
+            for (self.final[0..self.len]) |*score| score.* = r.readU32() catch return;
+        } else _ = r.take(4 * @as(usize, deep)) catch return;
+        const shallow = r.readU32() catch return;
+        if (shallow == self.shallow_count) {
+            for (self.shallow_final[0..self.shallow_count]) |*score| score.* = r.readU32() catch return;
+        } else _ = r.take(4 * @as(usize, shallow)) catch return;
+        const mid = r.readU32() catch return;
+        if (mid == self.mid_count) {
+            for (self.mid_final[0..self.mid_count]) |*score| score.* = r.readU32() catch return;
+        }
+    }
+
     pub fn parse(self: *Dump, bytes: []const u8) !void {
         self.len = 0;
         self.dropped = 0;
@@ -5060,6 +5467,7 @@ pub const Dump = struct {
         defer gpa.free(bytes);
         try self.parse(bytes);
         self.loadBanked(io, gpa, path);
+        self.loadFinal(io, gpa, path);
     }
 };
 
@@ -5447,17 +5855,25 @@ fn shapedTerminalReward(p: Pick, opts: Options) f64 {
 /// and TD(lambda) through `trace` when `opts.lambda > 0` (otherwise the plain TD(0) `train` step).
 fn trainStep(net: *Net, cache: *Cache, after: Board, target: f64, lr: f64, opts: Options, trace: *Net) void {
     if (opts.sym_batch) return trainSymBatch(net, after, target, lr);
+    if (opts.per_move_adam) |state| {
+        // (#430) The plain step runs first, only so its delta can be read back as the gradient.
+        _ = forward(net, after, cache);
+        state.save(net, cache.rows);
+        trainCappedInner(net, cache, target, lr, opts.step_clip);
+        state.apply(net, lr);
+        return;
+    }
     const transforms: usize = if (opts.symmetry) symmetry_count else 1;
     for (0..transforms) |k| {
         _ = forward(net, if (opts.symmetry) transformBoard(k, after) else after, cache);
         if (opts.popart) |popart| {
             const normalized_target = popart.startTrainingUpdate(net, cache, target);
-            trainCapped(net, cache, normalized_target, lr, opts.step_clip);
+            trainCappedTc(net, cache, normalized_target, lr, opts.step_clip, opts.temporal_coherence);
             popart.finishTrainingUpdate(net);
         } else if (opts.lambda > 0) {
             trainTrace(net, cache, target, lr, trace, opts.lambda);
         } else {
-            trainCapped(net, cache, target, lr, opts.step_clip);
+            trainCappedTc(net, cache, target, lr, opts.step_clip, opts.temporal_coherence);
         }
     }
 }
@@ -5465,8 +5881,8 @@ fn trainStep(net: *Net, cache: *Cache, after: Board, target: f64, lr: f64, opts:
 /// Start of a `restart` game: a stored deep afterstate plus exactly one fresh spawn re-rolled from
 /// `rng` (so the games from one dump differ, and one rng draw per game keeps them reproducible). Score 0:
 /// only score deltas enter the target, and the stored board carries no score.
-fn restartState(rng: std.Random, buffer: *Dump, risk: bool) GameState {
-    var state = GameState{ .board = if (risk) buffer.drawRisk(rng) else buffer.draw(rng), .score = 0 };
+fn restartState(rng: std.Random, buffer: *Dump, risk: bool, info: ?*DrawInfo) GameState {
+    var state = GameState{ .board = if (risk) buffer.drawRisk(rng, info) else buffer.draw(rng, info), .score = 0 };
     _ = state.spawnRandomTile(rng);
     return state;
 }
@@ -5701,8 +6117,8 @@ fn shouldRestart(percent: u8, draw: u8) bool {
     return percent != 0 and (percent >= 100 or draw < percent);
 }
 
-fn shallowStartState(rng: std.Random, buffer: *Dump) GameState {
-    const board = buffer.drawShallow(rng);
+fn shallowStartState(rng: std.Random, buffer: *Dump, info: ?*DrawInfo) GameState {
+    const board = buffer.drawShallow(rng, info);
     // The band is the drawn board's half, before the spawn: a shallow board with 9 empty cells would
     // otherwise look like the mid band's 7..8 once the spawn removes one.
     recordStart(board, if (isMidStart(board)) .mid else .shallow);
@@ -5714,26 +6130,46 @@ fn shallowStartState(rng: std.Random, buffer: *Dump) GameState {
 /// One draw per game splits the start classes, so `restart_percent` stays the risk share even when a
 /// shallow share is added: `[0, restart_percent)` risk, `[restart_percent, restart_percent +
 /// shallow_percent)` shallow, the rest an ordinary opening.
-fn mixedStartState(rng: std.Random, opts: Options) GameState {
+fn mixedStartState(rng: std.Random, opts: Options, info: ?*DrawInfo) GameState {
     const draw: u8 = @intCast(rng.uintLessThan(u8, 100));
     if (opts.restart or shouldRestart(opts.restart_percent, draw)) {
-        const state = restartState(rng, opts.dump.?, opts.risk_restart);
+        const state = restartState(rng, opts.dump.?, opts.risk_restart, info);
         recordStart(state.board, .risk);
         return state;
     }
-    if (@as(u16, draw) < @as(u16, opts.restart_percent) + opts.shallow_percent) return shallowStartState(rng, opts.shallow_dump.?);
+    if (@as(u16, draw) < @as(u16, opts.restart_percent) + opts.shallow_percent) return shallowStartState(rng, opts.shallow_dump.?, info);
     const state = GameState.gameStart(rng);
     recordStart(state.board, .opening);
     return state;
 }
 
-fn trainingStartState(rng: std.Random, opts: Options) GameState {
-    if (opts.shallow_percent > 0) return mixedStartState(rng, opts);
+/// The state a pinned start class means, drawn without the class draw (#415). The risk and opening
+/// starts consume the rng like their drawn counterparts; a `shallow` draw covers both pool bands, and
+/// `shallowStartState` records the band the board actually sits in.
+fn pinnedStartState(rng: std.Random, opts: Options, class: StartBand, info: ?*DrawInfo) GameState {
+    switch (class) {
+        .risk => {
+            const state = restartState(rng, opts.dump.?, opts.risk_restart, info);
+            recordStart(state.board, .risk);
+            return state;
+        },
+        .shallow, .mid => return shallowStartState(rng, opts.shallow_dump.?, info),
+        .opening => {
+            const state = GameState.gameStart(rng);
+            recordStart(state.board, .opening);
+            return state;
+        },
+    }
+}
+
+fn trainingStartState(rng: std.Random, opts: Options, info: ?*DrawInfo) GameState {
+    if (opts.start_class) |class| return pinnedStartState(rng, opts, class, info);
+    if (opts.shallow_percent > 0) return mixedStartState(rng, opts, info);
     if (opts.restart or (opts.restart_percent > 0 and shouldRestart(
         opts.restart_percent,
         if (opts.restart_percent >= 100) 0 else @intCast(rng.uintLessThan(u8, 100)),
     ))) {
-        const state = restartState(rng, opts.dump.?, opts.risk_restart);
+        const state = restartState(rng, opts.dump.?, opts.risk_restart, info);
         recordStart(state.board, .risk);
         return state;
     }
@@ -5746,13 +6182,22 @@ fn trainGamePerMove(net: *Net, rng: std.Random, lr: f64, diag: ?*Diag, opts: Opt
     const start = gameStartTime(opts.game_time_limit_ns);
     const pr = opts.priority;
     const vfn: Value = .{ .single = net };
-    var state = trainingStartState(rng, opts);
+    var start_info: DrawInfo = .{};
+    var state = trainingStartState(rng, opts, &start_info);
     var pending: ?Pick = null;
     var cache: Cache = undefined;
     var dist_tick: u32 = 0;
     var moves: u32 = 0;
     var trace: Net = undefined;
     if (opts.lambda > 0) trace = std.mem.zeroes(Net);
+    // (#417) An offline Monte-Carlo target for a drawn start: the board its own game recorded goes on
+    // to earn `final - banked`, and `mc_mix` percent of the pool starts train `V(drawn)` toward it
+    // once, before the game's own TD updates. The draw comes after the start, so a run with `mc_mix`
+    // on does not share its spawn stream with an off run.
+    if (opts.mc_mix > 0 and start_info.final != 0 and rng.uintLessThan(u8, 100) < opts.mc_mix) {
+        _ = forward(net, start_info.drawn, &cache);
+        trainStep(net, &cache, start_info.drawn, mcTarget(start_info), lr, opts, &trace);
+    }
     // n-step returns over the start-mix trainer (#438). `n = 0/1` never touches the window, so every
     // older seed stays bit-identical; `n > 1` trains a step once `n` of its successors' rewards are in.
     const nstep = opts.nstep;
@@ -6008,7 +6453,7 @@ pub fn trainGameTailHeadOpts(tail: *TailHead, rng: std.Random, lr: f64, diag: ?*
     try validateOptions(opts);
     const start = gameStartTime(opts.game_time_limit_ns);
     const value: Value = .{ .tail_head = tail };
-    var state = trainingStartState(rng, opts);
+    var state = trainingStartState(rng, opts, null);
     var pending: ?Pick = null;
     var moves: u32 = 0;
     while (true) {
@@ -6048,7 +6493,16 @@ pub fn trainingSeed(seed: u64, index: usize) u64 {
     return seed +% @as(u64, @intCast(index));
 }
 
-const BatchGameCtx = struct { net: *const Net, seed: u64, first_game: usize, lr: f64, want_diag: bool, opts: Options };
+const BatchGameCtx = struct {
+    net: *const Net,
+    seed: u64,
+    first_game: usize,
+    lr: f64,
+    want_diag: bool,
+    opts: Options,
+    /// One class per game in the batch when the quota is on (#415); unused otherwise.
+    classes: [parallel.max_threads]StartBand = @splat(.opening),
+};
 
 const BatchGame = struct {
     net: Net,
@@ -6064,13 +6518,71 @@ fn runBatchGame(ctx: BatchGameCtx, i: usize) BatchGame {
     const game = ctx.first_game + i;
     var result: BatchGame = .{ .net = ctx.net.*, .score = 0, .moves = 0 };
     var rng = std.Random.DefaultPrng.init(trainingSeed(ctx.seed, game));
-    const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, ctx.opts);
+    var game_opts = ctx.opts;
+    if (game_opts.start_quota) game_opts.start_class = ctx.classes[i];
+    const trained = trainGameOptsUnchecked(&result.net, rng.random(), ctx.lr, if (ctx.want_diag) &result.diag else null, game_opts);
     result.score = trained.score;
     result.moves = trained.moves;
     result.capped = trained.capped;
     result.timed_out = trained.timed_out;
     result.max_tile = trained.max_tile;
     return result;
+}
+
+/// One start class per game in `[first_game, first_game + games)` (#415). Counts are the running
+/// difference of the cumulative share, so the remainder rotates across batches instead of piling up in
+/// every one: at 30% with batches of 6 a batch carries 1 or 2 non-opening starts and the run as a whole
+/// keeps exactly 30%. The risk band comes first, then the shallow pool, then openings; within a batch the
+/// classes are spread by stride so no thread's games are the ones that always carry the pool starts.
+fn quotaPlan(first_game: usize, games: usize, opts: Options) [parallel.max_threads]StartBand {
+    var plan: [parallel.max_threads]StartBand = @splat(.opening);
+    const risk_permille: usize = @as(usize, opts.restart_percent) * 10 + @as(usize, @intFromBool(opts.restart)) * 1000;
+    const shallow_permille: usize = @as(usize, opts.shallow_percent) * 10;
+    const risk_total = cumShare(first_game + games, risk_permille) - cumShare(first_game, risk_permille);
+    const shallow_total = cumShare(first_game + games, shallow_permille) - cumShare(first_game, shallow_permille);
+    // The batch size is fixed, so the rotation has to live in which slot carries the class: slot `i`
+    // takes absolute position `i + first_game`, so successive batches put the pool starts on other
+    // threads while every batch keeps its exact count.
+    for (0..games) |i| {
+        const p = (i + first_game) % games;
+        plan[i] = if (p < risk_total) .risk else if (p < risk_total + shallow_total) .shallow else .opening;
+    }
+    return plan;
+}
+
+/// `round`-free cumulative share: the count in `[first, first + games)` when every game up to `n` has
+/// `permille` of a class.
+fn cumShare(n: usize, permille: usize) usize {
+    return n * permille / 1000;
+}
+
+test "the start quota pins exact per-batch counts and rotates the remainder (#415)" {
+    // 30% over batches of 8: the cumulative share is 2.4 per batch, so batches carry 2 or 3 pool starts
+    // and three batches carry exactly 7 (floor of 24 * 30%), not 0..8 per batch.
+    var opts: Options = .{ .shallow_percent = 30 };
+    var total: usize = 0;
+    for (0..3) |batch| {
+        const plan = quotaPlan(batch * 8, 8, opts);
+        var pool: usize = 0;
+        for (plan[0..8]) |class| pool += @intFromBool(class != .opening);
+        try std.testing.expect(pool == 2 or pool == 3);
+        total += pool;
+    }
+    try std.testing.expectEqual(@as(usize, 7), total);
+    // A risk share is folded into the same plan: 25% risk + 25% pool over a batch of 8 is 2 + 2.
+    opts = .{ .restart_percent = 25, .shallow_percent = 25 };
+    const plan = quotaPlan(0, 8, opts);
+    var risk: usize = 0;
+    var shallow: usize = 0;
+    for (plan[0..8]) |class| {
+        risk += @intFromBool(class == .risk);
+        shallow += @intFromBool(class == .shallow);
+    }
+    try std.testing.expectEqual(@as(usize, 2), risk);
+    try std.testing.expectEqual(@as(usize, 2), shallow);
+    // Off is the shipped draw: no class is pinned, so `trainingStartState` reads the same rng.
+    try std.testing.expect(!opts.start_quota);
+    try std.testing.expect(opts.start_class == null);
 }
 
 /// What a batch reports back to the CLI: the score of the last game (the historical return of
@@ -6126,6 +6638,8 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
     std.debug.assert(games >= 1 and games <= parallel.max_threads);
     // the priority buffer is cross-game state shared by pointer: batching it would be a data race
     std.debug.assert(opts.priority == null);
+    std.debug.assert(opts.per_move_adam == null);
+    std.debug.assert(opts.temporal_coherence == null);
     // The batch copies live on the heap: a `-Dline-head` Net carries a 512 KiB table and eight of
     // them on the main stack overflow macOS's 8 MiB stack.
     const units = std.heap.page_allocator.alloc(BatchGame, games) catch @panic("out of memory");
@@ -6143,6 +6657,7 @@ pub fn trainBatchOpts(net: *Net, seed: u64, first_game: usize, games: usize, lr:
         .lr = lr,
         .want_diag = diag != null,
         .opts = thread_opts,
+        .classes = if (thread_opts.start_quota) quotaPlan(first_game, games, thread_opts) else @splat(.opening),
     }, runBatchGame);
 
     var moves: u64 = 0;
@@ -7025,8 +7540,9 @@ pub fn fillPairLut(table: []f32, net: *const Net32) void {
     }
 }
 
-/// The search's own table for the shipped net: filled once and left installed, so every f32 leaf
-/// reads it. Referenced only by `-Dnn-f32` builds, so f64-only builds (wasm) do not carry the 1 MiB.
+/// The search's own table (#422): filled once from the shipped net and left installed, so every f32
+/// leaf reads it. It is static, so a `-Dnn-pair-lut=false` build does not carry the 1 MiB at all.
+pub const pair_lut = width.pair_lut;
 var pair_lut_static: [pair_lut_floats]f32 = undefined;
 pub fn installPairLut(net: *const Net32) void {
     fillPairLut(&pair_lut_static, net);
@@ -7069,6 +7585,58 @@ fn pairLevel(board: Board, pair: usize) usize {
     const a = board[(2 * pair) / core.BoardSize][(2 * pair) % core.BoardSize];
     const b = board[(2 * pair + 1) / core.BoardSize][(2 * pair + 1) % core.BoardSize];
     return levelOf(a) | (levelOf(b) << 4);
+}
+
+/// (#429) Two leaves per call: the first layers of two boards share one loop, each board keeping its
+/// own four accumulators, so the two boards' weight rows interleave and the pipeline has twice the
+/// independent work per iteration. Every per-board operation is the one `layer1LeafF32Into` performs,
+/// in the same order, so the pair equals two separate leaves to the last rounding — the only question
+/// is whether the added independent work covers the loop's latency.
+pub fn forwardLeafF32Pair(net: *const Net32, board_a: Board, board_b: Board) [2]f64 {
+    @setFloatMode(.optimized);
+    const V = @Vector(4, f32);
+    const rows_per_lane = core.BoardCellCount / 4;
+    var rows_a: [core.BoardCellCount]usize = undefined;
+    var rows_b: [core.BoardCellCount]usize = undefined;
+    for (0..core.BoardCellCount) |cell| {
+        const row = cell / core.BoardSize;
+        const col = cell % core.BoardSize;
+        rows_a[cell] = cell * levels + levelOf(board_a[row][col]);
+        rows_b[cell] = cell * levels + levelOf(board_b[row][col]);
+    }
+    var a1_a: [h1_size]f32 = undefined;
+    var a1_b: [h1_size]f32 = undefined;
+    for (0..h1_size / 4) |chunk| {
+        const c = chunk * 4;
+        var acc_a: [4]V = .{ net.b1[c..][0..4].*, @splat(0), @splat(0), @splat(0) };
+        var acc_b: [4]V = acc_a;
+        inline for (0..rows_per_lane) |k| {
+            inline for (0..4) |lane| {
+                const row = k + rows_per_lane * lane;
+                acc_a[lane] += @as(V, net.w1[rows_a[row]][c..][0..4].*);
+                acc_b[lane] += @as(V, net.w1[rows_b[row]][c..][0..4].*);
+            }
+        }
+        const z_a = (acc_a[0] + acc_a[1]) + (acc_a[2] + acc_a[3]);
+        const z_b = (acc_b[0] + acc_b[1]) + (acc_b[2] + acc_b[3]);
+        a1_a[c..][0..4].* = @max(z_a, @as(V, @splat(0)));
+        a1_b[c..][0..4].* = @max(z_b, @as(V, @splat(0)));
+    }
+    var out_a: f32 = layer2LeafF32Head(net, &a1_a, &net.w3, net.b3);
+    var out_b: f32 = layer2LeafF32Head(net, &a1_b, &net.w3, net.b3);
+    if (comptime line_head) {
+        out_a += lineSumF32(net, board_a);
+        out_b += lineSumF32(net, board_b);
+    }
+    if (comptime corner_head) {
+        out_a += cornerSumF32(net, board_a);
+        out_b += cornerSumF32(net, board_b);
+    }
+    if (comptime block_head) {
+        out_a += blockSumF32(net, board_a);
+        out_b += blockSumF32(net, board_b);
+    }
+    return .{ out_a, out_b };
 }
 
 /// `forwardLeafF32` with the second layer laid out either four outputs at a time (`batched`) or
@@ -7235,6 +7803,26 @@ test "SIMD input forward matches scalar with shipped weights (#317)" {
         // the first layer is lane-independent and stays bit-identical; only the dot reassociates
         try std.testing.expectEqualSlices(f64, &scalar.z1, &vector.z1);
         for (scalar.z2, vector.z2) |x, y| try expectClose(x, y);
+    }
+}
+
+test "a paired f32 leaf equals two separate leaves (#429)" {
+    if (h1_size != 128 or h2_size != 32 or feature_count != 0) return error.SkipZigTest;
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    setPairLutTable(null);
+    var prng = std.Random.DefaultPrng.init(4290);
+    var cache: Cache = .{};
+    for (0..256) |_| {
+        var boards: [2]Board = undefined;
+        for (&boards) |*board| for (board) |*row| for (row) |*tile| {
+            const level = prng.random().uintLessThan(u5, 17);
+            tile.* = if (level == 0) 0 else @as(u32, 1) << level;
+        };
+        const pair = forwardLeafF32Pair(&net32, boards[0], boards[1]);
+        // The pair repeats each board's own summation order, so it is bit-identical, not merely close.
+        try std.testing.expectEqual(forwardLeafF32(&net32, boards[0], &cache), pair[0]);
+        try std.testing.expectEqual(forwardLeafF32(&net32, boards[1], &cache), pair[1]);
     }
 }
 
@@ -9007,7 +9595,7 @@ test "risk Dump accepts reachable low-space 2048 4096 and 8192 checkpoints" {
     @memset(&seen, false);
     var prng = std.Random.DefaultPrng.init(392);
     for (0..128) |_| {
-        const board = dump.drawRisk(prng.random());
+        const board = dump.drawRisk(prng.random(), null);
         seen[riskBucket(board).?] = true;
     }
     try std.testing.expectEqual([_]bool{ true, true, true }, seen);
@@ -9158,11 +9746,11 @@ test "shallow Dump draws only its own class and stays disjoint from the risk poo
 
     var prng = std.Random.DefaultPrng.init(4100);
     for (0..64) |_| {
-        const drawn = dump.drawShallow(prng.random());
+        const drawn = dump.drawShallow(prng.random(), null);
         try std.testing.expect(isShallowStart(drawn));
         try std.testing.expectEqual(shallow_board, drawn);
     }
-    for (0..64) |_| try std.testing.expectEqual(risk_board, dump.drawRisk(prng.random()));
+    for (0..64) |_| try std.testing.expectEqual(risk_board, dump.drawRisk(prng.random(), null));
     try std.testing.expectEqual(@as(u64, 128), dump.draws.load(.monotonic));
 }
 
@@ -9232,7 +9820,7 @@ test "mid checkpoints get their own slots and mix into the shallow draw" {
     var shallow_hits: usize = 0;
     var mid_hits: usize = 0;
     for (0..64) |_| {
-        const drawn = dump.drawShallow(prng.random());
+        const drawn = dump.drawShallow(prng.random(), null);
         if (isMidStart(drawn)) mid_hits += 1 else shallow_hits += 1;
         try std.testing.expect(isMidStart(drawn) or isShallowStart(drawn));
     }
@@ -9291,12 +9879,12 @@ test "shallow starts are opt-in and the off path keeps the rng stream" {
     var disabled = std.Random.DefaultPrng.init(77);
     var shallow_rng = std.Random.DefaultPrng.init(77);
     for (0..32) |_| {
-        const expected = trainingStartState(base.random(), plain);
-        const dropped = trainingStartState(disabled.random(), off);
+        const expected = trainingStartState(base.random(), plain, null);
+        const dropped = trainingStartState(disabled.random(), off, null);
         try std.testing.expectEqual(expected.board, dropped.board);
         try std.testing.expectEqual(expected.score, dropped.score);
         // One spawn never raises the max tile, so a shallow start stays below 2048 but is not an opening.
-        const started = trainingStartState(shallow_rng.random(), on);
+        const started = trainingStartState(shallow_rng.random(), on, null);
         const max = core.maxTile(started.board);
         try std.testing.expect(max >= 512 and max < 2048);
     }
@@ -9316,7 +9904,7 @@ test "mixed starts split one draw into risk then shallow then opening" {
     var opening: usize = 0;
     var prng = std.Random.DefaultPrng.init(4242);
     for (0..games) |_| {
-        const max = core.maxTile(trainingStartState(prng.random(), opts).board);
+        const max = core.maxTile(trainingStartState(prng.random(), opts, null).board);
         if (max >= 2048) {
             risk += 1;
         } else if (max >= 512) {
@@ -9366,7 +9954,7 @@ test "the start census does not move the start stream (#414)" {
     var expected: [64]Board = undefined;
     var quiet = std.Random.DefaultPrng.init(99);
     start_stats = false;
-    for (&expected) |*board| board.* = trainingStartState(quiet.random(), opts).board;
+    for (&expected) |*board| board.* = trainingStartState(quiet.random(), opts, null).board;
     start_stats = true;
     defer {
         start_stats = false;
@@ -9374,7 +9962,7 @@ test "the start census does not move the start stream (#414)" {
     }
     resetStartStats();
     var counted = std.Random.DefaultPrng.init(99);
-    for (expected) |board| try std.testing.expectEqual(board, trainingStartState(counted.random(), opts).board);
+    for (expected) |board| try std.testing.expectEqual(board, trainingStartState(counted.random(), opts, null).board);
     try std.testing.expectEqual(@as(u64, 64), startTotal());
     // The 70/30 split files into the three non-opening bands and nothing is left uncounted.
     try std.testing.expectEqual(@as(u64, 0), startBandTotal(.opening));
@@ -9398,7 +9986,7 @@ test "the deep-draw counters separate a redraw from the fallback (#414)" {
     var prng = std.Random.DefaultPrng.init(5);
     // The pool holds no board above 2048, so every draw exhausts the tries and falls back: one start,
     // eight redraws, one fallback, and the run still begins instead of looping.
-    _ = buffer.drawRisk(prng.random());
+    _ = buffer.drawRisk(prng.random(), null);
     try std.testing.expectEqual(@as(u64, 1), start_risk_draws.load(.monotonic));
     try std.testing.expectEqual(@as(u64, risk_min_tries), start_risk_redraws.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), start_risk_fallbacks.load(.monotonic));
@@ -9670,8 +10258,8 @@ test "restart starts on a stored deep board with one fresh spawn, deterministica
 
     var rng_a = std.Random.DefaultPrng.init(5);
     var rng_b = std.Random.DefaultPrng.init(5);
-    const a = restartState(rng_a.random(), &dump, false);
-    const b = restartState(rng_b.random(), &dump, false);
+    const a = restartState(rng_a.random(), &dump, false, null);
+    const b = restartState(rng_b.random(), &dump, false, null);
     try std.testing.expectEqual(@as(u32, 0), a.score); // the dump has no score, only deltas matter
     try std.testing.expectEqual(a.board, b.board); // same seed -> same spawn
     try std.testing.expectEqual(@as(u64, 2), dump.draws.load(.monotonic));
@@ -9783,6 +10371,46 @@ test "priority sampling gives the uniform share plus the |err|^alpha share" {
     try std.testing.expectApproxEqAbs(expected, share, 0.01);
 }
 
+test "the start-mix trainer feeds the priority buffer, and off stays the shipped path (#438)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 8192;
+    board[0][1] = 4096;
+    board[0][2] = 2048;
+    board[0][3] = 1024;
+    board[1][0] = 512;
+    board[1][1] = 256;
+    board[1][2] = 128;
+    board[1][3] = 64;
+    board[2][0] = 32;
+    board[2][1] = 16;
+    board[2][2] = 8;
+    dump.offerRisk(board, 0);
+
+    const mix: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump };
+    var buffer: Priority = .{};
+    var with_replay: Options = mix;
+    with_replay.priority = &buffer;
+
+    var off_a: Net = std.mem.zeroes(Net);
+    var off_b: Net = std.mem.zeroes(Net);
+    var on: Net = std.mem.zeroes(Net);
+    var rng_a = std.Random.DefaultPrng.init(438);
+    var rng_b = std.Random.DefaultPrng.init(438);
+    var rng_on = std.Random.DefaultPrng.init(438);
+    _ = try trainGameOpts(&off_a, rng_a.random(), 0.003, null, mix);
+    _ = try trainGameOpts(&off_b, rng_b.random(), 0.003, null, mix);
+    const played = try trainGameOpts(&on, rng_on.random(), 0.003, null, with_replay);
+
+    try std.testing.expect(played.moves > 0);
+    // The mix game pushes one entry per update, so the buffer the sampler reads is the mix's own stream.
+    try std.testing.expect(buffer.len > 0);
+    // Off is the shipped path: the same seed trains the same weights it always did.
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&off_a), std.mem.asBytes(&off_b));
+    // On, the `m` extra updates at the end of the game move the weights off the plain mix's.
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&on), std.mem.asBytes(&off_a)));
+}
+
 /// Board with exactly `empties` empty cells (zeros first), for the midgame sampler tests.
 pub fn boardWithEmpties(empties: usize) Board {
     var b: Board = undefined;
@@ -9865,6 +10493,324 @@ test "midmix sampling falls back to the whole buffer when no 4..7 entry exists" 
     var hits: [6]usize = @splat(0);
     for (0..6000) |_| hits[pr.sampleMidmix(rng.random())] += 1;
     for (hits) |h| try std.testing.expect(h > 0);
+}
+
+test "temporal coherence scales a weight's step by |E| / A, and by 0 before it ever moved (#439)" {
+    try std.testing.expectEqual(@as(f64, 0), TemporalCoherence.scaleOf(0, 0));
+    try std.testing.expectEqual(@as(f64, 1), TemporalCoherence.scaleOf(2, 2));
+    try std.testing.expectEqual(@as(f64, 1), TemporalCoherence.scaleOf(-3, 3));
+    try std.testing.expectEqual(@as(f64, 0), TemporalCoherence.scaleOf(0, 2));
+    try std.testing.expectEqual(@as(f64, 0.5), TemporalCoherence.scaleOf(1, 2));
+    try std.testing.expectEqual(@as(f64, 0.25), TemporalCoherence.scaleOf(-1, 4));
+}
+
+test "the first step under temporal coherence moves nothing and the second is the plain step (#439)" {
+    var init_rng = std.Random.DefaultPrng.init(439);
+    const base = Net.init(init_rng.random());
+    var cache: Cache = .{};
+    _ = forward(&base, sample_board, &cache);
+
+    var state = try TemporalCoherence.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+    var tc = base;
+    trainCappedTc(&tc, &cache, 1.0, 1.0, 0, &state);
+    // Every scale was 0, so the net is where it started and the step is recorded instead.
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&base), std.mem.asBytes(&tc));
+    var moved: usize = 0;
+    for (state.absolute) |a| {
+        if (a != 0) moved += 1;
+    }
+    try std.testing.expect(moved > 0);
+    // A weight that moved once has |E| == A, so its next step lands in full: the plain step, bit for bit.
+    var plain = tc;
+    train(&plain, &cache, 1.0, 1.0);
+    trainCappedTc(&tc, &cache, 1.0, 1.0, 0, &state);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plain), std.mem.asBytes(&tc));
+}
+
+test "a game under temporal coherence stays finite and replays from its seed (#439)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 8192;
+    board[0][1] = 4096;
+    board[0][2] = 2048;
+    board[0][3] = 1024;
+    board[1][0] = 512;
+    board[1][1] = 256;
+    board[1][2] = 128;
+    board[1][3] = 64;
+    board[2][0] = 32;
+    board[2][1] = 16;
+    board[2][2] = 8;
+    dump.offerRisk(board, 0);
+
+    var state_a = try TemporalCoherence.init(std.testing.allocator);
+    defer state_a.deinit(std.testing.allocator);
+    var state_b = try TemporalCoherence.init(std.testing.allocator);
+    defer state_b.deinit(std.testing.allocator);
+    var net_a: Net = std.mem.zeroes(Net);
+    var net_b: Net = std.mem.zeroes(Net);
+    var rng_a = std.Random.DefaultPrng.init(439);
+    var rng_b = std.Random.DefaultPrng.init(439);
+    const opts_a: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .temporal_coherence = &state_a };
+    const opts_b: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .temporal_coherence = &state_b };
+    const played = try trainGameOpts(&net_a, rng_a.random(), 0.003, null, opts_a);
+    _ = try trainGameOpts(&net_b, rng_b.random(), 0.003, null, opts_b);
+    try std.testing.expect(played.moves > 0);
+    try std.testing.expect(weightsFinite(&net_a));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
+}
+
+test "per-move Adam's moments match a dense Adam, and an untouched weight never moves (#430)" {
+    var init_rng = std.Random.DefaultPrng.init(430);
+    var net = Net.init(init_rng.random());
+    var cache: Cache = .{};
+    _ = forward(&net, sample_board, &cache);
+
+    var state = try PerMoveAdam.init(std.testing.allocator, 1e-3);
+    defer state.deinit(std.testing.allocator);
+    const dense_m = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_m);
+    const dense_v = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_v);
+    @memset(dense_m, 0);
+    @memset(dense_v, 0);
+
+    const lr = 0.01;
+    const prev_m = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(prev_m);
+    const prev_v = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(prev_v);
+    for (0..4) |step| {
+        _ = forward(&net, sample_board, &cache);
+        const before = net;
+        @memcpy(prev_m, state.m);
+        @memcpy(prev_v, state.v);
+        state.save(&net, cache.rows);
+        trainCappedInner(&net, &cache, 1.0 + @as(f64, @floatFromInt(step)), lr, 0);
+        // The dense reference sees every weight's gradient, zero where the plain step did not move it.
+        for (0..weight_count) |k| {
+            const g = -(flatConst(&net)[k] - flatConst(&before)[k]) / lr;
+            dense_m[k] = PerMoveAdam.beta1 * dense_m[k] + (1 - PerMoveAdam.beta1) * g;
+            dense_v[k] = PerMoveAdam.beta2 * dense_v[k] + (1 - PerMoveAdam.beta2) * g * g;
+        }
+        state.apply(&net, lr);
+        var touched: usize = 0;
+        for (0..weight_count) |k| {
+            if (state.last[k] == state.steps) {
+                // A weight this update moved carries the decay of every step since its last one, so its
+                // moments are the dense Adam's.
+                touched += 1;
+                try std.testing.expectApproxEqAbs(dense_m[k], state.m[k], 1e-12);
+                try std.testing.expectApproxEqAbs(dense_v[k], state.v[k], 1e-12);
+            } else {
+                // A weight with no gradient keeps its moments and its value until an update moves it.
+                try std.testing.expectEqual(prev_m[k], state.m[k]);
+                try std.testing.expectEqual(prev_v[k], state.v[k]);
+                try std.testing.expectEqual(flatConst(&before)[k], flatConst(&net)[k]);
+            }
+        }
+        try std.testing.expect(touched > 0);
+        // A `w1` row the board's tiles do not touch is one of the weights that never moves.
+        const untouched = blockOf("w1").offset + (0 * levels + 1) * h1_size;
+        try std.testing.expectEqual(@as(u32, 0), state.last[untouched]);
+    }
+}
+
+test "a game under per-move Adam stays finite and replays from its seed (#430)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(0));
+    board[0][0] = 8192;
+    board[0][1] = 4096;
+    board[0][2] = 2048;
+    board[0][3] = 1024;
+    board[1][0] = 512;
+    board[1][1] = 256;
+    board[1][2] = 128;
+    board[1][3] = 64;
+    board[2][0] = 32;
+    board[2][1] = 16;
+    board[2][2] = 8;
+    dump.offerRisk(board, 0);
+
+    var state_a = try PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state_a.deinit(std.testing.allocator);
+    var state_b = try PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state_b.deinit(std.testing.allocator);
+    var net_a: Net = std.mem.zeroes(Net);
+    var net_b: Net = std.mem.zeroes(Net);
+    var rng_a = std.Random.DefaultPrng.init(430);
+    var rng_b = std.Random.DefaultPrng.init(430);
+    const opts_a: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .per_move_adam = &state_a };
+    const opts_b: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump, .per_move_adam = &state_b };
+    const played = try trainGameOpts(&net_a, rng_a.random(), 0.003, null, opts_a);
+    _ = try trainGameOpts(&net_b, rng_b.random(), 0.003, null, opts_b);
+    try std.testing.expect(played.moves > 0);
+    try std.testing.expect(weightsFinite(&net_a));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
+}
+
+test "per-move Adam is refused with a normalized target or a lambda trace (#430)" {
+    var state = try PerMoveAdam.init(std.testing.allocator, 1e-4);
+    defer state.deinit(std.testing.allocator);
+    var popart_state: PopArtState = .{};
+    try validateOptions(.{ .per_move_adam = &state });
+    try std.testing.expectError(error.PerMoveAdamNeedsPlainStep, validateOptions(.{ .per_move_adam = &state, .popart = &popart_state }));
+    try std.testing.expectError(error.PerMoveAdamNeedsPlainStep, validateOptions(.{ .per_move_adam = &state, .lambda = 0.7 }));
+}
+
+test "endGame writes a game's final score onto the entries it recorded (#417)" {
+    var dump: Dump = .{};
+    var first: Board = @splat(@splat(2));
+    first[0][0] = dump_min_tile;
+    first[3][3] = 0;
+    dump.offer(first, 1_000);
+    dump.endGame(150_000);
+    try std.testing.expectEqual(@as(u32, 150_000), dump.final[0]);
+
+    var second: Board = @splat(@splat(2));
+    second[0][0] = dump_min_tile;
+    second[2][2] = 0;
+    dump.offer(second, 2_000);
+    // The second game's entries are not the first game's, so they carry no final score yet.
+    try std.testing.expectEqual(@as(u32, 0), dump.final[1]);
+    dump.endGame(180_000);
+    try std.testing.expectEqual(@as(u32, 150_000), dump.final[0]);
+    try std.testing.expectEqual(@as(u32, 180_000), dump.final[1]);
+
+    // A mid-depth board of the third game gets that game's score in its own array.
+    var shallow: Board = @splat(@splat(0));
+    shallow[0][0] = 512;
+    shallow[0][1] = 256;
+    shallow[0][2] = 128;
+    dump.offerShallow(shallow, 3_000);
+    dump.endGame(120_000);
+    try std.testing.expectEqual(@as(usize, 1), dump.shallow_count);
+    try std.testing.expectEqual(@as(u32, 120_000), dump.shallow_final[0]);
+}
+
+test "the final-score sidecar round trips, and a sidecar of another pool is ignored (#417)" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/pool.dmp", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(2));
+    board[0][0] = dump_min_tile;
+    board[3][3] = 0;
+    dump.offer(board, 1_000);
+    dump.endGame(150_000);
+    try dump.save(io, std.testing.allocator, path);
+
+    var loaded: Dump = .{};
+    try loaded.load(io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(u32, 150_000), loaded.final[0]);
+    try std.testing.expectEqual(@as(u32, 1_000), loaded.banked[0]);
+
+    // A pool with another entry count reads the same sidecar as zero, not as a shifted score.
+    var other: Dump = .{};
+    other.len = 2;
+    other.loadFinal(io, std.testing.allocator, path);
+    try std.testing.expectEqual(@as(u32, 0), other.final[0]);
+    try std.testing.expectEqual(@as(u32, 0), other.final[1]);
+}
+
+test "a pool draw reports the banked and final scores of the board it returned (#417)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 8192;
+    board[3][3] = 0;
+    dump.offerRisk(board, 40_000);
+    dump.endGame(150_000);
+
+    var rng = std.Random.DefaultPrng.init(417);
+    var info: DrawInfo = .{};
+    const drawn = dump.drawRisk(rng.random(), &info);
+    try std.testing.expectEqual(board, drawn);
+    try std.testing.expectEqual(board, info.drawn);
+    try std.testing.expectEqual(@as(u32, 40_000), info.banked);
+    try std.testing.expectEqual(@as(u32, 150_000), info.final);
+    // 110,000 points of return in `reward_scale` units, and 0 for a pool with no final score.
+    try std.testing.expectEqual(@as(f64, 110), mcTarget(info));
+    try std.testing.expectEqual(@as(f64, 0), mcTarget(.{}));
+
+    // The default path draws the same board and reports nothing.
+    var plain = std.Random.DefaultPrng.init(417);
+    try std.testing.expectEqual(board, dump.drawRisk(plain.random(), null));
+}
+
+test "the Monte-Carlo mix moves the drawn start and stays reproducible (#417)" {
+    var dump: Dump = .{};
+    var board: Board = @splat(@splat(2));
+    board[0][0] = 8192;
+    board[3][3] = 0;
+    dump.offerRisk(board, 40_000);
+    dump.endGame(150_000);
+
+    const base: Options = .{ .restart_percent = 100, .risk_restart = true, .dump = &dump };
+    var mixed: Options = base;
+    mixed.mc_mix = 100;
+
+    var off: Net = std.mem.zeroes(Net);
+    var on: Net = std.mem.zeroes(Net);
+    var again: Net = std.mem.zeroes(Net);
+    var rng_off = std.Random.DefaultPrng.init(417);
+    var rng_on = std.Random.DefaultPrng.init(417);
+    var rng_again = std.Random.DefaultPrng.init(417);
+    _ = try trainGameOpts(&off, rng_off.random(), 0.003, null, base);
+    const played = try trainGameOpts(&on, rng_on.random(), 0.003, null, mixed);
+    _ = try trainGameOpts(&again, rng_again.random(), 0.003, null, mixed);
+    try std.testing.expect(played.moves > 0);
+    try std.testing.expect(weightsFinite(&on));
+    // The mix is one extra update on the drawn board, so the weights leave the plain run's...
+    try std.testing.expect(!std.mem.eql(u8, std.mem.asBytes(&on), std.mem.asBytes(&off)));
+    // ...and the same seed reproduces it.
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&on), std.mem.asBytes(&again));
+}
+
+test "the touched-weights pass matches a full scan of the net (#502)" {
+    var init_rng = std.Random.DefaultPrng.init(502);
+    const base = Net.init(init_rng.random());
+    var net_a = base;
+    var net_b = base;
+    var cache_a: Cache = .{};
+    var cache_b: Cache = .{};
+
+    var state = try TemporalCoherence.init(std.testing.allocator);
+    defer state.deinit(std.testing.allocator);
+    const dense_signed = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_signed);
+    const dense_absolute = try std.testing.allocator.alloc(f64, weight_count);
+    defer std.testing.allocator.free(dense_absolute);
+    @memset(dense_signed, 0);
+    @memset(dense_absolute, 0);
+
+    for (0..4) |step| {
+        _ = forward(&net_a, sample_board, &cache_a);
+        _ = forward(&net_b, sample_board, &cache_b);
+        const before = net_b;
+        state.save(&net_a, cache_a.rows);
+        trainCappedInner(&net_a, &cache_a, 1.0 + @as(f64, @floatFromInt(step)), 0.01, 0);
+        trainCappedInner(&net_b, &cache_b, 1.0 + @as(f64, @floatFromInt(step)), 0.01, 0);
+        // The reference scans every weight, including the `w1` rows this board never touches.
+        for (flat(&net_b), flatConst(&before), dense_signed, dense_absolute) |*w, start, *e, *a| {
+            const delta = w.* - start;
+            const scale = TemporalCoherence.scaleOf(e.*, a.*);
+            if (scale != 1) w.* = start + delta * scale;
+            e.* += delta;
+            a.* += @abs(delta);
+        }
+        state.apply(&net_a);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&net_a), std.mem.asBytes(&net_b));
+        for (0..weight_count) |k| {
+            try std.testing.expectEqual(dense_signed[k], state.signed[k]);
+            try std.testing.expectEqual(dense_absolute[k], state.absolute[k]);
+        }
+    }
 }
 
 test "clamp bounds the TD target (#234)" {
@@ -11391,6 +12337,9 @@ test "PopArt refuses mixed training variants and stays opt-in (#289)" {
     try std.testing.expectError(error.PopArtRequiresPlainTd1, validateOptions(.{ .popart = &state, .adam = adam }));
     // a search-only field (the spawn sampler) is inert on this path, so it is refused, not ignored
     try std.testing.expectError(error.PopArtRequiresPlainTd1, validateOptions(.{ .popart = &state, .sample = 2 }));
+    // (#437) `search2` is the one other target PopArt normalizes; anything else on top of it is still refused.
+    try validateOptions(.{ .popart = &state, .target = .search2 });
+    try std.testing.expectError(error.PopArtRequiresPlainTd1, validateOptions(.{ .popart = &state, .target = .search2, .clamp = 200 }));
     // Per-game safety bounds do not alter an update, and stay allowed with PopArt.
     try validateOptions(.{ .popart = &state, .move_cap = 500, .game_time_limit_ns = 0 });
     try std.testing.expectError(error.PopArtRequiresPlainTd1, validateBatchOptions(.{ .popart = &state }));
@@ -11678,12 +12627,12 @@ test "drawRisk refuses deep starts below the requested tile (#486)" {
     defer risk_min_tile = 0;
     var saw_low = false;
     for (0..64) |_| {
-        if (core.maxTile(buffer.drawRisk(rng)) == 4096) saw_low = true;
+        if (core.maxTile(buffer.drawRisk(rng, null)) == 4096) saw_low = true;
     }
     try std.testing.expect(saw_low);
     risk_min_tile = 8192;
     for (0..64) |_| {
-        try std.testing.expectEqual(@as(core.Tile, 8192), core.maxTile(buffer.drawRisk(rng)));
+        try std.testing.expectEqual(@as(core.Tile, 8192), core.maxTile(buffer.drawRisk(rng, null)));
     }
 }
 
@@ -11712,12 +12661,12 @@ test "drawShallow takes the half weights and never draws a zero half (#483)" {
 
     shallow_half_weights = .{ 1, 0 };
     for (0..64) |_| {
-        const drawn = buffer.drawShallow(prng.random());
+        const drawn = buffer.drawShallow(prng.random(), null);
         try std.testing.expectEqual(@as(core.Tile, 512), drawn[0][0]);
     }
     shallow_half_weights = .{ 0, 1 };
     for (0..64) |_| {
-        const drawn = buffer.drawShallow(prng.random());
+        const drawn = buffer.drawShallow(prng.random(), null);
         try std.testing.expectEqual(@as(core.Tile, 1024), drawn[0][0]);
     }
     // `1,1` keeps the historical single draw over both halves.
@@ -11725,7 +12674,7 @@ test "drawShallow takes the half weights and never draws a zero half (#483)" {
     var seen_shallow = false;
     var seen_mid = false;
     for (0..64) |_| {
-        const drawn = buffer.drawShallow(prng.random());
+        const drawn = buffer.drawShallow(prng.random(), null);
         if (drawn[0][0] == 512) seen_shallow = true else seen_mid = true;
     }
     try std.testing.expect(seen_shallow and seen_mid);

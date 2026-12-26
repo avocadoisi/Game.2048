@@ -55,7 +55,7 @@ zig build run -- help
 | 行テーブル | 512 KiB | `src/core.zig` の `row_table`（1 行のマージを引く 65,536 エントリ）。wasm の静的データの大半 |
 | n-tuple 表 | 64.6 MiB | wasm には入れない（native の API 専用） |
 
-ブラウザへ配るのは HTML、wasm、worker 用の JavaScript モジュール 2 ファイル。NN 重みも
+ブラウザへ配るのは HTML、wasm、JavaScript モジュール 3 ファイル（worker 用 2 つと盤面描画用の `board-view.mjs`）。NN 重みも
 wasm に含まれるため、他の外部アセットは要らない。実測（ReleaseFast、V8 上の wasm、1 手あたり）は `nn2` が
 9〜14 ms、`nn3` が序盤 0.3〜0.4 s / 盤面が詰まる終盤 4〜80 ms。`nn3` は 1 手ごとにメイン
 スレッドを掴むので、遅くして眺めたいときだけ速度を選ぶ（既定は遅延なし）。

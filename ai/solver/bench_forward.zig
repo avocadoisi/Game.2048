@@ -72,6 +72,35 @@ pub fn main(init: std.process.Init) !void {
         }
         const row_ns = row_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
         std.debug.print("leafl32_rows: {d} iterations, {d:.2} ns/call, sum={d:.6}\n", .{ iterations, @as(f64, @floatFromInt(row_ns)) / @as(f64, @floatFromInt(iterations)), sum });
+        // (#429) Two boards per call, reported per leaf so the pair of lines compares directly: the
+        // status quo is two `leafl32` calls in one loop iteration, the experiment is one call whose
+        // two first layers interleave. If batching is worth anything, `leafl32_pair` is the win.
+        {
+            var pair_board = board;
+            var touch_a: f64 = 0;
+            var touch_b: f64 = 0;
+            const batch_start = std.Io.Clock.awake.now(init.io);
+            for (0..iterations) |i| {
+                board[3][3] = @as(u32, 2) << @as(u5, @intCast(i % 12));
+                pair_board[0][0] = @as(u32, 2) << @as(u5, @intCast((i + 5) % 12));
+                touch_a += nn.forwardLeafF32(&net32, board, &cache);
+                touch_b += nn.forwardLeafF32(&net32, pair_board, &cache);
+            }
+            const batch_ns = batch_start.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
+            std.debug.print("leafl32_pairs: {d} pairs, {d:.2} ns/leaf, sum={d:.6}/{d:.6}\n", .{ iterations, @as(f64, @floatFromInt(batch_ns)) / @as(f64, @floatFromInt(2 * iterations)), touch_a, touch_b });
+            var paired_a: f64 = 0;
+            var paired_b: f64 = 0;
+            const pair_start2 = std.Io.Clock.awake.now(init.io);
+            for (0..iterations) |i| {
+                board[3][3] = @as(u32, 2) << @as(u5, @intCast(i % 12));
+                pair_board[0][0] = @as(u32, 2) << @as(u5, @intCast((i + 5) % 12));
+                const values = nn.forwardLeafF32Pair(&net32, board, pair_board);
+                paired_a += values[0];
+                paired_b += values[1];
+            }
+            const pair_ns2 = pair_start2.durationTo(std.Io.Clock.awake.now(init.io)).toNanoseconds();
+            std.debug.print("leafl32_pair1: {d} pairs, {d:.2} ns/leaf, sum={d:.6}/{d:.6}\n", .{ iterations, @as(f64, @floatFromInt(pair_ns2)) / @as(f64, @floatFromInt(2 * iterations)), paired_a, paired_b });
+        }
         // (#422) The two-cell first-layer LUT: eight precomputed pair rows per leaf instead of sixteen
         // `w1` rows. The table is 1 MiB against `w1`'s 256 KiB, so the build time and the random-board
         // line below are what decide whether halving the adds pays for the cold working set.

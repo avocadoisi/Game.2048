@@ -4248,6 +4248,71 @@ start 分布が変わったので、過去に score で落ちた batch 8 を ste
 batch 8 は「1 つ目の holdout は通るが深いところで壊れる」same mechanism を再現したので、
 batch 8 は scale を変えても採用しない。batch 6 / scale 2 が上限。
 
+## 2026-12-04: next-tile mission 別 hidden layer + 100% checkpoint start の no-go (#397)
+
+出荷 net の hidden layer を最初から共有すると、すでに 2048 / 4096 / 8192 がある board を
+100% start にして学習したとき、その更新が序盤の価値も壊す、という懸念を検証した。
+通常開始を一切混ぜず checkpoint だけで学習量を減らしつつ、shared hidden を使う control と、
+board から決めた next-tile mission ごとの 16 net に更新を閉じ込める候補を比較した。
+候補は score や絶対 max tile ではなく、唯一の最大 tile を anchor として除外し、残る最も高い
+support level とその個数から「次につくる target level」を選ぶ。たとえば `2048 + 1024` と
+`4096 + 1024` はどちらも target 1024、support が 2 枚なら両方 target 2048 になる。
+各 mission net は同じ出荷 f64 net の byte-identical clone から始める。
+
+比較条件を固定した:
+
+- base: `ai/solver/nn_weights.bin`
+- pool: balanced low-space 2048 / 4096 / 8192+ の 65,535 boards、各 21,845
+- 学習: serial、5,000 games、lr 0.0003、train seed 1、checkpoint start 100%
+- control: 共有 1 net の `riskmix 100`
+- candidate: 16 mission nets の `mission 100`
+- 評価: 通常開始 2-ply、40 games、同じ spawn tape、f32、A=shared B=mission、B−A paired
+
+pool 生成は 1,000 games / 2,829,974 policy moves / 54.4 s で、1,606,880 件を統制抽選で
+落として各 bucket を等量にした。学習と paired evaluation の再現形は次の通り:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue397-risk-source.bin
+zig build nn -Doptimize=ReleaseFast -- 1000 0 9000 0 1 riskdump 30 /tmp/issue397-risk-source.bin 1 - /tmp/issue397-risk.dmp
+
+cp /tmp/issue397-risk-source.bin /tmp/issue397-shared100.bin
+GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 diag riskmix 30 /tmp/issue397-shared100.bin 1 - /tmp/issue397-risk.dmp 100
+
+GAME2048_MISSION_BASE=/tmp/issue397-risk-source.bin GAME2048_ROOT_THREADS=1 \
+  zig build nn -Doptimize=ReleaseFast -- 5000 0 9000 0.0003 diag mission 30 /tmp/issue397-mission100.bin 1 - /tmp/issue397-risk.dmp 100
+
+GAME2048_ROOT_THREADS=1 zig build nn -Doptimize=ReleaseFast -Dnn-f32=true -- \
+  0 20 9000 0.003 2 missionpair 30 /tmp/issue397-mission100.bin 1 - /tmp/issue397-shared100.bin
+```
+
+| policy | learning moves | train wall | paired avg | reach4096 | reach8192 | leaves/move | ms/move |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shared100 | 5,327,695 | 104.2 s | 148,357.1 | 40/40 | 36/40 | 846.3 | 0.36 |
+| mission100 | 4,906,362 | 115.6 s | 138,745.9 | 40/40 | 35/40 | 855.7 | 2.95 |
+
+mission は learning moves を **7.9%** 減らし、通常開始の historical control
+12,799,987 moves / 309.4 s に対しては moves **−61.7%**、wall **−62.6%** だった。
+一方、shared100 自体が同じ通常開始 control 比で moves **−58.4%**、wall **−66.3%** なので、
+mission の wall は route ごとの 16-net access と memory traffic の分だけ shared100 より
+**10.9% 遅い**。16 net のうち missions 0, 1, 2, 14, 15 は出荷 base と byte-identical のまま
+保護されたが、checkpoint board でも lower-support target を使うため missions 3..13 は更新された。
+
+40-game paired result は B−A **−9,611.2 ± 6,326.7**（12 better / 28 worse）、
+`mean - 2 * stderr = -22,264.6` で paired quality gate を満たさない。reach8192 は 36/40→35/40、
+score は −6.5%、ms/move は **8.19 倍**で、quality・reach・latency の gate をすべて外した。
+parameter 分離自体は成立し、観測されなかった mission の net は実際に保護されたが、full hidden
+16 本という形では更新の局所化より動的 routing / working set と 16 f32 net conversion の cost が大きく、
+normal-start の価値も改善しなかった。
+
+**判定**: 不採用。通常 policy の default や出荷 weight は変更しない。次に分離を試す場合は 16 full net の
+全探索 leaf 切替ではなく、shared feature を保った安い mission adapter / head に限定し、現在の paired gate と
+`ms/move` gate を最初から通す設計から始める。
+
+**この記録について**: 上の数値と再現コマンドは `mission` / `missionpair` variant を実装した PR #398 の
+ブランチで測ったもの。#397 は no-go で close 済みで、PR #398 もコードを main に入れずに close したので、
+main にはこの記録だけが残る（`mission` variant も `GAME2048_MISSION_BASE` も main には無い）。main はその後
+variant を spec テーブルに、pair 比較を `runPairPhase` に整理し、同じ拡張点には `tailhead`（#403）が入っている。
+
 ## 2026-12-04: 8192 / 空き 1 terminal checkpoint だけの学習効率（#399）
 
 #397 の balanced 2048/4096/8192+ を 100% start にすると 5,000 games は
@@ -4739,6 +4804,449 @@ paired diff（A − B）は平均 −16,215.9 ± 6,970.4（stderr）、better=15
 採用判定の門（paired の 95% 下限が −1% を上回る）を 1 seed で 2σ 超えて外したので、4 シードのゲートは
 回さない（`#433` の Do の「劣化しない」が 40 局で既に否定）。行 58 は残す — 別のカット値や 4-ply 行だけに
 絞った版を同じ row 機構で試せる。
+
+## 2026-12-14: start-mix レシピに優先度付き replay を足しても効かない（#438）
+
+`riskmix` + `GAME2048_SHALLOW_PERCENT` の mix trainer は `replay_k` も `priority` も読まない（`buildRiskMix`
+が返す `Options` に両方が無い）ので、mix レシピでは replay が完全に無効だった。`trainGamePerMove` は
+`opts.priority` を受け取れるので、`GAME2048_PRIORITY_REPLAY=1|midgame|midmix` で mix trainer に cross-game の
+|TD error| buffer（cap 1024、1 局あたり 32 更新、alpha 0.5、uniform 50%）を配線した。`par` は buffer を
+拒否するので、比較は直列で回した。
+
+**pool の注意**: `/tmp` が消えていて学習 pool が無かったので、同日、次の recipe で録り直した（どちらも
+shipped net、lr 0、train seed 1）。絶対値は以前の screen と比較できない。
+
+**計装の注意**: この screen の評価 pool は学習 dump（`GAME2048_EVAL_POOL=$DUMP`）で、#408 の評価専用 pool
+ではない。効果の方向はどちらの計装でも同じだが、絶対値と効果量は pool で動く（#504 の節を参照）。
+
+- deep: `zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0 1 riskdump 30 /tmp/risk-source.bin 1 - /tmp/game2048-risk-v2.dmp`（3 バケット各 21,845）
+- mid: `GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT=30 zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0 1 dump 30 /tmp/risk-source.bin 1 - /tmp/game2048-deep-scratch.dmp`（shallow 4,096 + mid 4,096）
+
+ショート検証（5,000 games、seed 1、riskmix 70 + mid 30、lr 3e-4、直列、40 局 holdout は rung 2048）:
+
+| | moves | wall | 40 局 holdout |
+| --- | ---: | ---: | ---: |
+| off | 12,148,248 | 65.1 s | 124,080.6（8192 35/40） |
+| on | 11,894,910 | 64.8 s | 122,207.0（8192 35/40） |
+
+本検証（5,000 games × seed 2/3/4、3 本の重み平均、320 局 × 2 tape、rung 2048 の tail score）:
+
+| tape | off | on |
+| --- | ---: | ---: |
+| 29000 | 120,240.9（8192 282/320） | 118,451.0（281/320） |
+| 29320 | 119,336.4（282/320） | 121,264.6（286/320） |
+| 平均 | **119,788.7**（564/640） | **119,857.8**（567/640） |
+
+差 +69.1（+0.06%）で、tape ごとに符号が逆（−1,789.9 / +1,928.2）。3 seed × 2 tape の分解能は ±0.9k なので
+**効果は無い**。学習も moves −1.9%（12,189,235 / 12,116,053 / 12,047,767 → 11,932,945 / 11,887,226 /
+11,852,645）、wall +0.3%（193.1 s → 193.6 s）で同じ。`diag` の mean |err| も変わらない（空き 0..3 earlier
+0.2835 → 0.2947、空き 4..7 earlier 0.1381 → 0.1447、max tile 2048 0.2119 → 0.2177）。`diag` 付きで
+再実行した 5,000 games は weights を bit 単位で再現した（sha256 `9c32a10c…` / `0970da33…`）。
+
+**判定**: 不採用。mix レシピでも replay は効かない（plain opening での #33 / #34 / #56 の全敗と同じ向き）。
+knob とテストだけ残す。`midgame` / `midmix` の 2 sampler は plain で差が無いため回していない。
+
+## 2026-12-15: temporal coherence は MLP でも効くが、lr を下げるだけで 6 割方が再現する（#439）
+
+n-tuple 側の `TemporalCoherence`（#288 で「1-ply を 18% 落とし depth 2 の伸びも seed 変動内」で closed）を
+128/32 の MLP に掛けた。`GAME2048_TEMPORAL_COHERENCE=1` で、1 手ごとの TD step の各重みを、その重み自身の
+更新方向の一貫性 `|E| / A`（`E` = 符号付き累積、`A` = 絶対値累積、減衰なし）で scale する。`A == 0`（まだ
+動いていない重み）は 0 倍。統計は cross-game なので `par` は拒否し、比較は直列で回した。
+
+**pool の注意**: #438 と同じ（2026-12-14 に録り直した pool。絶対値は以前の screen と比較できない）。
+
+**計装の注意**: この screen の評価 pool は学習 dump（`GAME2048_EVAL_POOL=$DUMP`）で、#408 の評価専用 pool
+ではない。効果の方向はどちらの計装でも同じだが、絶対値と効果量は pool で動く（#504 の節を参照）。
+
+本検証（5,000 games × seed 2/3/4、riskmix 70 + mid 30、lr 3e-4、直列、3 本の重み平均、320 局 × 2 tape、
+rung 2048 の tail score）:
+
+| arm | tape 29000 | tape 29320 | 平均 | reach8192 |
+| --- | ---: | ---: | ---: | ---: |
+| off（lr 3e-4） | 120,240.9 | 119,336.4 | **119,788.7** | 564/640 |
+| TC on（lr 3e-4） | 125,903.1 | 125,056.5 | **125,479.8** | 594/640 |
+| lr 1e-4（TC なし） | 120,418.7 | 125,805.6 | **123,112.2** | 579/640 |
+| lr 3e-5（TC なし） | 124,235.3 | 122,511.2 | **123,373.3** | 560/640 |
+
+- TC は **+5,691.1（+4.75%）**、両 tape とも同じ符号（+5,662.2 / +5,720.1）、reach8192 は +30。3 seed × 2 tape の
+  分解能 ±0.9k に対して 6σ 相当で、**効果は本物**
+- ただし **lr を下げるだけの対照が 6 割方を再現する**: lr 1e-4 で +3,323.5、lr 3e-5 で +3,584.6。TC はこの
+  対照より +2.1〜2.4k 高いが、±0.9k に対して 2.3〜2.6σ で、lr の差を消した上でも TC が勝るとは言い切れない
+- 学習コスト: off は 12,189,235 / 12,116,053 / 12,047,767 moves を 57.7 / 57.4 / 56.9 s（計 172.0 s）、TC は
+  14,528,748 / 14,374,265 / 14,451,600 moves を 810.9 / 801.9 / 807.0 s（計 2,419.8 s）。**wall は 14.1 倍**、
+  moves は +19.3%（方策が強くなってゲームが長くなる）。lr 1e-4 は 63.8 / 63.9 / 63.0 s、lr 3e-5 は
+  68.6 / 67.2 / 66.1 s で 1 倍のまま
+- 14 倍の正体は実装にある: 1 更新ごとに全 37,057 重みを退避して走査している（`trainCappedTc` の
+  `const before = net.*` と `TemporalCoherence.apply` の全走査）。触れた重みだけを見る版にすれば 4〜5 倍程度まで
+  下がる見込みだが、測り直していない
+
+**判定**: 効果は本物だが、この形では採用しない。14 倍の wall を払ってまで lr を 3e-4 から下げるだけの対照
+（+3.3〜3.6k、wall 1 倍）を上回るとは言い切れないため。knob とテストだけ残し、既定は off のまま。
+「TC は MLP の共有重みでは効かない」という #288 由来の予想は**外れた**（効く）。ただし今回の pool は
+2026-12-14 に録り直したもので、lr 3e-4 が最適でなくなっている可能性があり、lr の最適値が pool で動くなら
+TC の見かけの効果はさらに小さくなる。採用を詰めるなら (1) 走査を触れた重みだけにすること、(2) lr を揃えた
+対照と未使用 tape で paired 判定すること、が要る。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue438-off-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue438-off-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+cp ai/solver/nn_weights.bin /tmp/issue438-on-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_PRIORITY_REPLAY=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue438-on-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+# seed 3 / 4 も同様、arm ごとに平均して 320 局 × 2 tape で評価する
+python3 scripts/nn_avg.py /tmp/issue438-screen-off.bin /tmp/issue438-screen-off-seed2.bin /tmp/issue438-screen-off-seed3.bin /tmp/issue438-screen-off-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue438-screen-off.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+
+cp ai/solver/nn_weights.bin /tmp/issue439-screen-on-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TEMPORAL_COHERENCE=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue439-screen-on-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+# off は同じコマンドから GAME2048_TEMPORAL_COHERENCE を外したもの、lr 対照は 0.0003 を 1e-4 / 3e-5 にする
+python3 scripts/nn_avg.py /tmp/issue439-screen-on.bin /tmp/issue439-screen-on-seed2.bin /tmp/issue439-screen-on-seed3.bin /tmp/issue439-screen-on-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue439-screen-on.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
+
+## 2026-12-15: search2 target は冻结 bootstrap で発散が止まるが、効果は 1-ply の冻结でも同じ（#437）
+
+`GAME2048_TARGET=search2`（2-ply の探索値で bootstrap する target）は #485 で発散し、`GAME2048_TARGET_EVERY=N`
+（#489 / #490）も seed 2 で両 lr とも `error: Diverged` だった。3 つの道具を search2 に通した:
+
+- (a) `GAME2048_TARGET_NET=<path>`: warm start の重みを最初から最後まで冻结した bootstrap net（`tnet` や
+  `GAME2048_TARGET_EVERY` と違って一度も更新しない）
+- (b) `GAME2048_TARGET_CLAMP=<上限>`: TD target の上限（`clamp` variant と同じ `Options.clamp` を env にした）
+- (c) `popartIsPlainTd1` の search2 禁止を外して PopArt + search2 を許す
+
+**pool の注意**: #438 / #439 と同じ（2026-12-14 に録り直した pool）。ただし本節の 5,000 games は `par`
+で回した（#438 / #439 は直列）。`par` は 8 局の delta を 1 step にまとめるので control の絶対値も
+12,189,235 moves（直列）ではなく 7,711,643 moves になる。腕の比較は `par` 同士で揃えている。
+
+**計装の注意**: この screen の評価 pool は学習 dump（`GAME2048_EVAL_POOL=$DUMP`）で、#408 の評価専用 pool
+ではない。効果の方向はどちらの計装でも同じだが、絶対値と効果量は pool で動く（#504 の節を参照）。
+
+ショート検証（200 games、lr 3e-4、train seed 1/2/3、`GAME2048_CKPT_EVERY=50` で max|w| を 50/100/150/200 局で
+読む。1-ply score は 20 局の別 run）:
+
+| arm | 発散 | moves（seed 1/2/3） | wall | 1-ply score（seed 1/2/3） | max|w| |
+| --- | --- | --- | ---: | --- | --- |
+| td1（対照） | なし | 334,814 / 342,010 / 307,126 | 0.5-0.6 s | 60,787.0 / 55,541.6 / 70,256.8 | 28.6 |
+| search2（ブレーキなし） | **2/3**（112/200、152/200） | 81,623 / — / — | 1.6 s | 7,227.0 / — / — | 29 |
+| (a) search2 + 冻结 net | なし | 316,473 / 322,042 / 333,736 | 8.0-8.7 s | 69,499.2 / 61,992.6 / 57,292.4 | 28.6 |
+| (b) search2 + clamp 200 | なし | 122,783 / 122,738 / 116,635 | 2.6-2.8 s | 13,216.0 / 17,090.0 / 19,029.6 | 29 |
+| (c) search2 + PopArt | なし | 34,835 / 33,403 / 40,474 | 2.7-3.2 s | 1,972.4 / 2,537.2 / 2,877.2 | 2.41 / 2 / 9.83 |
+
+- ブレーキなしの search2 は **3 seed 中 2 seed で 112 / 152 局目に発散**し、生き残った seed 1 も 1-ply が
+  7,227（td1 は 60,787）に落ちる。#485 の記録（3e-4 で 112/200）と同じ
+- (a) 冻结 net は **3 seed とも発散せず**、1-ply score も td1 と同等（平均 62,261 対 62,195）。moves も
+  td1 と同じ（316k-334k 対 307k-342k）
+- (b) clamp 200 は発散を止めるが **1-ply が 13k-19k に落ちる**。search2 の target scale には 200 が狭すぎる
+- (c) PopArt + search2 は発散しないが **1-ply が 2-3k、max|w| が 2-10** で壊れている（この腕だけ start mix を
+  持てない: `popartIsPlainTd1` が `shallow_percent` を拒否するので opening 開始）
+
+本検証: 生き残った (a) を 5,000 games × seed 2/3/4（`par`）、3 本の重み平均、320 局 × 2 tape、rung 2048 で
+td1 対照と比べる。**交絡チェックとして 1-ply target + 冻结 net（search2 なし）も同じ recipe で測った**:
+
+| arm | tape 29000 | tape 29320 | 平均 | reach8192 |
+| --- | ---: | ---: | ---: | ---: |
+| ctl（td1、live bootstrap） | 122,388.9 | 120,240.2 | **121,314.6** | 562/640 |
+| (a) search2 + 冻结 net | 125,654.9 | 125,512.7 | **125,583.8** | 580/640 |
+| 1-ply + 冻结 net（交絡チェック） | 124,973.6 | 126,954.2 | **125,963.9** | 583/640 |
+
+- (a) は **+4,269.2（+3.52%）**、両 tape とも同じ符号（+3,266.0 / +5,272.5）、reach8192 +18
+- だが **1-ply + 冻结 net も同じだけ上がる（+4,649.3、+3.83%）**。つまり効いているのは 2-ply の探索ではなく
+  「bootstrap が動かない」こと itself で、search2 はそこに何も足していない
+- コスト: (a) は 5,000 games あたり 206.4 / 217.3 / 219.9 s（計 643.6 s）、ctl は 12.3 / 15.2 / 15.3 s
+  （計 42.8 s）で **15.0 倍**。1-ply + 冻结 net は 14.9 / 16.6 / 17.2 s（計 48.7 s）で 1.1 倍
+
+**判定**: search2 は target を固定しても届かない。冻结 bootstrap は発散を止めるが、その効果は 1-ply の
+冻结でも同じで、2-ply 化は 15 倍の wall を払うだけ。clamp 200 と PopArt は発散を止めても 1-ply 方策を壊す。
+3 つの knob は opt-in のまま残し、既定（td1）は不変。「1-ply + 冻结 bootstrap が +4.6k」は本 issue の
+範囲外の新しい軸なので follow-up に回す。
+
+## 2026-12-15: 1 手 1 ステップの Adam（lazy / SparseAdam）は SGD に届かない（#430）
+
+#231 のバッチ Adam（`par` の 1 バッチ 1 ステップ）は 100k ゲームで 12,500 ステップしかなく、SGD に −10,036 で
+負けた。敗因を「更新回数」と見て、1 手 1 ステップの Adam を実装して確かめた。`GAME2048_PER_MOVE_ADAM=1` で
+`trainStep` の plain SGD step を、触れた重みだけの lazy Adam step に置き換える（`m` / `v` は全重み、`last` は
+重みごとの最終更新 step。勾配 0 の重みは skip し、次の更新で `beta^gap` をまとめて掛けるので、moments は密な
+Adam と一致する）。moments は cross-game なので `par` は拒否し、比較は直列で回した。
+
+20,000 games、64/32、scratch（`base`）、lr 0.003、train seed 1、`-Dnn-simd`、20 局 2-ply holdout（seed 9000）:
+
+| arm | moves | wall | 2-ply avg | reach8192 |
+| --- | ---: | ---: | ---: | ---: |
+| SGD（対照） | 13,346,693 | 34.7 s | **48,279.2** | 0/20 |
+| per-move Adam 1e-5 | 6,848,395 | 167.9 s | 13,452.2 | 0/20 |
+| per-move Adam 1e-4 | 4,521,484 | 114.6 s | 17,890.8 | 0/20 |
+| per-move Adam 1e-3 | 3,996,505 | 77.5 s | 18,218.6 | 0/20 |
+
+- SGD 対照は 48,279.2 で、記録された 20k の対照（48,279）を再現した
+- 3 点とも SGD の 20k 帯（±seed 差）に届かず、1e-3 が 3 点の中で最も良いがそれでも −30,060。発散はしていない
+  （`|w| > 1e6` なし）
+- 1 手 1 ステップなので更新回数は SGD と同じ（約 1,300 万回）なのに score は SGD の 1/3〜1/4。**#231 の敗因は
+  更新回数ではなかった**。残る敗因説明は「パラメータごとの移動量を lr に固定して序盤 V≈5 / 終盤 V≈150 の
+  スケール差を捨てる」側
+- コスト: 触れた重み（`w1` の 16 行 + 密な block、6,337 重み）だけを見る実装でも 1 手あたり 2.6 µs → 24.5 µs
+  （1e-5 の腕）で 9 倍。20k games の wall は 34.7 s → 77.5〜167.9 s
+
+**落とし穴**: moments の state を `readOptsEnv` より前に初期化すると、`GAME2048_PER_MOVE_ADAM_LR` を読む前に
+既定の 0.01 で初期化され、lr を変えても全腕が同じ結果になる（3 腕とも 5,211,411 moves / 19,273.8 で一致した
+ので気づいた）。state は env を読んだ後に作ること。
+
+**判定**: 不採用。knob とテストだけ残す。100k への延長は「ショートで SGD の 20k 帯を超えた点だけ」なので回さない。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue437-base.bin
+cp ai/solver/nn_weights.bin /tmp/issue437-screen-frozen-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 \
+  GAME2048_TARGET=search2 GAME2048_TARGET_NET=/tmp/issue437-base.bin \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue437-screen-frozen-seed2.bin 2 par /tmp/game2048-risk-v2.dmp 2 70
+# 1-ply + 冻结 net は GAME2048_TARGET=search2 を外すだけ、ctl は GAME2048_TARGET_NET も外す
+python3 scripts/nn_avg.py /tmp/issue437-screen-frozen.bin /tmp/issue437-screen-frozen-seed2.bin /tmp/issue437-screen-frozen-seed3.bin /tmp/issue437-screen-frozen-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=/tmp/game2048-risk-v2.dmp \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29000 0 8 riskmix 30 /tmp/issue437-screen-frozen.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+
+cp ai/solver/nn_weights.bin /tmp/issue430-sgd-seed1.bin   # base は random init なので実ファイルは要らない
+zig build nn -Doptimize=ReleaseFast -Dnn-simd -Dh1=64 -Dh2=32 -- 20000 20 9000 0.003 1 base 30 /tmp/issue430-sgd-seed1.bin 1 - - 2 0,2
+GAME2048_PER_MOVE_ADAM=1 GAME2048_PER_MOVE_ADAM_LR=1e-3 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -Dh1=64 -Dh2=32 -- 20000 20 9000 0.003 1 base 30 /tmp/issue430-adam1e-3-seed1.bin 1 - - 2 0,2
+```
+
+## 2026-12-15: 記録したゲームの最終得点を途中盤面の Monte-Carlo target に混ぜても効かない（#417）
+
+`restart`（`riskmix` の 70%）は途中盤面を「開始盤面」としてしか使っておらず、その盤面の V は「そこから先の
+tail 得点」だけを TD で学ぶ。記録済みの盤面は「そのゲームの最終得点」を知っているのに捨てていた（`Dump` は
+16 B の盤面のみ）。そこで 1 局の終わりに、その局が記録した各 entry へ最終得点を書き戻す sidecar
+（`<pool>.final`、`2048-FNL`、banked と同じ layout）を足し、`GAME2048_MC_MIX=<0..100>` で draw した盤面の V を
+`(final - banked) / reward_scale` へ 1 回だけ回帰させる（λ=1 の TD(λ) を 1 step だけ当てるイメージ）。既定 0 は
+rng を消費しないので bit-identical。`par` でも動く（sidecar は読み取り専用、判定の draw は game の rng）。
+
+**pool**: 2026-12-14 に録り直した pool を final sidecar 付きで録り直した（deep = `riskdump` 1,000 games、
+mid = `dump` 3,250 games + `GAME2048_SHALLOW_RECORD=1`。`.dmp` 自体は sha256 `f0801cb1…` / `33d68dc9…` で
+同じ）。deep 65,535 entry すべてに最終得点が入った（平均 94,445）。
+
+3,250 games × seed 2/3/4（riskmix 70 + mid 30、lr 3e-4、`par`）、3 本の重み平均、320 局 × 2 tape、rung 2048
+（#408 の評価専用 pool）の tail score:
+
+| arm | moves（seed 2/3/4） | wall | tape 29000 | tape 29320 | 平均 | reach8192 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| mix 0 | 4,893,475 / 4,907,092 / 4,912,154 | 27.6 s | 125,176.9 | 124,697.0 | **124,936.9** | 587/640 |
+| mix 50 | 4,705,625 / 4,783,313 / 4,681,352 | 31.1 s | 118,074.1 | 121,259.0 | **119,666.6** | 568/640 |
+
+- **−5,270.3（−4.2%）**、両 tape とも負（−7,102.8 / −3,438.0）、reach8192 −19。`scripts/stage-eval.sh` の arc も
+  fail（`arc_verdict=1`）
+- moves −3.7%、wall +13%（1 局あたり 1 回の追加更新）
+
+**判定**: 不採用。「オフライン MC はノイズで、restart の TD で十分」を数値で固定して閉じる。sidecar と knob、
+テストは残す（既定 off）。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/risk-source.bin
+zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 1000 0 9000 0 1 riskdump 30 /tmp/risk-source.bin 1 - /tmp/game2048-risk-v2.dmp
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_RECORD=1 GAME2048_SHALLOW_PERCENT=30 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 3250 0 9000 0 1 dump 30 /tmp/risk-source.bin 1 - /tmp/game2048-deep-scratch.dmp
+GAMES=3250 ARM=all CANDIDATE_ENV=GAME2048_MC_MIX=50 bash .auto/measure.sh
+```
+
+## 2026-12-15: #427 / #428 は #426 の実測で前提が崩れたので回さない
+
+#427（角離脱後の修復を multi-step target にする）と #428（potential-based shaping で修復 credit を返す）は、
+どちらも「8192 以降で隅を離れ、修復に失敗して負ける」ことを前提にしている。#426 の実測（出荷 net、20 局、
+8192 以上の隅離れ 132 イベント = forced 8 / avoidable 124、各イベントを同じ乱数列から 2 分岐で再生）はその
+前提を否定している:
+
+| | 実際の手（隅を離れる） | 隅を保つ手 |
+| --- | --- | --- |
+| `max` が隅へ戻る | 108 / 124（平均 27.8 手） | 119 / 124（平均 0.8 手） |
+| functional（128 手生存 + 空き・マージ数が戻る） | 26 | 12 |
+| 512 手以内に死ぬ | 11（9%） | 19 |
+
+生存差は keep − actual = **−9.20 ± 4.21 手**、最終スコア差は **−273.5 ± 135.3** で、**隅を保つ方が悪い**。
+修復に失敗するイベントは 124 中 11 に過ぎず、修復の成功率も生存もスコアも実際の手が上回る。
+
+したがって「修復の credit を学習する」方向に測る欠陥が無く、修復 pool を作っての長時間学習も、修復を報酬に
+埋め込む shaping も回さない（#427 の Do の前提「#426 で recoverable な avoidable corner_exit が確認できた
+場合だけ進める」と Not doing の「修復可能なイベントが見つからないまま長時間学習を始めること」、#428 の
+Done when の「効果がない場合は…仮説も結果として閉じる」に従う）。固定 snake bonus（#153 / #381 / #391）が
+全敗したのと同じ向きで、終盤の弱さは形の報酬ではなく空間の不足側にある（#426 の結論）。再開するのは
+「なぜ空間が足りなくなるか」を対象にした仮説として立て直した場合だけ。
+
+## 2026-12-15: 冻结 bootstrap の +4.6k は学習 pool で評価したときの数字で、評価専用 pool では消える（#504）
+
+#437 の交絡チェックで「1-ply target + 冻结 bootstrap（`GAME2048_TARGET_NET`）」が +4,649.3 を出し、#504 として
+recipe 候補を測り直した。#437 の screen は `GAME2048_EVAL_POOL=$DUMP`（**学習に使う pool そのもの**）で評価して
+いたが、#408 以降のハーネスは評価専用 pool を使う。同じ recipe を評価専用 pool の 3 tape（29000 / 29320 /
+29960、各 320 局、rung 2048）で測り直した（5,000 games × seed 2/3/4、`par`、3 本の重み平均）:
+
+| arm | 29000 | 29320 | 29960 | 平均 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ctl（5,000 games） | 123,022.9 | 122,969.6 | 121,633.8 | **122,542.1** | 848/960 |
+| 冻结 1-ply（5,000） | 125,123.7 | 121,429.1 | 119,368.7 | **121,973.8** | 856/960 |
+| 冻结 1-ply（冻结 net = #437 の control 成果物） | 124,902.5 | 121,083.9 | 124,919.6 | **123,635.3** | 874/960 |
+| ctl（3,250 games） | 122,291.2 | 122,257.5 | 123,532.3 | **122,693.7** | 859/960 |
+| 冻结 1-ply（3,250） | 120,778.5 | 123,448.2 | 119,773.1 | **121,333.3** | 855/960 |
+
+- 冻结 1-ply は ctl 比 **−568.3（−0.46%）**、tape ごとに符号が逆（+2,100.8 / −1,540.5 / −2,265.1）。冻结 net を
+  別の成果物にした腕も +1,093.2 で同じ。3,250 games 版は −1,360.4
+- つまり #437 で見えた +4.6k は **学習 pool で評価したときの数字**で、評価専用 pool では消える。warm start の
+  重みを冻结する方法は recipe 候補にならない
+
+**判定**: 不採用。#504 を閉じる。TC（#439）の +5,691.1 も同じ計装（学習 pool）での数字なので、採否は #502 で
+評価専用 pool の未使用 tape に取り直す。
+
+## 2026-12-15: temporal coherence の走査を触れた重みだけにすると 4.8 倍で済み、効果は評価専用 pool でも残るが lr に劣る（#502）
+
+#439 の TC は 1 更新ごとに全 37,057 重みを退避して走査していて、5,000 games に 810.9 s（ctl 57.7 s の 14.1 倍）
+かかっていた。`w1` の 256 行のうち盤面のタイルが触るのは 16 行なので、触れた重み（`w1` の 16 行 + 密な block、
+6,337 重み）だけを退避して走査する版に変えた（`fillTouched` を per-move Adam と共有）。全走査版と bit-identical で
+あることをテストで固定し、実 run でも moves が全桁一致した（14,528,748 / 14,374,265 / 14,451,600）。
+
+| | 5,000 games の wall（seed 2/3/4） | ctl 比 |
+| --- | --- | --- |
+| 全走査（#439） | 810.9 / 801.9 / 807.0 s | 14.1 倍 |
+| 触れた重みだけ（本節） | 310.0 / 305.5 / 311.6 s | 4.8 倍 |
+
+採否の判定は #408 の評価専用 pool の 3 tape（29000 / 29320 / 29960、各 320 局、rung 2048）で行った
+（5,000 games × seed 2/3/4、直列、3 本の重み平均）:
+
+| arm | 29000 | 29320 | 29960 | 平均 | ctl 比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ctl（lr 3e-4） | 119,621.4 | 117,585.9 | 116,160.2 | **117,789.2** | — | 847/960 |
+| TC | 121,213.6 | 120,185.5 | 118,774.8 | **120,058.0** | **+2,268.8** | 847/960 |
+| lr 1e-4 | 120,199.1 | 121,363.1 | 120,262.3 | **120,608.2** | +2,819.0 | 862/960 |
+| lr 3e-5 | 122,472.9 | 123,493.6 | 125,670.4 | **123,879.0** | **+6,089.8** | 863/960 |
+
+- TC の効果は計装を変えても残る（#439 の学習 pool では +5,691.1 → 評価専用 pool では +2,268.8、3 tape とも同符号）。
+  ただし同じ直列 recipe では lr を下げるだけの腕が上（1e-4 で +2,819.0、3e-5 で +6,089.8）で、TC は 4.8 倍の wall を
+  払うだけ
+- ところが `par`（ハーネスの実行経路。TC は拒否される）では lr を下げると**悪化する**:
+
+| arm（`par`） | 29000 | 29320 | 29960 | 平均 | ctl 比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ctl（lr 3e-4、#504 の腕） | 123,022.9 | 122,969.6 | 121,633.8 | **122,542.1** | — |
+| lr 1e-4 | 121,821.2 | 121,360.4 | 121,670.6 | **121,617.4** | −924.7 |
+| lr 3e-5 | 118,651.2 | 119,673.0 | 123,254.2 | **120,526.1** | −2,016.0 |
+
+  `par` は 8 局の delta を 1 step にまとめる（5,000 games で約 833 step）ので step 数が桁違いに少なく、lr を下げる
+  と更新が足りなくなる。lr の最適値は実行経路で動く
+
+**判定**: TC は採用しない（既定 off、knob と触れた重みだけの走査は残す）。「lr を下げると直列では +6,089.8、par では
+−2,016.0」は本 issue の範囲外の新しい軸なので follow-up に回す。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue504-base.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TARGET_NET=/tmp/issue504-base.bin \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue504-frozen1ply-seed2.bin 2 par /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue504-frozen1ply.bin /tmp/issue504-frozen1ply-seed2.bin /tmp/issue504-frozen1ply-seed3.bin /tmp/issue504-frozen1ply-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue504-frozen1ply.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+
+cp ai/solver/nn_weights.bin /tmp/issue502-tc-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TEMPORAL_COHERENCE=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 0.0003 1 riskmix 30 /tmp/issue502-tc-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue502-tc.bin /tmp/issue502-tc-seed2.bin /tmp/issue502-tc-seed3.bin /tmp/issue502-tc-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue502-tc.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
+
+## 2026-12-15: warm-start recipe の lr は実行経路で動く（#508）
+
+#502 の screen で「lr を下げると直列では +6,089.8、par では −2,016.0」と逆符号になったので、warm-start recipe
+（riskmix 70 + mid 30、5,000 games × seed 2/3/4、3 本の重み平均、#408 の評価専用 pool の 3 tape = 29000 / 29320 /
+29960、各 320 局、rung 2048 の tail score）で grid を埋めた。
+
+直列（`par` 拒否の knob を使う比較と同じ実行）:
+
+| lr | 29000 | 29320 | 29960 | 平均 | 3e-4 比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3e-4 | 119,621.4 | 117,585.9 | 116,160.2 | **117,789.2** | — | 847/960 |
+| 1e-4 | 120,199.1 | 121,363.1 | 120,262.3 | 120,608.2 | +2,819.0 | 862/960 |
+| 3e-5 | 122,472.9 | 123,493.6 | 125,670.4 | **123,879.0** | **+6,089.8** | 863/960 |
+| 1e-5 | 125,302.7 | 122,833.5 | 123,176.2 | 123,770.8 | +5,981.6 | 868/960 |
+
+`par`（ハーネス `.auto/measure.sh` の実行。`batch_scale` は arg 12）:
+
+| lr / scale | 29000 | 29320 | 29960 | 平均 | 既定比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3e-4 / 2（既定） | 123,022.9 | 122,969.6 | 121,633.8 | **122,542.1** | — | 848/960 |
+| 1e-4 / 2 | 121,821.2 | 121,360.4 | 121,670.6 | 121,617.4 | −924.7 | 861/960 |
+| 3e-5 / 2 | 118,651.2 | 119,673.0 | 123,254.2 | 120,526.1 | −2,016.0 | 836/960 |
+| 1e-5 / 2 | 122,734.8 | 121,396.8 | 121,595.5 | 121,909.0 | −633.1 | 851/960 |
+| 1e-3 / 2 | 124,615.5 | 126,413.7 | 120,439.6 | 123,822.9 | +1,280.8 | 873/960 |
+| 3e-4 / 3 | 124,159.8 | 123,364.1 | 122,439.7 | 123,321.2 | +779.1 | 868/960 |
+| 3e-4 / 4 | 124,402.4 | 124,070.1 | 124,738.8 | **124,403.8** | **+1,861.7** | 881/960 |
+| 3e-5 / 3 | 121,262.0 | 123,496.3 | 122,847.0 | 122,535.1 | −7.0 | 863/960 |
+
+- **直列は lr 3e-4 が明確に不利**で、3e-5 と 1e-5 がどちらも +6k 前後（3 tape とも正）の高原。直列の control は
+  3e-5 を使うべき
+- **`par` は既定（3e-4 / scale 2）がほぼ最適**: lr を下げると −0.6k〜−2.0k、上げた側（scale 3 / 4、lr 1e-3）は
+  +0.8k〜+1.9k だが、3 tape × 320 局の分解能（±0.8k 程度）に対して 1〜2σ で、決め手にならない
+- 念のため一番伸びた `3e-4 / scale 4` を採用ゲート（`scripts/stage-eval.sh`、既定の 2048:40 / 4096:160 /
+  8192:160、pool は評価専用、seed 29960、8 ranges）にかけた:
+
+  | stage | cand | ctrl | diff | p | score-to-target（better / worse） |
+  | --- | ---: | ---: | ---: | ---: | --- |
+  | 2048->4096 | 1.0000 | 1.0000 | +0.0000 | 1.0000 | +17.5（22 / 13、p 0.1755）flat |
+  | 4096->8192 | 0.8875 | 0.8812 | +0.0063 | 1.0000 | +2.2（71 / 71、p 1.0000）pass |
+  | 8192->16384 | 0.0063 | 0.0000 | +0.0063 | 1.0000 | −111.0（80 / 80、p 1.0000）pass |
+
+  どの stage も差が有意ではなく、採用条件（paired の 95% 下限が正）を満たさない
+
+**判定**: 既定（lr 3e-4 / `batch_scale` 2）は変えない。**lr の最適値は実行経路で動き、既定 3e-4 は `par` 経路の値である**
+ことを数値で固定する。`par` は 8 局の delta を 1 step にまとめる（5,000 games で約 833 step、直列は 5,000 step）ので、
+同じ lr でも実効的な更新量と回数が違う。直列の screen（priority replay / TC / per-move Adam の control）では
+lr 3e-5 を使うこと。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue508-ser1e-5-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 1e-5 1 riskmix 30 /tmp/issue508-ser1e-5-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue508-ser1e-5.bin /tmp/issue508-ser1e-5-seed2.bin /tmp/issue508-ser1e-5-seed3.bin /tmp/issue508-ser1e-5-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue508-ser1e-5.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
+
+## 2026-12-15: 直列の knob の verdict は lr 3e-5 の control でも変わらない（#509）
+
+#508 で直列 recipe の control は lr 3e-5 が最適（3e-4 より +6,089.8）と分かったので、lr 3e-4 の control で
+不採用にした 2 つの knob を lr 3e-5 の control と並べ直した（5,000 games × seed 2/3/4、直列、3 本の重み平均、
+#408 の評価専用 pool の 3 tape = 29000 / 29320 / 29960、各 320 局、rung 2048）:
+
+| arm | 29000 | 29320 | 29960 | 平均 | control 比 | reach8192 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| control（lr 3e-5） | 122,472.9 | 123,493.6 | 125,670.4 | **123,879.0** | — | 863/960 |
+| priority replay（lr 3e-5） | 124,595.1 | 123,621.0 | 120,990.1 | 123,068.7 | −810.2 | 878/960 |
+| temporal coherence（lr 3e-5） | 119,735.7 | 120,126.4 | 121,053.0 | 120,305.0 | **−3,573.9** | 850/960 |
+
+- priority replay は control と同等（−810.2、tape ごとに符号が逆: +2,122.2 / +127.4 / −4,680.3）。#438 の
+  「効かない」はベースラインの lr に依らない
+- TC は **−3,573.9、3 tape とも負**（−2,737.2 / −3,367.2 / −4,617.4）。lr 3e-4 の control では +2,268.8 だった
+  ので、TC の効果は「lr を下げたこと」そのものの代理でしかなく、実際に lr を下げた control には劣る。#439 /
+  #502 の不採用はベースラインの lr に依らないどころか、lr を揃えると負けが明確になる
+
+**判定**: 2 つの knob とも不採用のまま。直列の screen は lr 3e-5 の control を使う（#508）。
+
+再現:
+
+```sh
+cp ai/solver/nn_weights.bin /tmp/issue509-tc325-seed2.bin
+GAME2048_SHALLOW_DUMP=/tmp/game2048-shallow-both-v1.dmp GAME2048_SHALLOW_PERCENT=30 GAME2048_TEMPORAL_COHERENCE=1 \
+  zig build nn -Doptimize=ReleaseFast -Dnn-simd -- 5000 0 9000 3e-5 1 riskmix 30 /tmp/issue509-tc325-seed2.bin 2 - /tmp/game2048-risk-v2.dmp 2 70
+python3 scripts/nn_avg.py /tmp/issue509-tc325.bin /tmp/issue509-tc325-seed2.bin /tmp/issue509-tc325-seed3.bin /tmp/issue509-tc325-seed4.bin
+GAME2048_EVAL_RUNG=2048 GAME2048_EVAL_POOL=$(scripts/eval-pool.sh) \
+  zig build nn -Doptimize=ReleaseFast -- 0 40 29960 0 8 riskmix 30 /tmp/issue509-tc325.bin 1 - /tmp/game2048-risk-v2.dmp 40 2
+```
 
 ## 2026-12-16: V の規約（自分の手の報酬を二重に数えない）と、計器の分解能（#499）
 

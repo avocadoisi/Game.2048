@@ -283,7 +283,7 @@ fn nnNetF32() *const nn.Net32 {
     if (cached_net_f32 == null) {
         cached_net_f32 = nn.toF32(nnNet());
         // The pair LUT is built from the same conversion, once per thread (#422).
-        if (comptime nn.f32_weights) nn.installPairLut(&cached_net_f32.?);
+        if (comptime nn.pair_lut) nn.installPairLut(&cached_net_f32.?);
     }
     return &cached_net_f32.?;
 }

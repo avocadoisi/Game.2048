@@ -1,6 +1,6 @@
 // Smoke test for the static WASM build. Run: node scripts/wasm-smoke.mjs
 // Exits non-zero on any failure.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -160,6 +160,9 @@ for (let i = 0; i < algoCount; i++) {
 // is not compiled in — but it does pick a default by name, and that name must be shipped here or the
 // page silently falls back to the last entry.
 const html = readFileSync(join(root, "zig-out/web/index.html"), "utf8");
+for (const [, mod] of html.matchAll(/from\s+["']\.\/([^"']+\.mjs)["']/g)) {
+  if (!existsSync(join(root, "zig-out/web", mod))) fail(`zig-out/web/index.html imports ./${mod} which is missing in zig-out/web`);
+}
 if (!html.includes("algo_count()")) fail("zig-out/web/index.html does not build its policy list from the module");
 if (!html.includes("algo_score(")) fail("zig-out/web/index.html does not show the module's policy scores");
 if (!html.includes("algo_speed(")) fail("zig-out/web/index.html does not show the module's per-move cost");

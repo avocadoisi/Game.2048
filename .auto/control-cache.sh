@@ -61,9 +61,11 @@ cc_build_inputs() { # path...
 
 # Every knob the nn binary reads is a GAME2048_* variable, and `env NAME=value` only adds to the
 # inherited environment, so the exported ones are part of the env of every command the arm runs.
+# The names come from `env`, not `compgen -e`: the nix devShell's bash is built without programmable
+# completion and has no `compgen`, which keyed every entry on an empty ambient env (#498).
 cc_ambient_env() {
   local name
-  while IFS= read -r name; do printf '%s=%q\n' "$name" "${!name}"; done < <(compgen -e | grep '^GAME2048_' | LC_ALL=C sort || true)
+  while IFS= read -r name; do printf '%s=%q\n' "$name" "${!name}"; done < <(env | sed -n 's/^\(GAME2048_[A-Za-z0-9_]*\)=.*/\1/p' | LC_ALL=C sort)
 }
 
 cc_diff() { # current stored -> the first element that is not in both
@@ -218,6 +220,20 @@ cc_selftest() {
 
   verdict=$(cc_lookup "$root" "${pairs[@]}")
   cc_expect 'miss no entry for this key' "$verdict" "after the truncated entry"
+
+  # The ambient env is every exported GAME2048_* knob. The expectations run in a subshell whose own
+  # knobs are cleared first, so the caller's environment cannot change what they mean.
+  (
+    for name in $(env | sed -n 's/^\(GAME2048_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
+    cc_expect '' "$(cc_ambient_env)" "no knob is not an empty element"
+    GAME2048_THREADS=3 GAME2048_BATCH_SIZE=6
+    export GAME2048_THREADS GAME2048_BATCH_SIZE
+    cc_expect $'GAME2048_BATCH_SIZE=6\nGAME2048_THREADS=3' "$(cc_ambient_env)" "the exported knobs are not listed in name order"
+    GAME2048_SHALLOW_PERCENT=20
+    cc_expect $'GAME2048_BATCH_SIZE=6\nGAME2048_THREADS=3' "$(cc_ambient_env)" "an unexported knob is part of the key"
+    export GAME2048_SHALLOW_PERCENT
+    cc_expect $'GAME2048_BATCH_SIZE=6\nGAME2048_SHALLOW_PERCENT=20\nGAME2048_THREADS=3' "$(cc_ambient_env)" "a newly exported knob is missing"
+  )
 
   rm -rf "$tmp"
   printf 'control-cache selftest: ok\n'

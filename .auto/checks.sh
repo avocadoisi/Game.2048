@@ -1,23 +1,51 @@
 #!/usr/bin/env bash
-# Gate for wasm speed experiments: shipped weights untouched, unit tests pass, wasm-smoke passes,
-# and the candidate must pick the identical move as the baseline on all 480 board solves.
+# Gate: the candidate model must not regress reach4096/reach8192 against the control at the same budget,
+# and the starts it trained from must be the ones the recipe asked for (#414).
 set -euo pipefail
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
-
-W1=678c263ab97f90630e3f031459c061d0f83ac8bdf765ab697dc8b681e3ff95fa
-W2=f4e28f7c7efb1d08a6335d3ef967fcf1ca7c7cd7fa0187204b7008878b269627
-[[ "$(shasum -a 256 ai/solver/nn_weights.bin | cut -d' ' -f1)" == "$W1" ]]
-[[ "$(shasum -a 256 ai/solver/nn_weights.f32.bin | cut -d' ' -f1)" == "$W2" ]]
-
+c=/tmp/game2048-mix-eval-control.log
+x=/tmp/game2048-mix-eval-candidate.log
+[[ -f "$c" && -f "$x" ]]
 zig build test-nn -Dslow-tests=false
-zig build test-nn-main -Dslow-tests=false
-zig build test-solver -Dslow-tests=false
-node scripts/wasm-smoke.mjs
-
 python3 - <<'PY'
-import json
-d = json.load(open('/tmp/wasm-bench.json'))
-print('wasm bench:', d)
-assert d['moveDiff'] == 0, f"moves changed: {d['moveDiff']}/{d['moveTotal']}"
-print('wasm move-identical gate OK')
+import re
+def read(p):
+    line = next(x for x in open(p) if x.startswith('nn 2-ply'))
+    return (float(re.search(r'avg score=([0-9.]+)', line).group(1)),
+            int(re.search(r'reach4096=(\d+)', line).group(1)),
+            int(re.search(r'reach8192=(\d+)', line).group(1)))
+c = read('/tmp/game2048-mix-eval-control.log')
+n = read('/tmp/game2048-mix-eval-candidate.log')
+print('control  ', c[0], c[1], c[2])
+print('candidate', n[0], n[1], n[2])
+assert n[1] >= c[1] - 4, 'reach4096 regression'
+assert n[2] >= c[2] - 4, 'reach8192 regression'
+
+# The start census (#414): the recipe names shares, but the boards the net actually starts from are what
+# it learns; a deep pool that quietly fell back (risk_min_tile found nothing at that tile) or a draw that
+# drifted would move the arm without showing in the score. measure.sh exports GAME2048_START_STATS=1 for
+# the candidate, so a missing census is a broken metric, not a skipped check.
+log = '/tmp/game2048-mix-candidate.log'
+text = open(log).read()
+
+
+def last(name):
+    found = None
+    for match in re.finditer(r'^METRIC %s=(\S+)$' % re.escape(name), text, re.M):
+        found = match
+    assert found, 'no METRIC %s in %s (GAME2048_START_STATS=1)' % (name, log)
+    return float(found.group(1))
+
+
+bands = {b: last('start_share_' + b) for b in ('risk', 'shallow', 'mid', 'opening')}
+assert abs(sum(bands.values()) - 1) < 0.01, 'the band shares do not add up: %r' % bands
+configured_risk = last('start_configured_risk')
+configured_shallow = last('start_configured_shallow')
+realized_risk = bands['risk']
+realized_shallow = bands['shallow'] + bands['mid']
+print('start census: risk %.3f (asked %.2f), mid-depth %.3f (asked %.2f), opening %.3f, redraws %d, fallbacks %d'
+      % (realized_risk, configured_risk, realized_shallow, configured_shallow, bands['opening'],
+         last('start_risk_redraws'), last('start_risk_fallbacks')))
+assert abs(realized_risk - configured_risk) <= 0.02, 'risk share %.3f vs asked %.2f' % (realized_risk, configured_risk)
+assert abs(realized_shallow - configured_shallow) <= 0.02, 'mid-depth share %.3f vs asked %.2f' % (realized_shallow, configured_shallow)
 PY
