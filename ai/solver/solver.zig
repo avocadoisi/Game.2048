@@ -172,7 +172,7 @@ pub fn stopRootPool() void {
     nn.stopRootPool();
 }
 
-pub const Policy = enum { random, greedy, expectimax, mcts, beam, expectimax_tt, ga, nn, nn2, nnmcts, nnbeam, expectimax_id, nn3, ntuple, nn3e, nn2e3, nn2e4, nn2e4r };
+pub const Policy = enum { random, greedy, expectimax, mcts, beam, expectimax_tt, ga, nn, nn2, nnmcts, nnbeam, expectimax_id, nn3, ntuple, nn3e, nn2e3, nn2e4, nn2e4r, nn2e4rn };
 
 /// What every layer needs to know about one `Policy`; the name itself is `@tagName`. Keeping it in
 /// one table is the point of : the ranking, the HTTP UI and the WASM build used to carry three
@@ -227,6 +227,7 @@ pub const policy_info = [_]PolicyInfo{
     .{ .policy = .nn2e3, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ3手先まで探索する（2-ply + 終盤1手、#501）。2手読みの 2.4 倍の葉で +4% 前後。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 157,727 点", .speed = "2〜40 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=95,16384=0" },
     .{ .policy = .nn2e4, .depth = 0, .ranked = false, .description = "nn2 のまま、空きマスが2以下になった終盤だけ4手先まで探索する（2-ply + 終盤2手、#501）。葉は 2手読みの約12倍だが nn3e（3手全面+終盤4手）の約6割の葉で同等以上。score と reach は現行 net の ranking（seed 1000、40 局）の実測", .score = "平均 165,952 点", .speed = "2〜430 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=98,16384=2" },
     .{ .policy = .nn2e4r, .depth = 0, .ranked = false, .description = "nn2e4 に終盤の確率回収を入れたもの。空きマス 2 以下の 4-ply で、カットされた低確率 spawn を捨てず 1 段浅く評価して元の確率で足し合わせる（recover cut 3e-2）。nn2e4 との pairrow 336 ペアでは +1,951 ± 2,087 点と統計的には互角だが、葉と CPU 時間が約半分（V8 でも平均 17.1→8.1 ms/手、p95 86→33 ms の実測）", .score = "平均 154,694 点", .speed = "1〜75 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=92,16384=0" },
+    .{ .policy = .nn2e4rn, .depth = 0, .ranked = false, .description = "nn2e4r と同じ 2-ply 序中盤 + 終盤 4-ply だが、経路確率を empties で正規化した真の確率にして cutoff 1.2e-3 まで緩めたもの。低確率枝の浅い回収を減らして終盤のフル 4-ply 枝を増やし、nn2e4r より探索量を約 1.85 倍に増やす。nn2e4r との paired 6 ブロック 384 ペア（seeds 200000/230000〜234000）では平均 +1,617 ± 1,866 点（screen +3,910 ± 5,084）、reach8192 は 97% 前後で互角〜やや上", .score = "平均 165,152 点", .speed = "2〜140 ms", .reach = "256=100,512=100,1024=100,2048=100,4096=100,8192=97,16384=2" },
 };
 
 // The table is indexed by `@intFromEnum`, so a missing, out-of-order or unexplained variant is a
@@ -312,6 +313,7 @@ pub fn scoreRootMove(policy: Policy, state: GameState, dir: Direction) ?f64 {
         .nn2e3 => .phase_e3,
         .nn2e4 => .phase_e4,
         .nn2e4r => .e4_rec,
+        .nn2e4rn => .e4_rec_all_norm,
         else => return null,
     };
     return nn.scoreRootMoveValue(nnValue(), state, mode, dir, nn.sharedValueCache());
@@ -391,7 +393,7 @@ pub fn chooseOne(comptime policy: Policy, state: GameState, rng: std.Random, dep
         // 1-ply greedy from the quantized n-tuple table
         .ntuple => return if (ntupleTable()) |q| ntuple.bestMoveQuantized(q, state) else null,
         // The net is parsed once per thread and reused by reference, never copied per move.
-        .nn, .nn2, .nn3, .nn3e, .nn2e3, .nn2e4, .nn2e4r, .nnmcts, .nnbeam => {
+        .nn, .nn2, .nn3, .nn3e, .nn2e3, .nn2e4, .nn2e4r, .nn2e4rn, .nnmcts, .nnbeam => {
             const net = nnNet();
             return switch (policy) {
                 .nn => nn.bestMoveValue(nnValue(), state, .chance),
@@ -405,6 +407,7 @@ pub fn chooseOne(comptime policy: Policy, state: GameState, rng: std.Random, dep
                 .nn2e3 => nn.bestMoveValue(nnValue(), state, .phase_e3),
                 .nn2e4 => nn.bestMoveValue(nnValue(), state, .phase_e4),
                 .nn2e4r => nn.bestMoveValue(nnValue(), state, .e4_rec),
+                .nn2e4rn => nn.bestMoveValue(nnValue(), state, .e4_rec_all_norm),
                 .nnmcts => nnmctsMove(net, state, rng),
                 // the sampled beam stays below nn2's leaf count.
                 .nnbeam => if (nnBeamBest(net, state, rng)) |best| best.first_move else null,
@@ -1765,10 +1768,10 @@ test "iterative deepening never deepens without an advancing clock" {
 // it: it names its policies in `wasm.policies`.
 test "Policy order is the ranking order" {
     const abi = [_][]const u8{
-        "random",        "greedy",        "expectimax", "mcts",   "beam",
-        "expectimax_tt", "ga",            "nn",         "nn2",    "nnmcts",
-        "nnbeam",        "expectimax_id", "nn3",        "ntuple", "nn3e",
-        "nn2e3",         "nn2e4",         "nn2e4r",
+        "random",        "greedy",        "expectimax", "mcts",    "beam",
+        "expectimax_tt", "ga",            "nn",         "nn2",     "nnmcts",
+        "nnbeam",        "expectimax_id", "nn3",        "ntuple",  "nn3e",
+        "nn2e3",         "nn2e4",         "nn2e4r",     "nn2e4rn",
     };
     try std.testing.expectEqual(abi.len, std.enums.values(Policy).len);
     for (std.enums.values(Policy), 0..) |p, i| try std.testing.expectEqualStrings(abi[i], @tagName(p));
@@ -2336,14 +2339,16 @@ test "ntuple policy plays a legal move from the quantized table (#129)" {
     try std.testing.expect(state.slide(move).changed);
 }
 
-test "nn2e4r policy maps to recover-cut endgame mode and scores root moves for workers" {
+test "nn2e4r and nn2e4rn map to recover modes and score root moves for workers" {
     const state = GameState{ .board = .{
         .{ 1024, 512, 256, 128 },
         .{ 64, 32, 16, 8 },
         .{ 4, 2, 4, 0 },
         .{ 0, 0, 0, 0 },
     } };
-    var prng = std.Random.DefaultPrng.init(7);
-    const dir = choose(.nn2e4r, state, prng.random(), 0) orelse return error.NoMove;
-    try std.testing.expect(scoreRootMove(.nn2e4r, state, dir) != null);
+    inline for ([_]Policy{ .nn2e4r, .nn2e4rn }) |policy| {
+        var prng = std.Random.DefaultPrng.init(7);
+        const dir = choose(policy, state, prng.random(), 0) orelse return error.NoMove;
+        try std.testing.expect(scoreRootMove(policy, state, dir) != null);
+    }
 }

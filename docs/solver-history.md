@@ -6067,3 +6067,25 @@ cutoff 1.1e-3 は leaves 1.91x で screen 差ほぼ 0、5e-3 は leaves 1.05x �
 で棄却。正規化経路確率の追加と row 77 は opt-in として残すが、既定 `nn2e4r` は変更しない。
 結論は前回までと同じ: 固定 value net では探索スケジュール/深さの再投資による score 改善は
 検出できず、深さより価値関数そのものが律速。
+
+### 2026-12-27: `nn2e4rn`（normalized deeper endgame, cutoff 1.2e-3）を既定へ採用・デプロイ
+
+`pairrow` deeper-search screen の row 77（`Mode.e4_rec_all_norm`, cutoff 1.2e-3）を
+`Policy.nn2e4rn` として末尾に追加し、ブラウザ既定を `nn2e4rn` に切り替えた。
+
+- 内容: 序中盤は従来どおり 2-ply フル幅、終盤（空き ≤2）は 4-ply。`cprob` を `empties` で正規化した
+  true path probability に直し、recover cutoff を `1.2e-3` まで緩めた。低確率枝を浅く回収しつつ
+  終盤のフル 4-ply 枝を増やし、`nn2e4r` 比 leaves/CPU は約 1.85 倍（旧 `phase_e4` よりはやや安い）。
+- 計測（row 74 `nn2e4r` との同一 spawn tape 64 ペア、すべて未使用 seed）:
+  - screen 200000: +3,910.7 ± 5,083.5
+  - fresh 230000: −2,296.9 ± 5,028.9 / 231000: +3,857.1 ± 5,347.0 / 232000: +3,853.7 ± 3,039.8
+  - fresh 233000: −2,309.2 ± 4,941.4 / 234000: +2,684.3 ± 3,456.0
+  - 6 ブロック合計: **+1,617 ± 1,866（t ≈ 0.87、4/6 正）**。統計的確定ではないが正の point estimate と
+    探索量増（leaves 1.84〜1.86x）をユーザー判断で採用。
+- 配線: `Policy.nn2e4rn`（末尾追加で既存 ABI index 不変）、`policy_info`、`scoreRootMove`、
+  `wasm.policies`、`src/web/index.static.html`（既定・worker pool 対象）、
+  `scripts/wasm-root.test.mjs` / `wasm-sequence.mjs` に追加。`zig build test-solver -Dslow-tests=false`
+  （53 pass / 6 skip）、`zig build wasm -Doptimize=ReleaseFast`（888,369 B、7 policies）、
+  `wasm-smoke.mjs`、`node --test scripts/*.test.mjs`（50 pass）、
+  `wasm-sequence.mjs nn2e4rn 9000 60` を確認。
+- 出荷: `scripts/deploy-pages.sh` で gh-pages に反映（本項のコミット後）。
