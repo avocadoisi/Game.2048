@@ -52,6 +52,10 @@ pub fn build(b: *std.Build) void {
     // indexed by the two cells' levels, built once from the net. 1.14x per move on native at the same
     // moves; the cost is 1 MiB of static memory, which the browser module pays at instantiate.
     const nn_pair_lut = b.option(bool, "nn-pair-lut", "install the pair LUT in the leaf (#422, 1 MiB, 1.14x per move)") orelse true;
+    // Quantized int16 leaf (`ai/solver/qleaf.zig`): replaces the f32 leaf's first two layers with an
+    // i16 pair LUT and an i16*i16->i32 dot. About 1.25x faster leaf at a mean |dV| of 0.005 and ~2%
+    // different search moves; default off until the paired full-game check is in.
+    const nn_qleaf = b.option(bool, "nn-qleaf", "use the quantized int16 leaf for the f32 search leaf (default true)") orelse true;
     // Reward shaping (#148): potential-based shaping on the empty-cell count, gamma = 1. 0 (default)
     // is the shipped reward, so the default build and every measured number stay unchanged.
     const nn_shaping = b.option(f64, "shaping", "reward shaping weight on the empty-cell potential (default 0)") orelse 0;
@@ -74,6 +78,7 @@ pub fn build(b: *std.Build) void {
     width_opts.addOption(f64, "leaky", nn_leaky);
     width_opts.addOption(bool, "f32_weights", nn_f32);
     width_opts.addOption(bool, "pair_lut", nn_pair_lut);
+    width_opts.addOption(bool, "qleaf", nn_qleaf);
     width_opts.addOption(f64, "shaping", nn_shaping);
     width_opts.addOption(f64, "step", nn_step_bonus);
     width_opts.addOption(bool, "slow_tests", slow_tests);
@@ -93,9 +98,14 @@ pub fn build(b: *std.Build) void {
     wasm_width_opts.addOption(f64, "leaky", nn_leaky);
     wasm_width_opts.addOption(bool, "f32_weights", true);
     wasm_width_opts.addOption(bool, "pair_lut", nn_pair_lut);
+    wasm_width_opts.addOption(bool, "qleaf", nn_qleaf);
     wasm_width_opts.addOption(f64, "shaping", nn_shaping);
     wasm_width_opts.addOption(f64, "step", nn_step_bonus);
     wasm_width_opts.addOption(bool, "slow_tests", slow_tests);
+
+    // One module per options step, shared by `nn` and `qleaf` (both read nn_width).
+    const nn_width_mod = width_opts.createModule();
+    const wasm_nn_width_mod = wasm_width_opts.createModule();
 
     const parallel_mod = b.addModule("parallel", .{
         .root_source_file = b.path("ai/solver/parallel.zig"),
@@ -128,7 +138,20 @@ pub fn build(b: *std.Build) void {
             .{ .name = "parallel", .module = parallel_mod },
             .{ .name = "stats", .module = stats_mod },
             .{ .name = "blob", .module = blob_mod },
-            .{ .name = "nn_width", .module = width_opts.createModule() },
+            .{ .name = "nn_width", .module = nn_width_mod },
+        },
+    });
+
+    // Quantized leaf (i16 pair LUT + i16/i32 dot) for the f32 search leaf; own module so `nn`'s
+    // compile time is unchanged. `-Dnn-qleaf` switches the solver / wasm / nn eval onto it.
+    const qleaf_mod = b.addModule("qleaf", .{
+        .root_source_file = b.path("ai/solver/qleaf.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+            .{ .name = "nn", .module = nn_mod },
+            .{ .name = "nn_width", .module = nn_width_mod },
         },
     });
 
@@ -181,6 +204,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "game_limit", .module = game_limit_mod },
             .{ .name = "nn", .module = nn_mod },
             .{ .name = "ntuple", .module = ntuple_mod },
+            .{ .name = "qleaf", .module = qleaf_mod },
         },
     });
 
@@ -454,6 +478,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "core", .module = core_mod },
                 .{ .name = "solver", .module = solver_mod },
                 .{ .name = "nn", .module = nn_mod },
+                .{ .name = "qleaf", .module = qleaf_mod },
                 .{ .name = "game_limit", .module = game_limit_mod },
                 .{ .name = "parallel", .module = parallel_mod },
                 .{ .name = "stats", .module = stats_mod },
@@ -573,6 +598,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "core", .module = core_mod },
                 .{ .name = "nn", .module = nn_mod },
+                .{ .name = "qleaf", .module = qleaf_mod },
             },
         }),
     });
@@ -587,6 +613,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "core", .module = core_mod },
                 .{ .name = "nn", .module = nn_mod },
+                .{ .name = "qleaf", .module = qleaf_mod },
             },
         }),
     });
@@ -751,7 +778,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "game_limit", .module = wasm_game_limit_mod },
             .{ .name = "parallel", .module = wasm_parallel_mod },
             .{ .name = "blob", .module = wasm_blob_mod },
-            .{ .name = "nn_width", .module = wasm_width_opts.createModule() },
+            .{ .name = "nn_width", .module = wasm_nn_width_mod },
         },
     });
     const wasm_ntuple_mod = b.addModule("ntuple-wasm", .{
@@ -764,6 +791,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "game_limit", .module = wasm_game_limit_mod },
         },
     });
+    const qleaf_wasm_mod = b.addModule("qleaf-wasm", .{
+        .root_source_file = b.path("ai/solver/qleaf.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = wasm_core_mod },
+            .{ .name = "nn", .module = wasm_nn_mod },
+            .{ .name = "nn_width", .module = wasm_nn_width_mod },
+        },
+    });
     const wasm_solver_mod = b.addModule("solver-wasm", .{
         .root_source_file = b.path("ai/solver/solver.zig"),
         .target = wasm_target,
@@ -773,6 +810,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "game_limit", .module = wasm_game_limit_mod },
             .{ .name = "nn", .module = wasm_nn_mod },
             .{ .name = "ntuple", .module = wasm_ntuple_mod },
+            .{ .name = "qleaf", .module = qleaf_wasm_mod },
         },
     });
     // Which policies the browser module ships is deploy config, not code: the list lives in

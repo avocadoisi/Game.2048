@@ -1285,6 +1285,13 @@ pub const Value = union(enum) {
     pair: *const Pair,
     pair32: *const Pair32,
     ens32: *const Ens32,
+    /// Custom leaf hook (prototype: `qleaf.QuantLeaf`), returns the same units as the f32 leaf.
+    hook: *const LeafHook,
+};
+
+pub const LeafHook = struct {
+    ctx: *const anyopaque,
+    func: *const fn (ctx: *const anyopaque, board: Board) f64,
 };
 
 threadlocal var pair_cache_a: Cache = undefined;
@@ -1307,6 +1314,7 @@ pub fn valueAt(value: Value, board: Board, cache: *Cache) f64 {
             for (e.nets) |n| sum += forwardF32(n, board);
             break :blk sum / @as(f64, @floatFromInt(e.nets.len));
         },
+        .hook => |h| h.func(h.ctx, board),
     };
 }
 
@@ -9348,6 +9356,34 @@ test "the pair LUT leaf matches forwardLeafF32 on every board of a game (#422)" 
     // Worst over the 5,610 boards of these two games: 1.335e-5 (`nn.test` run of 2026-12-10), which
     // is f32 rounding from summing 8 pair rows instead of 16 single rows, not a different function.
     try std.testing.expect(worst < 1e-4);
+}
+
+test "a pair LUT installed for one f32 net leaves another net's leaf alone" {
+    const net = try parse(@embedFile("nn_weights.bin"));
+    const net32 = toF32(&net);
+    // A second net in the same process (what `pairw` holds): perturb a first-layer bias so its leaf
+    // differs from the owner's. Without the owner check the LUT of `net32` would evaluate `other`
+    // with the wrong first-layer weights and its value would silently jump.
+    var other = net32;
+    for (&other.w1) |*row| row[0] += 4.0;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const table = try buildPairLut(arena.allocator(), &net32);
+    var board: Board = std.mem.zeroes(Board);
+    board[0][0] = 1024;
+    board[0][1] = 512;
+    board[1][0] = 256;
+    board[2][3] = 128;
+    board[3][3] = 64;
+    var cache: Cache = .{};
+    const want = forwardLeafF32(&other, board, &cache);
+    setPairLutTable(table, &net32);
+    defer setPairLutTable(null, null);
+    try std.testing.expectEqual(want, forwardLeafF32(&other, board, &cache));
+    // The owner still reads its table (same function as before the owner check).
+    try std.testing.expectEqual(forwardLeafF32PairLut(&net32, table, board), forwardLeafF32(&net32, board, &cache));
+    // And the wrong table really would have moved the other net's leaf (the bug this guards).
+    try std.testing.expect(@abs(forwardLeafF32PairLut(&other, table, board) - want) > 1e-3);
 }
 
 test "the pair LUT is one row per pair value (#422)" {

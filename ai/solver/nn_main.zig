@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("core");
 const solver = @import("solver");
 const nn = @import("nn");
+const qleaf = @import("qleaf");
 const parallel = @import("parallel");
 const cli = @import("args.zig");
 const bench = @import("bench.zig");
@@ -112,6 +113,8 @@ const usage =
     \\                loads a plain base from GAME2048_TAIL_BASE (default ai/solver/nn_weights.bin)
     \\                and writes a distinct 2048-TH file to weights_path
     \\  pairleaf      (#260) A = current, B = omit the last reward before a leaf; same spawn tape,
+    \\  pairq        A = f32 pair-LUT leaf, B = the int16 quantized leaf (`qleaf`) on the same net and
+    \\                spawn tape; search mode from arg 11 (default `deep`, any `nn.Mode` name). eval-only
     \\  pairesn       (#361) A = one net, B = the mean of A's net and the extra path; same spawn tape,
     \\                optional search mode `deep` (default) or `deep3` at arg 12
     \\  pairrow       (#267) paired comparison of two eval rows: A = the row index at the dump slot
@@ -309,6 +312,7 @@ const Variant = enum {
     pairw,
     tailhead,
     pairleaf,
+    pairq,
     pairesn,
     pairrow,
     leaf,
@@ -338,8 +342,9 @@ const TeacherKind = enum { none, write, append };
 
 /// Which two sides a paired run plays on one spawn tape. `tape` replays one net at `deep` then
 /// `deep3`, `weights` loads a second file from the dump slot, `ens` averages the two nets, `leaf`
-/// drops the leaf reward on B, and `rows` compares two eval rows of the table.
-const PairKind = enum { tape, weights, ens, leaf, rows };
+/// drops the leaf reward on B, `qleaf` evaluates B with the quantized int16 leaf instead of the f32
+/// leaf, and `rows` compares two eval rows of the table.
+const PairKind = enum { tape, weights, ens, leaf, qleaf, rows };
 
 /// PopArt target normalization; `resume` reloads the `<weights_path>.popart` sidecar as well.
 const PopArtKind = enum { none, fresh, @"resume" };
@@ -472,6 +477,7 @@ const variant_specs = [_]VariantSpec{
     .{ .variant = .clip, .build = &buildClip, .rows = false, .max_args = .clip, .clip = true },
     .{ .variant = .pairw, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .weights },
     .{ .variant = .pairleaf, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .leaf, .eval_only = true },
+    .{ .variant = .pairq, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .qleaf, .eval_only = true },
     .{ .variant = .pairesn, .build = &buildPlain, .rows = false, .max_args = .pairw_pairleaf, .pair = .ens },
     .{ .variant = .pairrow, .build = &buildPlain, .rows = false, .max_args = .pairrow, .pair = .rows, .eval_only = true },
     .{ .variant = .leaf, .build = &buildLeaf, .eval_only = true },
@@ -1375,6 +1381,12 @@ fn parsePairLeafMode(arg: ?[]const u8) ?nn.Mode {
     return null;
 }
 
+/// `pairq` search mode: any `nn.Mode` name, default `deep`.
+fn parsePairQMode(arg: ?[]const u8) ?nn.Mode {
+    const text = arg orelse return .deep;
+    return std.meta.stringToEnum(nn.Mode, text);
+}
+
 /// `pairrow` row index: a 0-based index into `all_rows`, so `15` is the shipped 3-ply row.
 fn parsePairRow(arg: ?[]const u8) ?usize {
     const text = arg orelse return null;
@@ -2030,6 +2042,11 @@ const PairPhase = struct {
 /// The `pair` / `pairw` / `pairleaf` / `pairesn` / `pairrow` phase, lifted out of `main` (#444).
 /// Everything it touches comes in through `PairPhase`, so `main` keeps read -> build -> run.
 fn runPairPhase(p: PairPhase) !void {
+    // Two f32 nets with different weights cannot share one pair LUT (#422). The owner check in
+    // `forwardLeafF32` keeps the second net correct, but it then reads the non-LUT leaf whose
+    // rounding differs from A's by ~1e-5; drop the LUT for both sides so a paired game turns on
+    // the nets and not on which side had the table.
+    if (p.spec.pair == .weights or p.spec.pair == .ens) nn.setPairLutTable(null, null);
 
     // Paired comparison: play one game with A (`deep`), then replay the same spawns with B
     // (`deep3`), so both see identical tiles. The per-game difference has much less noise than two
@@ -2039,7 +2056,20 @@ fn runPairPhase(p: PairPhase) !void {
     var net32_b: nn.Net32 = undefined;
     var pair_ens: nn.Pair = undefined;
     var pair_ens32: nn.Pair32 = undefined;
-    const pair_b_value: nn.Value = if (p.spec.pair == .weights or p.spec.pair == .ens) blk: {
+    var qleaf_b: qleaf.QuantLeaf = undefined;
+    var qleaf_hook_b: nn.LeafHook = undefined;
+    var qleaf_b_ready = false;
+    defer if (qleaf_b_ready) qleaf_b.deinit(p.init.gpa);
+    if (p.spec.pair == .qleaf and comptime !nn.f32_weights) {
+        std.debug.print("pairq needs the f32 net build (-Dnn-f32)\n{s}", .{usage});
+        return;
+    }
+    const pair_b_value: nn.Value = if (p.spec.pair == .qleaf) blk: {
+        qleaf_b = try qleaf.QuantLeaf.init(p.init.gpa, p.net32, qleaf.shipped_mode);
+        qleaf_b_ready = true;
+        qleaf_hook_b = .{ .ctx = @ptrCast(&qleaf_b), .func = qleaf.hookForward };
+        break :blk .{ .hook = &qleaf_hook_b };
+    } else if (p.spec.pair == .weights or p.spec.pair == .ens) blk: {
         // The second path sits in the dump slot (index 11): `pairw` has no dump to read.
         if (p.args.len <= 11) {
             std.debug.print("{s} needs the second weights path after the `-` par slot\n{s}", .{ p.variant, usage });
@@ -2049,8 +2079,17 @@ fn runPairPhase(p: PairPhase) !void {
         if (comptime nn.f32_weights) {
             net32_b = nn.toF32(&net_b);
             if (p.spec.pair == .ens) {
-                pair_ens32 = .{ .a = if (p.eval_value == .f32) p.eval_value.f32 else &net32_b, .b = &net32_b };
+                // The ensemble stays on the f32 leaves for both sides: an average of two nets is
+                // not a pair of quantized leaves.
+                const a_f32: *const nn.Net32 = if (p.eval_value == .f32) p.eval_value.f32 else p.net32;
+                pair_ens32 = .{ .a = a_f32, .b = &net32_b };
                 break :blk .{ .pair32 = &pair_ens32 };
+            }
+            if (comptime qleaf.enabled) {
+                qleaf_b = try qleaf.QuantLeaf.init(p.init.gpa, &net32_b, qleaf.shipped_mode);
+                qleaf_b_ready = true;
+                qleaf_hook_b = .{ .ctx = @ptrCast(&qleaf_b), .func = qleaf.hookForward };
+                break :blk .{ .hook = &qleaf_hook_b };
             }
             break :blk .{ .f32 = &net32_b };
         }
@@ -2129,9 +2168,13 @@ fn runPairPhase(p: PairPhase) !void {
     var b_leaves: u64 = 0;
     var a_reach_8192: usize = 0;
     var b_reach_8192: usize = 0;
+    const a_value: nn.Value = if (comptime nn.f32_weights)
+        (if (p.spec.pair == .qleaf or p.spec.pair == .ens) .{ .f32 = p.net32 } else p.eval_value)
+    else
+        p.eval_value;
     const sides = PairCtx{
         .kind = p.kind,
-        .value = p.eval_value,
+        .value = a_value,
         .b_value = pair_b_value,
         .opts = p.opts,
         .leaf_mode = p.leaf_mode,
@@ -2724,7 +2767,16 @@ pub fn main(init: std.process.Init) !void {
         net32 = nn.toF32(&net);
         // Two-cell first-layer LUT (#422): built once and left installed for every f32 leaf.
         const table = try nn.buildPairLut(init.arena.allocator(), &net32);
-        nn.setPairLutTable(table);
+        nn.setPairLutTable(table, &net32);
+        // `-Dnn-qleaf` evaluates the rows with the quantized leaf; GAME2048_EVAL_QLEAF=0 forces f32.
+        const force_f32 = if (init.environ_map.get("GAME2048_EVAL_QLEAF")) |t| std.mem.eql(u8, t, "0") else false;
+        if (qleaf.enabled and !force_f32) {
+            const ql = try init.arena.allocator().create(qleaf.QuantLeaf);
+            ql.* = try qleaf.QuantLeaf.init(init.arena.allocator(), &net32, qleaf.shipped_mode);
+            const hook = try init.arena.allocator().create(nn.LeafHook);
+            hook.* = .{ .ctx = @ptrCast(ql), .func = qleaf.hookForward };
+            break :blk .{ .hook = hook };
+        }
         break :blk .{ .f32 = &net32 };
     } else .{ .single = &net };
     if (spec.pair) |pair_kind| {
@@ -3474,14 +3526,14 @@ test "only a promising first timeout may use the extension (#336)" {
 
 test "variant table lists every accepted variant name once (#314)" {
     const names = [_][]const u8{
-        "base",         "backward", "replay",    "tnet",      "priority",  "midgame",  "midmix",    "sym",
-        "symlam",       "symbatch", "rsym",      "rtgt",      "td1t",      "explore",  "explore20", "open8",
-        "nstep",        "death",    "t2",        "p2",        "tp2",       "d2",       "d3",        "dumpp2",
-        "tch",          "tchadd",   "dist",      "dson",      "oi",        "oi16",     "resume",    "mstd",
-        "dump",         "riskdump", "riskdump2", "restart",   "mix10",     "mix25",    "riskmix25", "riskmix",
-        "adam",         "tailw",    "clamp",     "shape",     "clip",      "pairw",    "pairesn",   "pairleaf",
-        "pairrow",      "leaf",     "pair",      "par",       "lam",       "rlam",     "popart",    "tailhead",
-        "popartresume", "expspawn", "expspawn1", "expspawn2", "resumexp1", "resumep2", "open16",
+        "base",     "backward",     "replay",    "tnet",      "priority",  "midgame",   "midmix",    "sym",
+        "symlam",   "symbatch",     "rsym",      "rtgt",      "td1t",      "explore",   "explore20", "open8",
+        "nstep",    "death",        "t2",        "p2",        "tp2",       "d2",        "d3",        "dumpp2",
+        "tch",      "tchadd",       "dist",      "dson",      "oi",        "oi16",      "resume",    "mstd",
+        "dump",     "riskdump",     "riskdump2", "restart",   "mix10",     "mix25",     "riskmix25", "riskmix",
+        "adam",     "tailw",        "clamp",     "shape",     "clip",      "pairw",     "pairesn",   "pairleaf",
+        "pairq",    "pairrow",      "leaf",      "pair",      "par",       "lam",       "rlam",      "popart",
+        "tailhead", "popartresume", "expspawn",  "expspawn1", "expspawn2", "resumexp1", "resumep2",  "open16",
     };
     try std.testing.expectEqual(names.len, variant_specs.len);
     for (variant_specs, 0..) |spec, i| {
@@ -3524,7 +3576,7 @@ test "variant table resume and dump sets match the old hand lists (#314)" {
 
 test "variant table rows flag matches the old row_spec exclusion (#314)" {
     const no_rows = [_][]const u8{
-        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "pair", "pairleaf", "pairrow", "pairesn",
+        "dist", "dson", "adam", "tailw", "clamp", "shape", "tnet", "clip", "pairw", "pair", "pairleaf", "pairq", "pairrow", "pairesn",
     };
     var no_rows_count: usize = 0;
     for (variant_specs) |spec| {
@@ -3563,8 +3615,8 @@ test "variant table carries the run facts every variant name used to be compared
     }.f;
     const teachers = [_][]const u8{ "tch", "tchadd" };
     const appends = [_][]const u8{"tchadd"};
-    const paired = [_][]const u8{ "pair", "pairw", "pairleaf", "pairesn", "pairrow" };
-    const eval_only = [_][]const u8{ "leaf", "pairleaf", "pairrow" };
+    const paired = [_][]const u8{ "pair", "pairw", "pairleaf", "pairq", "pairesn", "pairrow" };
+    const eval_only = [_][]const u8{ "leaf", "pairleaf", "pairq", "pairrow" };
     const staged = [_][]const u8{"mstd"};
     const optimistic = [_][]const u8{ "oi", "oi16" };
     const popart = [_][]const u8{ "popart", "popartresume" };
@@ -3603,6 +3655,7 @@ test "each paired variant names the two sides it plays (#444)" {
         .{ .name = "pairw", .kind = .weights },
         .{ .name = "pairesn", .kind = .ens },
         .{ .name = "pairleaf", .kind = .leaf },
+        .{ .name = "pairq", .kind = .qleaf },
         .{ .name = "pairrow", .kind = .rows },
     };
     for (expected) |e| try std.testing.expectEqual(e.kind, findVariant(e.name).?.pair.?);
@@ -3684,6 +3737,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "pairw", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "tailhead", .no_rows = 13, .no_rows_par = 13, .rows = 14 },
         .{ .name = "pairleaf", .no_rows = 12, .no_rows_par = 13, .rows = null },
+        .{ .name = "pairq", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairesn", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairrow", .no_rows = 13, .no_rows_par = 13, .rows = null },
         .{ .name = "leaf", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
@@ -3872,6 +3926,7 @@ test "each variant builds the options of its own branch family (#315)" {
         .{ .name = "pairw", .opts = .{} },
         .{ .name = "tailhead", .opts = .{ .restart_percent = 25, .risk_restart = true, .dump = &fixture.dump } },
         .{ .name = "pairleaf", .opts = .{} },
+        .{ .name = "pairq", .opts = .{} },
         .{ .name = "pairesn", .opts = .{} },
         .{ .name = "pairrow", .opts = .{} },
         .{ .name = "leaf", .opts = .{ .omit_leaf_reward = true } },

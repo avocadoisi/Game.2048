@@ -7,6 +7,7 @@ const Direction = core.Direction;
 const GameState = core.GameState;
 const nn = @import("nn");
 const ntuple = @import("ntuple");
+const qleaf = @import("qleaf");
 const builtin = @import("builtin");
 
 /// Re-export of the gate tier flag so targets that import `solver` (e.g. bench) can skip their
@@ -283,15 +284,33 @@ threadlocal var cached_net_f32: ?nn.Net32 = null;
 fn nnNetF32() *const nn.Net32 {
     if (cached_net_f32 == null) {
         cached_net_f32 = nn.toF32(nnNet());
-        // The pair LUT is built from the same conversion, once per thread (#422).
-        if (comptime nn.pair_lut) nn.installPairLut(&cached_net_f32.?);
+        // The pair LUT is built from the same conversion, once per thread (#422). With the
+        // quantized leaf it is not used (qleaf has its own i16 table), so do not allocate it.
+        if (comptime nn.pair_lut and !qleaf.enabled) nn.installPairLut(&cached_net_f32.?);
     }
     return &cached_net_f32.?;
 }
 
+/// Quantized leaf (#nn-qleaf): the f32 net's leaf evaluated with `qleaf`'s i16 pair LUT and
+/// i16*i16->i32 dot. One per thread; the 512 KiB LUT is shared read-only (`qleaf.installStatic`).
+threadlocal var cached_qleaf: qleaf.QuantLeaf = undefined;
+threadlocal var cached_qleaf_hook: nn.LeafHook = undefined;
+threadlocal var cached_qleaf_ready: bool = false;
+
+fn nnValueQleaf() nn.Value {
+    if (!cached_qleaf_ready) {
+        cached_qleaf = qleaf.QuantLeaf.installStatic(nnNetF32(), qleaf.shipped_mode);
+        cached_qleaf_hook = .{ .ctx = @ptrCast(&cached_qleaf), .func = qleaf.hookForward };
+        cached_qleaf_ready = true;
+    }
+    return .{ .hook = &cached_qleaf_hook };
+}
+
 /// The shipped net as the search's `Value`: f32 weights under `-Dnn-f32` (#348), f64 otherwise.
+/// With `-Dnn-qleaf` the f32 path returns the quantized leaf hook instead of the f32 leaf.
 pub fn nnValue() nn.Value {
     if (comptime nn.f32_weights) {
+        if (comptime qleaf.enabled) return nnValueQleaf();
         return .{ .f32 = nnNetF32() };
     } else {
         return .{ .single = nnNet() };
@@ -2267,13 +2286,13 @@ fn goldenPlay(policy: Policy, seed: u64, depth: u8) Golden {
 test "nn policy reproduces the same move sequence and score on a fixed seed" {
     if (!nn.slow_tests) return error.SkipZigTest;
     const g = goldenPlay(.nn, 20240601, 0);
-    // re-recorded with the frozen-corner-table recipe soup (nn_weights.bin sha256
-    // 678c263a...): a determinism pin, not a strength pin (was 147,772 / 8192 / 6,017 moves
-    // with the corner-2x2-head soup, 158,840 / 8192 / 6,633 with the net before it)
-    try std.testing.expectEqual(@as(u32, 164972), g.score);
-    try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
-    try std.testing.expectEqual(@as(u32, 6917), g.moves);
-    try std.testing.expectEqual(@as(u64, 7817655988475554744), g.checksum);
+    // re-recorded when the quantized int16 leaf became the shipped f32-leaf path (-Dnn-qleaf,
+    // qleaf.zig): a determinism pin, not a strength pin (was 164,972 / 8192 / 6,917 moves with
+    // the f32 pair-LUT leaf; the 1-ply chance policy's single fixed seed swings widely)
+    try std.testing.expectEqual(@as(u32, 80372), g.score);
+    try std.testing.expectEqual(@as(core.Tile, 4096), g.max_tile);
+    try std.testing.expectEqual(@as(u32, 3709), g.moves);
+    try std.testing.expectEqual(@as(u64, 16448821382442986504), g.checksum);
 }
 
 test "expectimax evaluation can reject an unfinished game (#336)" {
@@ -2287,19 +2306,14 @@ test "expectimax evaluation can reject an unfinished game (#336)" {
 test "nn2 policy reproduces the same move sequence and score on a fixed seed" {
     if (!nn.slow_tests) return error.SkipZigTest;
     const g = goldenPlay(.nn2, 20240601, 0);
-    // re-recorded with the frozen-corner-table recipe soup (nn_weights.bin sha256 678c263a...):
-    // a determinism pin, not a strength pin (was 125,324 / 8192 / 5,167 moves with the
-    // corner-2x2-head soup, 165,492 / 8192 / 6,798 with the net before it)
-    try std.testing.expectEqual(@as(u32, 144252), g.score);
+    // re-recorded when the quantized int16 leaf became the shipped f32-leaf path (-Dnn-qleaf):
+    // a determinism pin, not a strength pin (was 144,252 / 8192 / 5,835 moves and checksum
+    // 10587212368753678197 with the f32 pair-LUT leaf; the paired full-game diff at 2-ply is
+    // -1,036 +/- 1,866 over 400 pairs, docs/solver-history.md 2026-12-28)
+    try std.testing.expectEqual(@as(u32, 158412), g.score);
     try std.testing.expectEqual(@as(core.Tile, 8192), g.max_tile);
-    try std.testing.expectEqual(@as(u32, 5835), g.moves);
-    // Re-recorded when the f32 leaf became the default: score, tile and move count came out
-    // identical and only one near-tie flipped, so this stays a determinism pin, not a strength pin.
-    // Re-recorded again after the speed campaign tuned the same leaf (54ea82e folds the ReLU into
-    // layer 1's store, c60e146 fuses layer 2 with @mulAdd, c5ddb05 sets .optimized, 6e8cd6a batches
-    // layer 2, a5ee42e drops the f64 round trip): the rounded arithmetic moved back onto the f64
-    // leaf's outcome, so this value is now the one both -Dnn-f32=true and =false produce.
-    try std.testing.expectEqual(@as(u64, 10587212368753678197), g.checksum);
+    try std.testing.expectEqual(@as(u32, 6605), g.moves);
+    try std.testing.expectEqual(@as(u64, 17842262152338720440), g.checksum);
 }
 
 test "nn policy parses the weights once per thread, not once per move" {
