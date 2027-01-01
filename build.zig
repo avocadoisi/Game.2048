@@ -291,6 +291,40 @@ pub fn build(b: *std.Build) void {
     const bb_step = b.step("bb", "Run the packed bitboard expectimax (#349)");
     bb_step.dependOn(&bb_cmd.step);
 
+    // Exact / bounded endgame oracle on packed boards (probe for the endgame V error).
+    const oracle_mod = b.addModule("oracle", .{
+        .root_source_file = b.path("ai/solver/oracle.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "core", .module = core_mod },
+        },
+    });
+
+    const oracle_exe = b.addExecutable(.{
+        .name = "oracle",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ai/solver/oracle_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "nn", .module = nn_mod },
+                .{ .name = "solver", .module = solver_mod },
+                .{ .name = "oracle", .module = oracle_mod },
+                .{ .name = "parallel", .module = parallel_mod },
+            },
+        }),
+    });
+    const oracle_cmd = b.addRunArtifact(oracle_exe);
+    oracle_cmd.addPassthruArgs();
+
+    const oracle_step = b.step("oracle", "Probe an exact/bounded endgame expectimax against the shipped policies");
+    oracle_step.dependOn(&oracle_cmd.step);
+
+    const oracle_tests = b.addTest(.{ .filters = test_filters, .root_module = oracle_mod });
+    const run_oracle_tests = b.addRunArtifact(oracle_tests);
+
     const ranking_exe = b.addExecutable(.{
         .name = "ranking",
         .root_module = b.createModule(.{
@@ -810,6 +844,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "probe", .run = run_probe_tests },
         .{ .name = "corner-exit", .run = run_corner_exit_tests },
         .{ .name = "bb", .run = run_bb_tests },
+        .{ .name = "oracle", .run = run_oracle_tests },
     };
     for (targets) |t| {
         b.step(b.fmt("test-{s}", .{t.name}), b.fmt("Run the {s} unit tests only", .{t.name})).dependOn(&t.run.step);
