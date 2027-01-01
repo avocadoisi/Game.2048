@@ -6334,6 +6334,8 @@ net なので無関係）。`pairw` A=shipped vs B=corner-scratch が B 平均 6
   Pages status `built`、`index.html` の `DEFAULT_POLICY = "nn2e4rn"`。
 - 起動時線形メモリ **5.64 MB**（f32 葉の 6.16 MB から −0.5 MiB）、V8 `nn2e4r` 3.41 ms/move
   （同日の f32 葉 5.45 ms/move）。
+- 追記: row 78 追加後（`092fb7c`）にも再デプロイ。wasm **892,013 B**、sha256
+  `05a1cd52b3b7e566765e6f92e86c7f6b0178775eec6fc5494594978d28fa2950` が本番と一致。
 
 ## 2027-01-01: 途中盤面からの paired 評価（`pairrow` の pool 開始）
 
