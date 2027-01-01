@@ -729,3 +729,11 @@ Baseline row74 vs row74 = 0; gates leaves<=2.0x, ms<=2.2x.
   （a15_w11）に差し替え。pairq 検証は deep 400 ペア −1,036 ± 1,866、e4_rec_all_norm pooled 320 ペア
   −237 ± 2,389 で中立。wasm は線形メモリ −0.5 MiB、nn2e4r V8 3.41 vs 5.45 ms/move（同日）。
   golden 2 本再録。詳細は `docs/solver-history.md` 2026-12-28（採用）節。
+
+## 2027-01-01: `pairrow` pool 開始（mid-pool paired eval）
+
+- `pairrow ... <rowA> <rowB> <pool.dmp> <rung>` で、ペア i が pool の盤面 i から同一 tape で A/B を打つ
+  （`playTapedWithStatsValueOpts` が `start_board` を尊重）。
+- 実測: A/A = 0（4 ペア 2.1 s）。row2 vs row77 (rung 4096, 32 ペア, 154 s): +17,384 ± 5,829。
+  row60 vs row74 (32 ペア, 217 s): +5,051 ± 9,199、leaves/move 11,498 vs 5,481（既知の 2 倍速を再現）。
+- full-game より 3〜4 倍安い。pool 依存の交互作用には注意（評価専用 pool を使う）。

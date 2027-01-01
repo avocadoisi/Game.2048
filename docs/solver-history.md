@@ -6334,3 +6334,26 @@ net なので無関係）。`pairw` A=shipped vs B=corner-scratch が B 平均 6
   Pages status `built`、`index.html` の `DEFAULT_POLICY = "nn2e4rn"`。
 - 起動時線形メモリ **5.64 MB**（f32 葉の 6.16 MB から −0.5 MiB）、V8 `nn2e4r` 3.41 ms/move
   （同日の f32 葉 5.45 ms/move）。
+
+## 2027-01-01: 途中盤面からの paired 評価（`pairrow` の pool 開始）
+
+- 動機: full-game の paired 評価は 64 ペアで約 13 分・se ±4〜7k で、±1k 級の差を測るには何十ブロックも要る。
+  リポジトリに置いてある pool（`.auto/pools/risk-v2.dmp` など、2048/4096/8192 級の途中盤面の dump）から
+  A/B を同じ盤面・同じ spawn tape で打てば、ゲームが短く分散も小さいので安く測れるはず。
+- 実装:
+  - `nn.playTapedWithStatsValueOpts` が `Options.start_board` / `start_score` を尊重するようにした
+    （`start_board` のときは開幕 2 spawn を tape から引かず、その盤面から tail を打つ）。
+  - `pairrow` に任意引数 13/14 = pool パス と rung tile を追加（`maxArgs(pairrow)=15`）。
+    ペア `i` は `boards[i % found]` から開始し、A/B は同一盤面・同一 tape。
+    使い方: `nn 0 <per_range> <seed> 0 <ranges> pairrow 30 <weights> 1 - <rowA> <rowB> <pool.dmp> <rung>`
+  - `Options.start_board` の開幕 spawn なしの tape 記録/再生が一致するテストを nn.zig に追加。
+- 実測（同梱 net、`GAME2048_ROOT_THREADS=1 GAME2048_THREADS=4 GAME2048_PAIR_THREADS=4`）:
+  - A/A 対照（row 2 vs row 2、rung 4096、4 ペア、seed 500000）: **diff 0.0 ± 0.0**（2.1 s）。
+  - row 2 (`deep`) vs row 77 (`e4_rec_all_norm`)、rung 4096、32 ペア、seed 500000:
+    **+17,384 ± 5,829**（better 25 / worse 7、154 s）。tail avg 109,501 vs 126,885、
+    reach8192 30/32 vs 32/32、leaves/move 723 vs 10,334。1 ペア ~4.8 s wall（4 並列）で full-game の 3〜4 倍安い。
+  - row 60 (`phase_e4`) vs row 74 (`e4_rec`)、rung 4096、32 ペア、seed 501000: **+5,051 ± 9,199**
+    （better 17 / worse 15、217 s）。leaves/move 11,498 vs 5,481、ms/move 3.56 vs 1.75 —
+    full-game で言う「e4_rec は phase_e4 と互角で約 2 倍速い」が tail の pool でもそのまま出る。
+  - 判定: 計器として機能。full-game の代替ではない（pool 依存の交互作用は残る）が、探索/V の差の screening と
+    端末 tail の検証を短時間で回せる。
