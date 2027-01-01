@@ -556,3 +556,176 @@
 - Reads: midgame 3-ply ONLY works at all when anchored to 2-ply top-2 root pre-rank AND restricted to tight 3-5/3-6 empty
   boards with a 2e-2 spawn cut. Score deltas so far are small (+2k..+4k combined means, t ~1) -- statistically level with
   e4, not yet proven higher. Efficiency gain ~24-25% fewer leaves and ms/move with 3-ply midgame (deeper than e4's 2-ply).
+
+## 2026-12-26 deeper-search screen at 2x nn2e4r budget (seed 200000, 64 pairs)
+Baseline row74 vs row74 = 0; gates leaves<=2.0x, ms<=2.2x.
+- m3rec (row75: top2 3-ply 3-6 + e4_rec): -4,748 ± 4,057, leaves 1.24x -> reject.
+- e4_rec3 / exp2 (2-ply >=4, full-root 4-ply recover <=3): +38 ± 3,770, leaves 1.75x, ms1.74x.
+  Prior 192-pair vs phase_e4 +1,259 ± 2,950; neutral. No strong gain.
+- graded recovery (cut 2e-2 / 5e-3, 4-ply <=3): leaves 3.07x over budget, score -2,226 ± 4,833 -> reject. Cut 2e-2 is ~2x cost of 3e-2.
+- spawn-class local recovery (cut by spawn.p/empties, 2-tile full depth all paths): leaves 1.18x, score -5,728 ± 4,509, reach 60 vs 63 -> reject.
+  Keeping deep 2-tile paths full depth HURTS: path-probability pruning of deep low-cprob paths is beneficial (same direction as full-width losing to cut).
+- top2_mid3 (row73: top2 3-ply 3-6 + top2 4-ply <=2): -352 ± 3,682, leaves 1.56x -> reject.
+- e4_rec_top2 (2-ply >=5, top2 4-ply recover 3-4, full-root <=2): -956 ± 5,095, leaves 1.94x, reach 62 vs 63 -> reject.
+- So far no deeper-search variant beats nn2e4r on paired score at 2x budget; effects are within ~±5k noise and point estimates <= ~0.
+- Next structural direction: not wider/deeper expectation trees; try search *quality/pruning* changes or keep exp2 (+38 screen, neutral) only if needed.
+
+## 2026-12-26 deeper-search screen part 2 (all vs row74 nn2e4r, 64 pairs seed200000 unless noted)
+- row77 e4_rec_all_norm cutoff 1.3e-3 (true path-prob propagation, recover depth-1): screen +2,222.5 ±4,763, leaves 1.79x.
+  Fresh blocks 64 pairs each: 220000 +525.7±6,438, 221000 +1,112.8±6,071, 222000 -4,259.2±4,595.
+  Pooled 4 blocks ≈ -420 ±2,650, reach equal 250/256. Statistically neutral -> NOT confirmed as gain.
+- 1.1e-3 cutoff: leaves1.91x, screen diff +0.8 (and checks timeout under host load) -> discard.
+- 5e-3 cutoff: leaves1.05x, screen -11,431.6 ±4,788, reach 59 vs 63 -> pruning true-prob between 1.3e-3 and 5e-3 strongly hurts.
+- 3e-2 normalized cutoff (earlier): leaves0.50x, screen -2,430.4 ±3,875, reach64 vs63.
+- norm3 width<=3 cutoff7e-3: leaves1.57x, screen -623.4 ±4,809 -> widening band neutral/negative.
+- 5-ply endgame <=2 normalized cutoff3e-2 (e5_norm): leaves1.56x, ms1.59x, screen -2,056 ±4,560, reach61 vs63 -> deeper 5-ply still no gain even inside budget.
+- e4_rec_qe one-empty leaf-boundary death quiescence: leaves1.21x, screen -1,780 ±3,702, reach64 vs63 -> death quiescence not positive.
+- forced-move quiescence at depth boundary (1-2 empty afterstate) never triggered (bit-identical results).
+- big_min=4 conditional 4-ply recover at 3-4 empties: leaves0.96x (almost never fires), screen +746 ±3,748.
+- Learnings: (1) cprob passed to children is unnormalized spawn-product (missing /empties), so cutoff uses an inflated
+  path proxy; making it true path prob halves leaves at 3e-2 and moves optimum to ~1.3e-3. (2) 5-ply now fits 2x budget
+  with normalized prune but still no score gain. (3) Search depth/schedule changes at/full width all land within ±~5k noise
+  and pooled neutral vs nn2e4r; value function remains the limit.
+- normalized true-path hard cut (no shallow recovery) cutoff1.2e-3: leaves1.77x, ms1.71x, screen -6,004 ±3,869, reach 63/64 both -> shallow recovery is essential; dropping rare paths hurts.
+- iterative deepening (row75 mode row77 + id_budget=30000, id_margin=0.05): probe collapsed to first-legal-move play (score 6k/26k, 419/1373 moves) because early/mid 2-ply full-width first iteration exceeds 30k leaf-call budget -> best remains null -> firstLegalMove fallback. ID budget would need ~200k+ calls/move, over 2x leaf budget; closed.
+- transpose-leaf average only in endgame (row74 e4_rec + Phase.transpose_leaf): probe leaves 1.01x, ms 1.79x (within budget), score -14,228 on 2 pairs (both worse) -> consistent with #359 that V(s) != V(sT); reverted before full screen.
+- e4_rec + pad_margin 0.05 (full-width second opinion top2 when gap<=0.05): probe leaves1.82x, ms1.82x, pair scores -78k / +6k (one early death) -> matches #383 negative; reverted before full screen.
+- row77 + 3-ply normalized cutoff0.1 at exactly 3 empties (w3p3): screen +549.5 ±4,315.9, leaves1.80x, ms1.78x, reach63 vs63 -> neutral discard.
+- row77 + heavy 4-ply 3-empty band normalized0.2 (w3hi): screen -1,819.7 ±3,425.8, leaves1.91x -> discard.
+- row77 + conditional 4-ply normalized 0.4 at 3-4 empties when bigTiles>=2: screen exactly +2,222.5 / leaves1.79x / score169,193.6, bit-identical to row77 because big_min>=2 at 3-4 empties never triggered in 64 games (ladder big-tile condition is practically inert there; matches earlier big_min4 no-op). Discarded on tie.
+- row77 + 4-ply normalized0.2 at exactly3 empties only with big_min=1: screen -1,819.7 ±3,425.8, leaves1.91x, reach63 vs63. Same score/result as all-board cutoff0.2, so big_min=1 essentially fires on all late 3-empty boards; 4-ply at 3 empties still neutral/negative. Discard.
+- row77 + risk-seeking risk_weight=-0.1 endgame: probe leaves1.84x, ms2.05x, 2-pair diff -4,736 (both worse), no catastrophe but negative; not run full.
+- row77 + leaf_scale 0.9: screen -1,247.3 ±3,802.5, leaves1.75x, reach63 vs63 -> discard (probe +6.5k was noise). Scale 1 remains best on current net.
+- m3_norm_full: full-root 3-ply at 3-6 empties with normalized recover cutoff0.05 + e4_rec endgame: screen -475.6 ±3,723.8, leaves1.06x, ms1.05x, reach64 vs63 -> neutral discard.
+- row77 normalized cutoff 1.2e-3: screen +3,910.7 ±5,083.5 (kept #141, leaves1.86x, ms1.84x, reach64 vs63, reach16384 3 vs1). Fresh 64-pair seed230000: -2,296.9 ±5,028.9, reach63 vs63, leaves1.84x -> screen gain not confirmed; cutoff1.2 vs1.3 both noisy/neutral out-of-sample.
+- row77 + 4-ply normalized0.2 at exactly3 empties only when legal <=2 (e4_rec_norm_l3): screen +2,683.7 ±4,706.6, leaves1.85x, ms1.83x, reach64 vs63, >=16384 3 vs1 -> positive point estimate but below screen best3,910.7; leaves room, possibly noise; save as opted-out candidate (attempt 6ef9b50).
+- row77 cutoff1.2e-3 fresh seed231000: +3,857.1 ±5,347.0, reach60 vs58, leaves1.85x. Combined fresh 230000/231000 ~+780 ±3,667; screen+fresh mean ~+1,824 ±2,980 (positive sign but not significant).
+- cutoff1.15e-3 screen: bit-identical move/score to cutoff1.2 (+3,910.7 exact tie, leaves slightly higher) -> no policy difference; tie discard. cutoff bracket 1.15-1.2 equivalent.
+- row77 cutoff1.2e-3 fresh seed232000: +3,853.7 ±3,039.8, reach64 vs63, 16384 2 vs0, leaves1.85x.
+  All 4 blocks (screen 200000 +3910.7±5083.5; fresh 230000 -2296.9±5028.9; 231000 +3857.1±5347.0; 232000 +3853.7±3039.8):
+  mean +2,331 ±2,357 (t~0.99), 3/4 positive -> positive hint not yet significant; worth more fresh blocks.
+- row77 cutoff1.2e-3 fresh seed233000: -2,309.2 ±4,941.4, reach59 vs61, 16384 1 vs2 (host load ~8, run elapsed 4444s).
+  All 5 blocks: +3910.7, -2296.9, +3857.1, +3853.7, -2309.2 -> pooled +1,403 ±2,130 (t~0.66); fresh-only 4 blocks +621 ±2,338 (2 positive 2 negative). Not confirmed; screen positive was partly luck.
+- row77 cutoff1.2e-3 fresh seed234000: +2,684.3 ±3,456.0, reach63 vs62, 16384 0 vs0, elapsed4253s (host load).
+  6 blocks pooled: mean +1,617 ±1,866 (t~0.87), 4/6 positive; fresh-only 5 blocks mean +1,158 ±1,994 (t~0.58). Still not significant; per-block 64 pairs se picks up ±3-5k, so confirming ~+1.5k needs many dozens of blocks/games.
+
+## 2026-12-27 新セッション: より深い探索で score が上がるか検証（row77 nn2e4rn vs row74 nn2e4r、64-pair 事前登録 fresh seeds）
+- 目的: 既存 6 ブロック pooled +1,617 ±1,866 (t~0.87) の追試。コードは変更せず（HEAD=row77 採用済み）、
+  未使用 seed 235000..244000 を事前登録し 64 ペア/ブロックで蓄積。採否は全ブロック pooled で判定。
+- 235000: +7,260.9 ±4,369.4 (41/20, reach 62 vs63, 16384 4 vs1, leaves1.86x ms1.81x)
+- 236000: +3,087.9 ±5,010.7 (33/31, reach 63 vs63, leaves1.87x ms1.85x)
+- 237000: -1,088.8 ±4,022.1 (34/30, reach 62 vs64, leaves1.86x ms1.83x)
+- 238000: +616.4 ±3,951.9 (34/30, reach 63 vs62, leaves1.84x ms1.81x)
+- 239000: +5,355.6 ±5,571.9 (34/28, reach 61 vs61, 16384 3 vs1, leaves1.84x ms1.81x)
+- 240000: -472.8 ±4,069.2 (30/32, reach 62 vs61, leaves1.84x ms1.82x)
+- 6 new blocks mean +2,460; 全12ブロック pooled +2,038 ±1,315 (t~1.55, 8/12 positive, 768 pairs)。
+  正の示唆は強まるが未確定。コストは一貫して leaves/ms ~1.81-1.87x（gate <=2.0/2.2 内）。
+- 241000: -3,259.8 ±5,385.1 (30/34, reach 60 vs61, leaves1.85x ms1.84x)
+- 242000: -2,624.7 ±5,871.6 (32/32, reach 63 vs64, 16384 3 vs2, leaves1.86x ms1.84x)
+- 243000: +4,195.7 ±4,594.7 (36/28, reach 62 vs61, leaves1.84x ms1.81x)
+- 244000: +6,501.6 ±3,814.6 (34/28, reach 64 vs61, 16384 1 vs0, leaves1.85x ms1.82x)
+- **事前登録 10 fresh blocks (235000..244000, 640 pairs) 完了**: 6 正 / 4 負、平均 +1,957 ±1,456 (t~1.34;
+  reach8192 622 vs 621 互角、leaves/ms ~1.81-1.87x)。
+- **全 16 ブロック (1024 pairs) pooled: +1,829 ±1,166 (t~1.57, 10/16 positive)**。正の点推定は維持
+  (+~1.8k, ~+1.1%) だが 2σ 未達。中止・早期停止バイアスを避けるため pre-registered 追加 10 blocks
+  (245000..254000) を継続し、K=26 (1664 pairs) で再評価する。コードは変更しない (HEAD=row77)。
+  reach8192 全16ブロック 999 vs 996 で互角。
+- 245000: -7,716.0 ±4,430.6 (31/31, reach 60 vs64, leaves1.82x ms1.80x)
+- 246000: +8,003.9 ±3,655.6 (37/26, reach 63 vs61, 16384 2 vs0, leaves1.88x ms1.87x)
+- 247000: +12,942.6 ±5,611.1 (37/25, reach 63 vs59, 16384 4 vs1, leaves1.87x ms1.84x)
+- 248000: -4,792.8 ±6,564.1 (28/34, reach 60 vs63, 16384 2 vs2, leaves1.83x ms1.79x)
+- 249000: +11,829.3 ±4,506.5 (41/23, reach 62 vs60, 16384 3 vs0, leaves1.84x ms1.81x)
+- 250000: -4,881.5 ±3,978.1 (30/33, reach 63 vs64, 16384 1 vs2, leaves1.84x ms1.83x)
+- 251000: +1,522.9 ±3,786.7 (31/33, reach 63 vs63, 16384 1 vs1, leaves1.84x ms1.79x)
+- 252000: +573.9 ±4,169.6 (31/28, reach 60 vs60, 16384 1 vs0, leaves1.85x ms1.82x)
+- 253000: +6,207.9 ±4,577.4 (35/28, reach 62 vs61, 16384 2 vs0, leaves1.86x ms1.83x)
+- 254000: -18.6 ±5,040.7 (32/32, reach 63 vs63, 16384 2 vs2, leaves1.86x ms1.86x)
+- **検証完了 (K=26, 1664 pairs)**: 新規 20 fresh blocks (235000..254000) 平均 **+2,162 ±1,054**
+  (t~2.05, 12/20 正, 95%CI [+96,+4,228], inv-var +2,296 ±1,001 t~2.29)。better/worse 671/586。
+  reach8192 1241 vs1239 (互角)、reach16384 35 vs23、leaves 1.850x、ms 1.824x。
+  全 26 blocks (selection 200000 + fresh 230..254, 1664 pairs): **+2,036 ±918 (t~2.22, 16/26 正,
+  95%CI [+237,+3,836], inv-var +2,257 ±863 t~2.62)**, reach8192 1614 vs1609。
+  Selection を除く fresh-only 25 blocks (1600 pairs): +1,961 ±933 (t~2.10)。
+  結論: 深い終盤 4-ply (normalized recover cutoff 1.2e-3) は nn2e4r 比 +~2.0k 点 (+1.2%) の小さな
+  正の効果を支持 (t~2.2)。reach8192 は互角、コスト ~1.85x は旧 phase_e4 の ~0.88x で予算内。
+  コード変更なし (HEAD=row77 採用済み)。ノイズ/多重選択なしの事前登録プロトコルで確認。
+- 255000: -4,792.3 ±3,983.6 (33/29, reach 62 vs63, 16384 1 vs3, leaves1.84x ms1.80x)
+- 256000: +1,792.8 ±3,349.1 (28/35, reach 64 vs62, 16384 0 vs1, leaves1.84x ms1.82x)
+- 257000: +1,848.4 ±4,379.9 (30/34, reach 63 vs60, 16384 1 vs1, leaves1.84x ms1.81x)
+- 258000: +3,626.2 ±4,199.3 (37/27, reach 63 vs62, 16384 2 vs1, leaves1.86x ms1.84x)
+- 259000: -5,033.8 ±4,080.6 (27/36, reach 62 vs63, 16384 0 vs1, leaves1.83x ms1.80x)
+- 260000: +1,130.0 ±3,542.5 (32/32, reach 63 vs63, 16384 1 vs1, leaves1.85x ms1.80x)
+- 261000: +4,036.4 ±4,268.2 (36/28, reach 64 vs63, 16384 2 vs1, leaves1.87x ms1.83x)
+- 262000: -4,218.1 ±4,245.8 (29/34, reach 61 vs60, 16384 0 vs2, leaves1.84x ms1.80x)
+- 263000: -2,601.4 ±4,724.5 (32/31, reach 62 vs63, 16384 1 vs2, leaves1.84x ms1.82x)
+- 264000: +1,895.4 ±5,635.8 (36/27, reach 61 vs61, 16384 2 vs2, leaves1.83x ms1.82x)
+- **追加検証 K=36 (2,304 pairs) 完了・結論修正**:
+  - 追加10ブロック (255000..264000): **-232 ±1,354 (t~-0.17, 6/10 正)** -> 最初の20 fresh の +2,162 は
+    次の10 fresh で再現されず。単一バッチの幸運/回帰の可能性。
+  - 全 36 blocks: **+1,406 ±762 (t~1.84, 22/36 正, 95%CI [-88,+2,901])**、inv-var +1,508 ±720 (t~2.10)。
+    fresh-only 35 blocks: +1,335 ±771 (t~1.73)。reach8192 2239 vs2229 (互角)、new30 reach16384 45 vs38、
+    better/worse 1021/933、leaves 1.849x ms 1.821x。
+  - したがって「+2.0k (t~2.2) で統計的支持」は K=36 では **小さな正方向 (+~1.4k, +~0.85%) だが 2σ 未達**。
+    害は示されず、コスト ~1.85x はゲート内。既定 nn2e4rn の採用は「小さな正の示唆 + 旧 phase_e4 予算内」の
+    判断として残るが、score 改善の統計的確定ではない。追加確認するならさらに多数の fresh blocks が必要
+    (se~760 → 2σ で +1.4k を捉えるには ~80 blocks 程度)。
+- 265000: +1,831.9 ±5,333.7 (40/24, reach 62 vs61, 16384 1 vs2, leaves1.87x ms1.84x)
+- 266000: -2,674.4 ±4,428.5 (25/39, reach 63 vs61, 16384 0 vs2, leaves1.83x ms1.83x)
+- 267000: +737.1 ±4,749.8 (29/33, reach 60 vs62, 16384 2 vs1, leaves1.84x ms1.80x)
+- 268000: +617.1 ±6,686.4 (31/32, reach 59 vs59, 16384 1 vs2, leaves1.84x ms1.82x)
+- 269000: -9,497.0 ±4,001.2 (30/33, reach 57 vs64, 16384 0 vs0, leaves1.84x ms1.82x)
+- 270000: -2,232.7 ±7,111.2 (33/30, reach 60 vs61, 16384 3 vs5, leaves1.83x ms1.81x)
+- 271000: +5,661.2 ±6,167.1 (35/29, reach 61 vs62, 16384 3 vs1, leaves1.86x ms1.83x)
+- 272000: +443.4 ±5,025.7 (30/32, reach 60 vs59, 16384 1 vs1, leaves1.86x ms1.84x)
+- 273000: -365.6 ±5,319.0 (32/30, reach 58 vs60, 16384 2 vs2, leaves1.82x ms1.82x)
+- 274000: -2,079.3 ±5,227.2 (32/31, reach 63 vs64, 16384 3 vs3, leaves1.85x ms1.83x)
+- **K=46 完了 (2,944 pairs)**: 全 46 blocks **+936 ±706 (t~1.33, 27/46 正, 95%CI [-447,+2,320])**、
+  inv-var +1,010 ±659 (t~1.53)。fresh-only 45 blocks +870 ±713 (t~1.22)。
+  reach8192 **2842 vs 2842 (完全互角)**、better/worse 1338/1246、leaves 1.848x ms 1.824x。
+  - 追加 10 blocks 265..274: -756 ±1,734 (5/10 正)。
+  - 直近 20 fresh blocks 255..274: -494 ±1,100 (11/20 正) -> 前半の +2k は再現されず。
+  - 235..274 の 40 fresh blocks だけでも +834 ±762 (t~1.09, 23/40 正)。
+  - 結論: +936 点 (+~0.55%) の小さな正方向だが統計的にほぼ中立。reach8192 完全互角、コスト 1.85x。
+    深い探索による score 改善は「確認できず（小さな正の点推定のみ）」が現時点の最も正確な結論。
+
+## 2026-12-28 終盤オラクル probe（`zig build oracle`）— 終盤の手選択は飽和、exact は非現実的
+
+深い探索 K=46 中立の後、終盤の V 誤差・手選択を直接測る計器を追加（`ai/solver/oracle.zig` /
+`oracle_main.zig`、build step `oracle`）。詳細と表は `docs/solver-history.md` の同日節。
+
+- usage: `zig build oracle -Doptimize=ReleaseFast -- <pool> <max_empties> <samples> <depth|exact> <cap> <seed>`
+  （`GAME2048_THREADS` で並列）。pool afterstate を空き ≤ max_empties でサンプル、1 spawn して
+  `deep` / `e4_rec` / `row77` とオラクル最善手の regret を出す。
+- 実測: depth 6 は空き ≤1 で 1 盤 12〜20 万ノード（64 盤 / 4 スレッド 79 秒）、depth 8 は 5M cap でも
+  多数未解決、exact は不可（空き 1 でも終局まで数十手）。
+- 空き ≤1: 一致 deep 81% / e4_rec 86% / row77 84%、regret 平均 35 / 40 / 41 点（最大 ~858、
+  残り score の 0.2〜0.8%）、`v_oracle/v_net` 平均 1.075（6-ply 先読みでの値の補正幅）。
+  leaf の絶対誤差（exact 基準）は exact が解けないため未測定。
+- 空き ≤2: deep 一致 69%・regret 平均 65 / 最大 883、e4_rec・row77 一致 72%・平均 30 / 最大 200。
+  4-ply は 2-ply より近いが絶対余地は 0.2〜0.4%。
+- 判定: **厳密解教師 / 終盤ソルバ / 追加深さはいずれも score を大きく上げる余地なし（no-go）**。
+  計器は終盤変更の安い篩として残す。full-game 13 分/ブロックの代替にはなる。
+
+## 2026-12-28 corner ヘッド込み 300k スクラッチ（no-go）
+
+- corner 2×2 ヘッドを 0 から MLP と同時学習（`base` 300k scratch、seed 1/2、`GAME2048_CORNER_LR`=16/1）を試験。
+- 結果（2-ply seed 9000 20 局）: LR16 s1 **29.1k**、LR1 s1 **73.7k**、LR1 s2 **78.8k** vs shipped-v1 147.1k /
+  同梱 163.7k。pairw（fresh seed 300000, 40 ペア）は vs shipped-v1 で −111.4k / −67.2k / −65.0k（2/40 正）。
+- → **no-go**: corner テーブルは強い base への 7,000 局 warm-start 微調整でのみ効く。初期からの同時学習は
+  学習軌道を壊す（LR を下げても no-corner に戻る方向）。600k 近い moves を消費するので再試行しない。
+- 副産物: `pairw` の pair LUT 共有バグ（#422 回帰、B の f32 葉が A の LUT を読む）を修正・テスト追加。
+
+## 2026-12-28 量子化リーフ試作（`qleaf.zig` / `bench-int8`）— int8 不採用、i16 は leaf 1.27x・search 1.18x
+
+- 葉全体を整数で評価する試作（i16 pair LUT 512 KiB → i16 a1 → w2 を i16/i8 量子化して i32 累積 →
+  f32 層 3 + corner）。1024 盤で f32 leaf と比較:
+  - a15_w11: mean |dV|=0.0046 / max 0.051、greedy 一致 98.3%、leaf 186 vs 236 ns（1.27x）。
+  - a8_w16 / a8_w8（pure int8 相当）: mean |dV| 1.3、greedy 一致 51% → 不採用。
+- 探索（同梱 net, root pool off, cache clear）: 手一致 deep 97.66% / e4_rec_all_norm 97.75%
+  （tail ≤2 空き 99%）、move 時間 quant/f32 = 0.847 / 0.822（leaf 数は両側同一）。
+- 注意: cache を clear しない / root pool を切らないと quant 側が f32 のキャッシュ値を引き、
+  「3x 速い・99.9% 一致」に見える（実測で確認）。
+- **採用（2026-12-28、`-Dnn-qleaf` 既定 true）**: solver / wasm / nn_main eval の f32 葉を qleaf
+  （a15_w11）に差し替え。pairq 検証は deep 400 ペア −1,036 ± 1,866、e4_rec_all_norm pooled 320 ペア
+  −237 ± 2,389 で中立。wasm は線形メモリ −0.5 MiB、nn2e4r V8 3.41 vs 5.45 ms/move（同日）。
+  golden 2 本再録。詳細は `docs/solver-history.md` 2026-12-28（採用）節。

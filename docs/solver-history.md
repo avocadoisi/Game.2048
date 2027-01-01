@@ -6150,3 +6150,175 @@ K=36 の +1,406 ± 762（t≈1.84）をさらに追試するため、fresh seed 
   「より深い探索で score が上がる」ことは現時点では **確認できない**（小さな正の点推定のみ）。
   コストは 1.85x だが旧 phase_e4 の ~0.88x で予算内、という効率面の性質は変わらない。
   Issue: #517（検証結果を記録・close 済み）。
+
+## 2026-12-28: 終盤オラクル probe（厳密/有界 expectimax）— 終盤の手選択はほぼ飽和、厳密解は非現実的
+
+深い探索の K=46 が中立で終わったため、終盤の V 誤差と手選択を直接測る計器 `zig build oracle`
+（`ai/solver/oracle.zig` = packed board 上の full-width spawn expectimax + メモ化、
+`ai/solver/oracle_main.zig` = クラッシュ pool の probe）を追加した。
+
+- 値の規約は `nn.Search` と同じ: `stateValue` は player-turn（spawn 済み）、`afterstateValue` は
+  手の後・spawn 前（net V の定義域）。`depth=N` は自分の手 N 手（N=1 は 1 手 + V(afterstate)）、
+  `depth=exact` は終局まで。値はすべて score 点（net V は `reward_scale`=1000 倍して足す）。
+  spawn は 0.9/0.1 を空きセル全幅、状態は `(board, depth, phase)` でメモ化、ノード cap で中断。
+- usage: `zig build oracle -Doptimize=ReleaseFast -- <pool> <max_empties> <samples> <depth|exact> <cap> <seed>`
+  （`GAME2048_THREADS` で並列度）。pool の afterstate を空き ≤ max_empties で等間隔サンプルし、
+  1 タイル spawn して player-turn state にし、オラクルの root move 値と `deep` (2-ply) /
+  `e4_rec` (row74) / `row77` (nn2e4rn) の選ぶ手を比較する（regret = best − value[picked]）。
+  各盤の spawn は `seed + k` で決まるので、スレッド数や順序で結果は変わらない。
+- pool 在庫（risk-v2）: 空き ≤1 = 2,837 盤、空き ≤2 = 11,128 盤（全 65,535 盤）。
+- 計算量: 空き ≤1 の depth 6 は 1 盤あたり root 12 万〜16 万ノード（4 スレッドで 64 盤 79 秒）。
+  depth 8 は 500 万ノード cap でも多数が未解決（depth 6 の約 10 倍）。
+  → **exact（終局まで）は空き 1 でも非現実的**（実ゲームの終盤はさらに数十手続く）。
+- 結果 A（空き ≤1、depth 6、64 盤、cap 2M、root 解決 63/64）:
+
+  | policy | 一致 | deeper regret 平均 / 最大（score 点） | 相対 regret 平均 |
+  | --- | ---: | ---: | ---: |
+  | deep (2-ply) | 51/63 (81.0%) | 34.9 / 712.4 | 0.22% |
+  | e4_rec (row74) | 54/63 (85.7%) | 40.0 / 857.9 | 0.55% |
+  | row77 (nn2e4rn) | 53/63 (84.1%) | 41.4 / 857.9 | 0.81% |
+
+  `v_oracle / v_net`（afterstate, depth 6）平均 **1.075** = 6-ply 先読みによる値の補正幅は +7.5% 程度
+  （leaf の絶対誤差そのものは exact が解けないため未測定。depth-6 値も葉が net V なので
+  「6 手読むと v がどれだけ動くか」の指標）。深さを足しても（2-ply → 4-ply 回収）オラクルへの
+  近さは改善しない = 深い探索 K=46 中立と整合。
+
+- 結果 B（空き ≤2、depth 6、32 盤、cap 1M、root 32/32 解決）:
+  deep は一致 22/32 (68.8%)・regret 平均 65.4 / 最大 883.3、e4_rec と row77 は一致 23/32 (71.9%)・
+  regret 平均 **30.0** / 最大 **200.0**。**4-ply 終盤は 2-ply よりオラクルに近い**（平均 regret 半減）が、
+  絶対量は残り score の 0.2〜0.4% に過ぎない。`v_oracle/v_net` 平均 1.047。
+
+- 結論: 空き ≤2 の終盤手選択に残る regret 余地は ~0.2〜0.4%（depth-6 有界オラクル基準）、
+  6-ply 先読みの補正幅も +5〜8% 程度。厳密解教師・終盤実行時ソルバ・さらなる深さのいずれも
+  score を大きく上げる余地はない（K=46 の深い探索中立の説明と一致）。なお exact 値
+  （leaf 誤差の絶対値）は still 未測定。計器自体は決定論・約 80 秒で、終盤変更を full-game
+  ブロック（13 分/64 ペア）より遥かに安く篩える。
+
+## 2026-12-28 修正: pairw の 2 net 比較が pair LUT を共有していた（#422 の回帰）
+
+`nn.setPairLutTable` は 1 MiB の pair LUT をプロセス全体のグローバルに 1 枚だけ持ち、
+`nn_main` は主 net（A = `weights_path`）から作った表を install していた。`pairw` / `pairesn` で
+B が別の f32 net のときも `forwardLeafF32` がその表を読むため、**B の第 1 層だけ A の重みで評価**
+されていた（#422 の LUT 導入 2026-12-26 以降、net 同士の pairw は壊れていた。pairrow は両側同じ
+net なので無関係）。`pairw` A=shipped vs B=corner-scratch が B 平均 6k 点（単体 eval は 29k）と
+なることで発覚。
+
+- `nn.pair_lut_net` を追加し、`setPairLutTable(table, net)` が表の持ち主を記録。
+  `forwardLeafF32` は `owner == net` のときだけ LUT を読む（他人の net は正しい非 LUT f32 葉へ）。
+  呼び出し側（`nn_main` / `bench_forward` / `installPairLut`）を更新。
+- `pairw` / `pairesn`（重みの異なる 2 net）では `runPairPhase` の冒頭で LUT を外し、両側とも
+  非 LUT 葉で評価する。LUT 葉と非 LUT 葉は f32 丸めが ~1e-5 違うため、片側だけ LUT だと A/A でも
+  40 ペア中 3 ペアで結果が食い違った。外すと A/A は **mean diff 0.0 ± 0.0（40 ペア）** に戻る。
+  単一 net の eval と wasm / pairrow は従来どおり LUT を使う（速度は不変）。
+- テスト追加 `nn.test."a pair LUT installed for one f32 net leaves another net's leaf alone"`。
+  `zig build test-nn -Dslow-tests=false` 220/220、`test-nn-main` 通過。
+
+## 2026-12-28: corner ヘッド込み 300k スクラッチは大きく負け（no-go）
+
+角 2×2 テーブルは「shipped-v1（corner なし 300k）から 7,000 局 warm start」でしか試されておらず、
+**MLP と corner テーブルを 0 から同時学習**した net は存在しなかった（2026-12-22 以降 300k scratch の記録なし）。
+そこで `base` スクラッチ 300k・seed 1/2・`GAME2048_CORNER_LR`（既定 16 / 1）を回し、
+`pairw`（2-ply `deep`、同一 spawn tape、fresh seed 300000、40 ペア）で shipped-v1 / 同梱 net と比べた。
+
+コマンド: `./zig-out/bin/nn 300000 0 9000 0.003 1 base 30 <path> <seed> par -`
+（`GAME2048_CORNER_LR=1` を付けた行のみ LR=1）。eval は `nn 0 20 9000 0.003 1 base 30 <path> 1 - - - 0,2`。
+
+| net | 学習 moves / 時間 | corner rms (max) | 1-ply | 2-ply (seed 9000, 20 局) | 8192 | pairw vs shipped-v1 | pairw vs 同梱 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 同梱 net（参考） | — | — | 86,873.6 | 163,695.2 | 20/20 | — | — |
+| shipped-v1（参考） | — | — | 68,635.8 | 147,071.8 | 18/20 | — | — |
+| corner scratch LR=16, seed 1 | 336.6M / 1,968 s | 0.443 (2.61) | 21,892.2 | 29,100.6 | 0/20 | **−111,400 ± 5,655（0/40）** | −116,801 ± 5,689 |
+| corner scratch LR=1, seed 1 | 557.1M / 3,074 s | 0.120 (1.17) | 48,274.0 | 73,718.8 | 0/20 | **−67,227 ± 5,517（2/40）** | −72,339 ± 5,775 |
+| corner scratch LR=1, seed 2 | 640.2M / 3,509 s | 0.128 (1.65) | 64,181.0 | 78,832.0 | 1/20 | **−65,036 ± 5,415（2/40）** | −70,426 ± 5,924 |
+
+- 歴史値の plain 128/32 300k scratch seed 1（corner なし）は 2-ply **113,682.2**（553.2M moves）なので、
+  LR=1 の corner scratch（74k / 79k）も同一レシピの control より −35k 以上低い。
+- LR=16 は rms 0.44 まで表が振れて 2-ply 29k と崩壊（表が出力に直接足されるので初期 TD 誤差を
+  16 倍で受けると V のスケールが壊れる）。LR=1 でも 2 seed とも shipped-v1 に −65〜67k（38/40 負け）。
+- **判定: no-go。** corner テーブルは「十分強い base に載せて 7,000 局で微調整する摂動」としてのみ
+  効き（採用レシピ +1,160）、0 から同時学習すると 300k の軌道自体を壊す。LR を下げるほど no-corner
+  に近づくだけなのでこの軸は閉じる。
+- 注意: 同一 build の no-corner 300k control は今回回していない（比較は上の歴史値・shipped-v1）。
+- 副産物: この評価で `pairw` の pair LUT 共有バグ（前節）を発見・修正した。
+
+## 2026-12-28: 量子化リーフ（i16 LUT + i16 隠れ値、int8 は精度不足）— leaf 1.25x・search 1.18x
+
+#425（最後の dot だけ量子化）の再検討条件「葉の活性を上流で量子化済みにできる」を満たす形として、
+葉全体を整数で評価する試作 `ai/solver/qleaf.zig` を追加した。層 1 の pair LUT から層 2 の dot まで
+整数、層 3 (`w3`/`b3`) と corner テーブルだけ f32 のまま。既定の探索・wasm・同梱 net は未変更
+（計測用に `nn.Value.hook` = leaf 関数ポインタの variant を 1 つ足しただけ）。
+
+- 仕組み:
+  - pair LUT を i16（512 KiB、f32 1 MiB の半分）。エントリは `round((w1[lo]+w1[hi]) / s_a1)`。
+  - `a1` は ReLU 後 i16（0..a_top）。scale は層 1 の最悪値の bound（`b1 + Σ_cell max_lvl max(w1,0)` と
+    負側の最大 = 66.66）から。f32 を経由せず LUT 8 行の i16 加算だけで `a1` が得られる。
+  - `w2` は行ごとの scale で量子化。128 項の積和は i32 レーンに蓄積し、和が i32 を超える設定は
+    8 レーンを i64 に広げて水平加算（`wide_reduce`、`@Vector(8, i32)` → `@Vector(8, i64)`）。
+  - b1/b2/w3/b3 と corner はそのまま f32。`nn.Value.hook` で探索から呼べる。
+- `bench-int8` の実測（1024 盤の greedy ゲーム盤面、1024 盤を巡回する 40 万回の leaf。spread は
+  添字を混合して LUT をキャッシュに載せない条件の ns/call）:
+
+| mode | a bits / w2 bits | mean \|dV\| | max \|dV\| | greedy 一致 | spread ns/call |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| f32 pair LUT（現行） | — | — | — | — | 236 |
+| a15_w9 | 15/9 | 0.0202 | 0.084 | 96.5% | 168 (1.41x) |
+| a15_w11 | 15/11 | 0.0046 | 0.051 | 98.3% | 186 (1.27x) |
+| a14_w12 | 14/12 | 0.0078 | 0.119 | 96.7% | 200 |
+| a13_w13 | 13/13 | 0.0155 | 0.152 | 92.7% | 186 |
+| a11_w13 | 11/13 | 0.0477 | 0.401 | 80.6% | 171 |
+| a8_w16 | 8/16 | 1.328 | 7.38 | 50.8% | 168 |
+| a8_w8 | 8/8 | 1.384 | 7.31 | 51.2% | 168 |
+
+  - **pure int8（a1 8 bit）は不採用**: 実測 a1 の最大は 6.6 だが bound 66.7 を scale に使う global 量子化では
+    刻み 0.52 で粗すぎ、V 誤差平均 1.3（1-ply の手が半分変わる）。`#425` の結論と同じ。
+  - 16 bit は `a15_w11` が最良: 平均 0.0046・最大 0.051（V は数十の桁）で 1.27x。
+- 探索への効き（`a15_w11`、同梱 net、`root_pool_enabled=false`、ValueCache を毎回 clear、1024 states =
+  f32 の 2-ply 実ゲームから 5 手ごとに採取）:
+  - 手の一致: `deep` **1000/1024 (97.66%)**（空き ≤2 の tail 292/295 = 98.98%）、
+    `e4_rec_all_norm` **1001/1024 (97.75%)**（tail 293/295 = 99.32%）。
+  - move 時間比 quant/f32: `deep` **0.847**（286.3 vs 338.1 ms）、`e4_rec_all_norm` **0.822**
+    （2439.7 vs 2969.6 ms）。leaf 数は両側同一（970,998 / 9,209,354）で、
+    1 leaf あたり 294.8 vs 348.1 ns / 264.9 vs 322.5 ns。
+  - 注意: ValueCache をクリアせずに測ると quant 側が f32 のキャッシュ値を引き、root pool は
+    worker ごとの cache を持つので同じく汚染される → 「3x 速い・99.9% 一致」という嘘の数字が出た。
+    測る時は root pool off + 毎回 clear。
+- 判定: **int8 は不採用、i16 量子化リーフは計測上は有効（leaf 1.27x、search 1.15〜1.18x、近似精度
+  0.005）だが採用は保留**。2.3% の手が変わるため、既定へ入れるには (1) solver / wasm の f32 leaf を
+  置き換える（pair LUT 1 MiB → i16 LUT 512 KiB で wasm 線形メモリも約 -0.5 MiB）、(2) pairrow での
+  full-game 非劣化確認が必要。今回は bench と試作モジュールのみ残す（既定経路・同梱 net は不変）。
+
+### 2026-12-28（採用）: 量子化 i16 リーフを既定に — `-Dnn-qleaf`（既定 true）
+
+前節の試作を出荷経路へ入れた。`build.zig` の `-Dnn-qleaf`（既定 **true**）で、f32 探索の葉が
+`qleaf` の量子化リーフ（i16 pair LUT + i16/i16→i32 dot、a15_w11）になる。
+
+- 接続:
+  - `solver.nnValue()`（native CLI / HTTP / wasm）: `-Dnn-f32` かつ `qleaf.enabled` のとき
+    `.hook`（`qleaf.QuantLeaf` の関数ポインタ variant）を返す。スレッドごとに `QuantLeaf` の
+    小さい構造体を持ち、512 KiB の i16 LUT は `installStatic` がアトミックに 1 度だけ埋めて共有。
+    qleaf 有効時は f32 の pair LUT（1 MiB）を install しない。
+  - `nn_main`: eval 行（`eval_value`）も `qleaf.enabled` で `.hook` になる（`GAME2048_EVAL_QLEAF=0`
+    で従来の f32 葉に固定）。`pairw` の B 側も qleaf 有効時は同じ量子化葉を組む（`pairesn` は両側 f32 のまま）。
+  - 新 variant `pairq`: A = f32 pair-LUT 葉、B = 量子化葉、同じ net・同じ spawn tape、arg 11 に
+    任意の `nn.Mode` 名（既定 `deep`）。葉の A/B 検証用。
+- 検証: `pairq`（同一 net・同一 spawn tape、B−A の score 差、未使用 seed）:
+  - `deep`: seed 400000、**400 ペアで −1,036 ± 1,866**（better 195 / worse 193）。
+  - `e4_rec_all_norm`（同梱既定）: seed 401000 64 ペア **+1,239 ± 5,434**（31/33）、
+    seed 402000 256 ペア **−605 ± 2,660**（125/127）、pooled 320 ペア **−237 ± 2,389**。
+  - いずれも統計的に中立（95%CI はおおむね ±4〜5k 以内）。
+- eval 行（同梱 net、seed 9000、20 局）: qleaf 1-ply **84,664.8** / 2-ply **163,138.0**
+  （reach8192 20/20）、f32 は 86,873.6 / 163,695.2（前日）。2-ply eval の wall は 12.7 → 8.7 s
+  （ホスト負荷込みの参考値）。
+- wasm（同日、ReleaseFast、V8）:
+  - `game2048.wasm` **891,915 B**（f32: 888,440 B、+3.5 KiB）。起動時線形メモリ
+    **5,636,096 B**（f32: 6,160,384 B、**−524,288 B = −0.5 MiB**：pair LUT 1 MiB が i16 LUT 512 KiB に置換）。
+  - `wasm-nn-bench.mjs nn2e4r --games 2 --seed 9000 --cap 12000`: **3.41 ms/move mean**
+    （median 0.91, p95 14.2, max 37.9）、f32 は 5.45 ms/move（1.35 / 21.9 / 60.8）。
+    遊んだ手数は 12,452 vs 13,964（手が ~2% 変わるため）。
+- golden 再録（`zig build test-solver` slow、`goldenPlay` 20240601）:
+  - `nn`: score 80,372 / 4096 / 3,709 moves / checksum 16448821382442986504（旧 164,972 / 8192 / 6,917）。
+  - `nn2`: score 158,412 / 8192 / 6,605 moves / checksum 17842262152338720440（旧 144,252 / 8192 / 5,835）。
+    どちらも determinism pin で強さの pin ではない。
+- テスト: `test-nn` 220/220、`test-nn-main` 93/93、`test-solver`（fast + slow golden）、`test-int8`、
+  wasm-smoke / wasm-root.test / wasm-sequence (nn2e4rn) / search-workers.test 通過。
+- 戻し方: `-Dnn-qleaf=false`（solver / wasm / nn_main が f32 pair-LUT 葉に戻る）。
