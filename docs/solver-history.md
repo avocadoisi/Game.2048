@@ -6322,3 +6322,15 @@ net なので無関係）。`pairw` A=shipped vs B=corner-scratch が B 平均 6
 - テスト: `test-nn` 220/220、`test-nn-main` 93/93、`test-solver`（fast + slow golden）、`test-int8`、
   wasm-smoke / wasm-root.test / wasm-sequence (nn2e4rn) / search-workers.test 通過。
 - 戻し方: `-Dnn-qleaf=false`（solver / wasm / nn_main が f32 pair-LUT 葉に戻る）。
+
+### 2027-01-01: 2026-12-28 の 5 コミットを main に push・gh-pages デプロイ
+
+- `deeper-search` に積んだ 5 コミット（`816dd73` pair LUT owner 修正、`cba0bfc` oracle probe、
+  `4b3766a` qleaf 既定化、`d5350fd` docs、`c1ab082` autoresearch notes）を `origin/main`
+  （`69f3165`）へ fast-forward push（`c1ab082`）。
+- `scripts/deploy-pages.sh` で gh-pages デプロイ: `game2048.wasm` **891,915 B**（前回 885,415 B）、
+  同梱方針 7 つ（nn2 nn3 nn3e nn2e3 nn2e4 nn2e4r nn2e4rn）。本番 `game2048.wasm` の sha256
+  `ee20be75f05183e53d459657cce7d670499e27e1555c605f20ec5dd9d2069160` がローカルビルドと一致、
+  Pages status `built`、`index.html` の `DEFAULT_POLICY = "nn2e4rn"`。
+- 起動時線形メモリ **5.64 MB**（f32 葉の 6.16 MB から −0.5 MiB）、V8 `nn2e4r` 3.41 ms/move
+  （同日の f32 葉 5.45 ms/move）。
