@@ -6357,3 +6357,19 @@ net なので無関係）。`pairw` A=shipped vs B=corner-scratch が B 平均 6
     full-game で言う「e4_rec は phase_e4 と互角で約 2 倍速い」が tail の pool でもそのまま出る。
   - 判定: 計器として機能。full-game の代替ではない（pool 依存の交互作用は残る）が、探索/V の差の screening と
     端末 tail の検証を短時間で回せる。
+
+### 2027-01-01: pool-start screen — 4-ply 帯を 3 空きまで広げた row 78（`e4_rec_all_norm3`）
+
+- 題材: 既定 row 77（`e4_rec_all_norm`: 2-ply ≥3 空き + 4-ply ≤2 空き、cutoff 1.2e-3・recover・
+  normalize）の 4-ply 帯を ≤3 空きに広げた `Mode.e4_rec_all_norm3` を eval row 78 として追加
+  （2-ply は ≥4 空き）。旧 row 76 の「3 空きにも 4-ply 回収」の正規化版で、qleaf で空いた予算を
+  深さに再投資できるかの確認。
+- 実測（同梱 net、`risk-v2.dmp` rung 4096、32 ペア、seed 502000、4 pair threads、row 77 vs row 78）:
+  - **+4,883 ± 9,210**（better 18 / worse 13、elapsed 402 s）。
+  - tail avg 121,118.5 → 126,001.0、reach8192 31/32 → 31/32（16384 1/32 → 2/32）、
+    leaves/move 10,337.5 → 17,317.8（**1.68x**）、ms/move 3.62 → 6.00（1.66x）。
+- 判定: 点推定は正だが 32 ペアでは有意でない（t≈0.53）。コスト 1.68x は旧予算（row74 比 ≤2.0x）を
+  超え（row77 の 1.85x × 1.68 ≈ 3.1x）、qleaf で速くなった wasm でも nn2e4r 換算 ~5.7 ms/move で
+  旧 f32 既定並みの体感に戻る。**採用しない**（row 78 は opt-in の計測用に残す）。
+- 所感: pool-start 計器なら 32 ペア 6.7 分でこの規模の候補を測れる（full-game 64 ペア 13 分比）。
+  ただし 3 空き帯の差は小さく、確定にはまだ数十ブロック相当が要る。

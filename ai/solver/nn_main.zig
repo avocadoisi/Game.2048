@@ -1223,6 +1223,7 @@ const all_rows = [_]EvalRow{
     .{ .name = "nn top-2 3-ply mid + recover 4-ply end (#search-perf)", .spec = .{ .nn = .{ .mode = .m3rec } } },
     .{ .name = "nn 2-ply + end 4-ply recover cut 3e-2 on both bands (#search-perf)", .spec = .{ .nn = .{ .mode = .e4_rec_all } } },
     .{ .name = "nn recover all with true path-probability propagation (#search-perf)", .spec = .{ .nn = .{ .mode = .e4_rec_all_norm } } },
+    .{ .name = "nn recover all normalized, 4-ply from 3 empties (#pool-screen)", .spec = .{ .nn = .{ .mode = .e4_rec_all_norm3 } } },
 };
 
 const Eval = struct {

@@ -737,3 +737,10 @@ Baseline row74 vs row74 = 0; gates leaves<=2.0x, ms<=2.2x.
 - 実測: A/A = 0（4 ペア 2.1 s）。row2 vs row77 (rung 4096, 32 ペア, 154 s): +17,384 ± 5,829。
   row60 vs row74 (32 ペア, 217 s): +5,051 ± 9,199、leaves/move 11,498 vs 5,481（既知の 2 倍速を再現）。
 - full-game より 3〜4 倍安い。pool 依存の交互作用には注意（評価専用 pool を使う）。
+
+## 2027-01-01: pool-start screen row 78（4-ply from 3 empties）
+
+- `e4_rec_all_norm3`（row 78）: row 77 の 4-ply 帯を ≤2 → ≤3 空きに拡大。
+- rung 4096 pool、32 ペア（seed 502000）で row 77 vs 78: **+4,883 ± 9,210**（18/13）、
+  leaves/move 10,337 → 17,318（1.68x）、ms/move 3.62 → 6.00。点推定は正だが非有意、コスト過大 →
+  採用しない（opt-in の row 78 のみ残す）。screening: 32 ペア 402 s。

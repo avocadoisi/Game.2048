@@ -3292,6 +3292,8 @@ pub const Mode = enum {
     e4_rec_all,
     /// `e4_rec_all` with true path-probability propagation (dividing by empties each chance layer).
     e4_rec_all_norm,
+    /// `e4_rec_all_norm` with the endgame 4-ply band widened from <=2 to <=3 empties (2-ply at >=4).
+    e4_rec_all_norm3,
 };
 
 /// One row of a phase schedule: a board with at least `min_empty` empty cells searches `ply`
@@ -3397,6 +3399,10 @@ const phase_schedules = struct {
         .{ .min_empty = 3, .ply = 2, .cutoff = 1.2e-3, .recover_cut = true, .normalize_cprob = true },
         .{ .min_empty = 0, .ply = 4, .cutoff = 1.2e-3, .recover_cut = true, .normalize_cprob = true },
     };
+    const e4_rec_all_norm3 = [_]Phase{
+        .{ .min_empty = 4, .ply = 2, .cutoff = 1.2e-3, .recover_cut = true, .normalize_cprob = true },
+        .{ .min_empty = 0, .ply = 4, .cutoff = 1.2e-3, .recover_cut = true, .normalize_cprob = true },
+    };
     const m3rec = [_]Phase{
         .{ .min_empty = 7, .ply = 2, .cutoff = full_width_cutoff },
         .{ .min_empty = 3, .ply = 3, .cutoff = 2e-2, .mass_cutoff = mass2_ply_cutoff, .root_topk = 2 },
@@ -3499,6 +3505,7 @@ fn schedule(mode: Mode) []const Phase {
         .e4_rec => &phase_schedules.e4_rec,
         .e4_rec_all => &phase_schedules.e4_rec_all,
         .e4_rec_all_norm => &phase_schedules.e4_rec_all_norm,
+        .e4_rec_all_norm3 => &phase_schedules.e4_rec_all_norm3,
         .m3rec => &phase_schedules.m3rec,
         .phase_e3w => &phase_schedules.phase_e3w,
         .phase_e4n => &phase_schedules.phase_e4n,
@@ -3652,7 +3659,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
     if (opts.id_budget) |budget| {
         const dir = switch (mode) {
             .greedy, .chance => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
-            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .e4_rec_all_norm, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
+            .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .e4_rec_all_norm, .e4_rec_all_norm3, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMoveId(vfn, state, stats, cache, nodes, depth, budget, opts.sym_leaf, rerank, opts.risk_weight, opts.id_margin).dir,
         };
         // a budget too small for one full iteration still has to answer with a legal move
         return dir orelse firstLegalMove(state);
@@ -3661,7 +3668,7 @@ pub fn bestMoveWithCacheValueOpts(vfn: Value, state: GameState, mode: Mode, stat
         .greedy => if (pickMoveValue(vfn, state, false)) |p| p.dir else null,
         .chance => chanceMove(vfn, state),
         // every search mode takes its (ply, cutoff, mass cutoff) for this board from the phase table
-        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .e4_rec_all_norm, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
+        .deep, .deep3, .deep4, .deep3_recover, .deep_mass, .deep3_mass, .phase_h1, .phase_h2, .phase_h3, .phase_h4, .phase_e3, .phase_e4, .top2_e1, .top2_mid3, .e4_rec, .m3rec, .e4_rec_all, .e4_rec_all_norm, .e4_rec_all_norm3, .phase_e3w, .phase_e4n, .phase_e34, .phase_e4w, .phase_e4f, .phase_e4c30, .phase_e4c3, .phase_e5n, .phase_e5, .phase_e4_3f, .phase_e4_3t, .phase_h4_mass, .phase_h5, .phase_h4f, .phase_h4c3, .phase_h4c30, .phase_h4w, .phase_h5n, .phase_h5z, .phase_h4b => deepMove(vfn, state, stats, cache, nodes, depth, opts.sym_leaf, rerank, opts.risk_weight),
     };
 }
 
