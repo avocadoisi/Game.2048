@@ -9,7 +9,7 @@ SEED=${PAIR_SEED:-200000}
 PER_RANGE=${PAIR_GAMES_PER_RANGE:-32}
 RANGES=${PAIR_RANGES:-2}
 ROW_A=${PAIR_A:-74}
-ROW_B=${PAIR_B:-75}
+ROW_B=${PAIR_B:-77}
 
 WEIGHT_SHA=678c263ab97f90630e3f031459c061d0f83ac8bdf765ab697dc8b681e3ff95fa
 [[ "$(shasum -a 256 ai/solver/nn_weights.bin | cut -d' ' -f1)" == "$WEIGHT_SHA" ]]
@@ -22,6 +22,7 @@ chmod +x "$BIN"
 /usr/bin/time -p env GAME2048_ROOT_THREADS=1 GAME2048_THREADS=4 GAME2048_PAIR_THREADS=4 \
   "$BIN" 0 "$PER_RANGE" "$SEED" 0 "$RANGES" pairrow 30 ai/solver/nn_weights.bin 1 - "$ROW_A" "$ROW_B" \
   > /tmp/deeper-pairrow.log 2>&1
+cp /tmp/deeper-pairrow.log /tmp/deeper-pairrow-${SEED}.log
 cat /tmp/deeper-pairrow.log | grep -E "pair A vs B|pairrow [AB]=" || true
 
 python3 - <<'PY'
