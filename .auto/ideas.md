@@ -744,3 +744,9 @@ Baseline row74 vs row74 = 0; gates leaves<=2.0x, ms<=2.2x.
 - rung 4096 pool、32 ペア（seed 502000）で row 77 vs 78: **+4,883 ± 9,210**（18/13）、
   leaves/move 10,337 → 17,318（1.68x）、ms/move 3.62 → 6.00。点推定は正だが非有意、コスト過大 →
   採用しない（opt-in の row 78 のみ残す）。screening: 32 ペア 402 s。
+
+## 2027-01-01 追試: pool-start row74 vs row77
+
+- rung 4096、16 ペア、seed 505000: **−278.5 ± 2,496.7**（8/8）。leaves/move 5,508 vs 10,229（1.86x）。
+  full-game pooled +936 ± 706（中立）と整合。同日ホスト負荷で 12.9 分かかった。
+- `e4_rec_all_norm3c10`（row 79）は 3 段 Phase 表の追加で ReleaseFast コンパイルが 9 分超に膨張し撤回。

@@ -6375,3 +6375,15 @@ net なので無関係）。`pairw` A=shipped vs B=corner-scratch が B 平均 6
   旧 f32 既定並みの体感に戻る。**採用しない**（row 78 は opt-in の計測用に残す）。
 - 所感: pool-start 計器なら 32 ペア 6.7 分でこの規模の候補を測れる（full-game 64 ペア 13 分比）。
   ただし 3 空き帯の差は小さく、確定にはまだ数十ブロック相当が要る。
+
+### 2027-01-01（追試）: pool-start で row 74 vs row 77
+
+- `risk-v2.dmp` rung 4096、16 ペア、seed 505000、row 74 (`e4_rec`) vs row 77 (`e4_rec_all_norm`):
+  **−278.5 ± 2,496.7**（better 8 / worse 8、elapsed 777 s）。tail avg 124,948.0 vs 124,669.5、
+  reach8192 16/16 同数、leaves/move 5,507.6 vs 10,229.1（1.86x）、ms/move 12.82 vs 23.88。
+- full-game K=46 pooled の +936 ± 706（中立）と同じく pool-start でも検出できる差はなく、row 77 の
+  正規化 cutoff は tail pool でも中立という整合的な結果。
+- 注: 同日ホスト負荷が高く（load 6〜8）、この 16 ペアは 12.9 分かかった（通常なら 2 分前後）。
+- 中断メモ: 3 空き帯だけ cutoff 1e-2 に緩めた `e4_rec_all_norm3c10`（row 79）を試そうとしたが、
+  3 段の Phase 表 + Mode/row 追加で ReleaseFast のコンパイルが 9 分超に膨張したため中断・撤回
+  （Mode 追加は 2m 台に収まっていた）。3 空き帯の候補は row 78 の 1 本だけを残す。
