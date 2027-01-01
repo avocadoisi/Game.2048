@@ -1943,17 +1943,17 @@ const PairCtx = struct {
 fn pairSide(ctx: PairCtx, which: PairSide, game: usize, tape: *nn.Tape, rng: std.Random) error{EvalGameTimeLimit}!PairSideResult {
     const start = std.Io.Clock.awake.now(ctx.io);
     const row = if (which == .a) ctx.row_a else ctx.row_b;
-    const value = if (which == .b and (ctx.kind == .weights or ctx.kind == .ens)) ctx.b_value else ctx.value;
+    const value = if (which == .b and (ctx.kind == .weights or ctx.kind == .ens or ctx.kind == .qleaf)) ctx.b_value else ctx.value;
     const mode: nn.Mode = switch (ctx.kind) {
         .rows => row.?.mode,
         .tape => if (which == .a) .deep else .deep3,
         .weights, .ens => .deep,
-        .leaf => ctx.leaf_mode,
+        .leaf, .qleaf => ctx.leaf_mode,
     };
     const opts: nn.Options = switch (ctx.kind) {
         .rows => evaluationOptions(row.?.opts, ctx.extended_time),
         .leaf => if (which == .a) ctx.opts else evaluationOptions(.{ .omit_leaf_reward = true }, ctx.extended_time),
-        .tape, .weights, .ens => ctx.opts,
+        .tape, .weights, .ens, .qleaf => ctx.opts,
     };
     const play = nn.playTapedValueOpts(value, rng, mode, tape, opts);
     const ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(ctx.io)).toNanoseconds());

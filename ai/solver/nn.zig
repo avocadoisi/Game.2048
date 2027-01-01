@@ -1886,6 +1886,7 @@ fn leafValueFast(vfn: Value, board: Board, cache: *Cache) f64 {
             for (e.nets) |n| sum += forwardLeafF32(n, board, cache);
             break :blk sum / @as(f64, @floatFromInt(e.nets.len));
         },
+        .hook => |h| h.func(h.ctx, board),
         else => valueAt(vfn, board, cache),
     };
 }
@@ -7522,15 +7523,22 @@ fn layer1LeafF32Into(net: *const Net32, rows: *const [core.BoardCellCount]usize,
 /// Bench-only switch (#422): when a table is installed, `forwardLeafF32` reads the pair LUT instead of
 /// `w1`. Null in every build that does not install one, so the shipped search is unchanged.
 var pair_lut_table: ?[]const f32 = null;
+/// The net `pair_lut_table` was built from. `forwardLeafF32` only reads it for that net, so a
+/// process holding two f32 nets (`pairw` / `pairleaf` / `pairesn`) never feeds one net from the
+/// other's first layer.
+var pair_lut_net: ?*const Net32 = null;
 
-pub fn setPairLutTable(table: ?[]const f32) void {
+pub fn setPairLutTable(table: ?[]const f32, net: ?*const Net32) void {
     pair_lut_table = table;
+    pair_lut_net = net;
 }
 
 /// Afterstate value from the f32 net with the leaf's arithmetic (four accumulators, chunked first
 /// layer): what a `-Dnn-f32` search pays per leaf. Same function as `forwardF32` to f32 rounding.
 pub fn forwardLeafF32(net: *const Net32, board: Board, cache: *Cache) f64 {
-    if (comptime !rel_input) if (pair_lut_table) |table| return forwardLeafF32PairLut(net, table, board);
+    if (comptime !rel_input) if (pair_lut_table) |table| {
+        if (pair_lut_net) |owner| if (owner == net) return forwardLeafF32PairLut(net, table, board);
+    };
     return forwardLeafF32Head(net, board, cache, &net.w3, net.b3);
 }
 
@@ -7573,7 +7581,7 @@ pub const pair_lut = width.pair_lut;
 var pair_lut_static: [pair_lut_floats]f32 = undefined;
 pub fn installPairLut(net: *const Net32) void {
     fillPairLut(&pair_lut_static, net);
-    setPairLutTable(&pair_lut_static);
+    setPairLutTable(&pair_lut_static, net);
 }
 
 /// `forwardLeafF32` with the first layer read from `buildPairLut`'s table. Same second layer and same
@@ -7837,7 +7845,7 @@ test "a paired f32 leaf equals two separate leaves (#429)" {
     if (h1_size != 128 or h2_size != 32 or feature_count != 0) return error.SkipZigTest;
     const net = try parse(@embedFile("nn_weights.bin"));
     const net32 = toF32(&net);
-    setPairLutTable(null);
+    setPairLutTable(null, null);
     var prng = std.Random.DefaultPrng.init(4290);
     var cache: Cache = .{};
     for (0..256) |_| {

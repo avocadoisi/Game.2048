@@ -178,8 +178,8 @@ pub fn main(init: std.process.Init) !void {
         // (#422) The same game with the pair LUT installed, so the two `search_deep` lines differ only
         // in the first layer of every leaf. The value cache is keyed by board, not by leaf, so both
         // runs take the same hits.
-        nn.setPairLutTable(pair_lut);
-        defer nn.setPairLutTable(null);
+        nn.setPairLutTable(pair_lut, &net32);
+        defer nn.setPairLutTable(null, null);
         var prng_pair = std.Random.DefaultPrng.init(9200);
         const pair_play_start = std.Io.Clock.awake.now(init.io);
         const pair_played = nn.playValueOpts(vfn, prng_pair.random(), .deep, .{});
