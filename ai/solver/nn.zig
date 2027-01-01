@@ -3941,9 +3941,15 @@ pub fn playTapedWithStatsValue(vfn: Value, rng: std.Random, mode: Mode, tape: *T
 /// replayed with a search option on exactly the same spawns.
 pub fn playTapedWithStatsValueOpts(vfn: Value, rng: std.Random, mode: Mode, tape: *Tape, stats: *Stats, opts: Options) PlayResult {
     const start = gameStartTime(opts.game_time_limit_ns);
-    var state = GameState.initEmpty();
-    _ = tape.spawn(&state, rng);
-    _ = tape.spawn(&state, rng);
+    // `start_board` (#494) plays the tail from that board: the two opening spawns are not drawn, so
+    // the tape holds only the spawns of the moves played. Both sides of a `pairrow` pool pair set
+    // the same board, so their tapes still line up spawn for spawn.
+    var state = if (opts.start_board) |board| GameState{ .board = board, .score = opts.start_score } else blk: {
+        var s = GameState.initEmpty();
+        _ = tape.spawn(&s, rng);
+        _ = tape.spawn(&s, rng);
+        break :blk s;
+    };
     var moves: u32 = 0;
     var timed_out = false;
     var reach: ReachTracker = .{};
@@ -12829,6 +12835,27 @@ test "start_board plays from that board instead of the opening (#494)" {
     try std.testing.expect(res.moves < full.moves);
     try std.testing.expect(res.moves > 0);
     try std.testing.expect(core.maxTile(res.board) >= 2);
+}
+
+test "a taped game from start_board replays the same spawns and score" {
+    var net: Net = std.mem.zeroes(Net);
+    var board: Board = @splat(@splat(2));
+    board[3][3] = 0;
+    board[3][2] = 0;
+    board[0][0] = 8;
+    var buf: [4096]Spawn = undefined;
+    var tape = Tape.initRecord(&buf);
+    var prng_a = std.Random.DefaultPrng.init(41);
+    const a = playTapedValueOpts(.{ .single = &net }, prng_a.random(), .greedy, &tape, .{ .start_board = board });
+    try std.testing.expect(a.moves > 0 and a.moves < 4000);
+    // The tape holds one spawn per move played (no opening draws), so side B sees identical tiles.
+    try std.testing.expect(tape.len <= a.moves);
+    var replay = Tape.initReplay(buf[0..tape.len]);
+    var prng_b = std.Random.DefaultPrng.init(42);
+    const b = playTapedValueOpts(.{ .single = &net }, prng_b.random(), .greedy, &replay, .{ .start_board = board });
+    try std.testing.expectEqual(a.score, b.score);
+    try std.testing.expectEqual(a.moves, b.moves);
+    try std.testing.expectEqual(a.board, b.board);
 }
 
 test "the play result records the move each target first stood on the board (#410)" {

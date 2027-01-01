@@ -119,7 +119,10 @@ const usage =
     \\                optional search mode `deep` (default) or `deep3` at arg 12
     \\  pairrow       (#267) paired comparison of two eval rows: A = the row index at the dump slot
     \\                (arg 11), B = the index at arg 12, same net and spawn tape; prints per-side
-    \\                avg score, reach8192, leaves/move and serially measured ms/move
+    \\                avg score, reach8192, leaves/move and serially measured ms/move.
+    \\                Optional arg 13/14 = pool dump path and rung tile (e.g. `.auto/pools/risk-v2.dmp 4096`):
+    \\                pair i starts from board i of that rung's pool instead of the opening, both sides
+    \\                on the same board and tape (mid-pool paired eval, cheaper than a full game).
     \\  leaf          (#260) eval-only candidate; rows 2 (`deep`) and 4 (`deep3`) omit the leaf reward
     \\  par           literal "par": train self-play in parallel batches of min(cpu count, 8) games;
     \\                game i uses seed train_seed + i and the batch result is the mean of its games.
@@ -802,7 +805,7 @@ fn maxArgs(spec: VariantSpec, row_spec: ?[]const u8, use_par: bool) usize {
         .teacher => if (row_spec != null) 14 else 13,
         .dump => if (row_spec != null) 14 else 12,
         .pairw_pairleaf => if (use_par) 13 else 12,
-        .pairrow => 13,
+        .pairrow => 15,
     };
 }
 
@@ -1948,6 +1951,8 @@ const PairCtx = struct {
     name_b: []const u8,
     extended_time: bool,
     io: std.Io,
+    /// `pairrow` with a pool: pair i starts from board `i % starts.len` (both sides on that board).
+    starts: ?[]const core.Board = null,
 };
 
 /// Play one side of a paired game on `tape`. A records the spawns and B replays them, so both sides
@@ -1962,11 +1967,15 @@ fn pairSide(ctx: PairCtx, which: PairSide, game: usize, tape: *nn.Tape, rng: std
         .weights, .ens => .deep,
         .leaf, .qleaf => ctx.leaf_mode,
     };
-    const opts: nn.Options = switch (ctx.kind) {
+    var opts: nn.Options = switch (ctx.kind) {
         .rows => evaluationOptions(row.?.opts, ctx.extended_time),
         .leaf => if (which == .a) ctx.opts else evaluationOptions(.{ .omit_leaf_reward = true }, ctx.extended_time),
         .tape, .weights, .ens, .qleaf => ctx.opts,
     };
+    if (ctx.starts) |starts| {
+        opts.start_board = starts[game % starts.len];
+        opts.start_score = 0;
+    }
     const play = nn.playTapedValueOpts(value, rng, mode, tape, opts);
     const ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(ctx.io)).toNanoseconds());
     if (play.timed_out) {
@@ -2103,6 +2112,27 @@ fn runPairPhase(p: PairPhase) !void {
     var pair_spec_b: ?NnEvalRow = null;
     var pair_name_a: []const u8 = "";
     var pair_name_b: []const u8 = "";
+    var pool_starts: ?[]const core.Board = null;
+    if (p.spec.pair == .rows and p.args.len > 13) {
+        if (p.args.len <= 14) {
+            std.debug.print("pairrow pool needs both the pool path (arg 13) and the rung tile (arg 14)\n{s}", .{usage});
+            return;
+        }
+        const rung = std.fmt.parseInt(core.Tile, p.args[14], 10) catch {
+            std.debug.print("pairrow rung must be a tile (2048, 4096, 8192, ...), got `{s}`\n{s}", .{ p.args[14], usage });
+            return;
+        };
+        var dump: nn.Dump = .{};
+        try dump.load(p.init.io, p.init.gpa, p.args[13]);
+        const boards = try p.init.gpa.alloc(core.Board, 65535);
+        const found = dump.rungBoards(rung, boards, null, .{});
+        if (found == 0) {
+            std.debug.print("pairrow pool {s} holds no board with max tile {d}\n", .{ p.args[13], rung });
+            return;
+        }
+        pool_starts = boards[0..found];
+        std.debug.print("pairrow starts: pool={s} rung={d} boards={d} (both sides from board pair % boards on one tape)\n", .{ p.args[13], rung, found });
+    }
     if (p.spec.pair == .rows) {
         if (p.args.len <= 12) {
             std.debug.print("pairrow needs two eval row indices after the `-` par slot (e.g. `- 15 17`)\n{s}", .{usage});
@@ -2184,6 +2214,7 @@ fn runPairPhase(p: PairPhase) !void {
         .name_b = pair_name_b,
         .extended_time = p.extended_time,
         .io = p.init.io,
+        .starts = pool_starts,
     };
     // The pair phase is the only parallel phase running now, so the workers can be set for it.
     if (p.pair_legacy) {
@@ -3739,7 +3770,7 @@ test "variant table max_args matches the old if-chain (#314)" {
         .{ .name = "pairleaf", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairq", .no_rows = 12, .no_rows_par = 13, .rows = null },
         .{ .name = "pairesn", .no_rows = 12, .no_rows_par = 13, .rows = null },
-        .{ .name = "pairrow", .no_rows = 13, .no_rows_par = 13, .rows = null },
+        .{ .name = "pairrow", .no_rows = 15, .no_rows_par = 15, .rows = null },
         .{ .name = "leaf", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
         .{ .name = "pair", .no_rows = 11, .no_rows_par = 13, .rows = null },
         .{ .name = "par", .no_rows = 11, .no_rows_par = 13, .rows = 14 },
